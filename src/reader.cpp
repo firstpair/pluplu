@@ -1,0 +1,2367 @@
+// Reads a lean4export NDJSON file (format 3.1 or 3.2) into the store.
+//
+// The file is cut into chunks at line boundaries and the chunks are parsed by
+// several threads at once. Every row carries its own id, and ids are dense and
+// increasing, so each thread writes its rows straight to their final places
+// and the pieces are checked to fit together afterwards. In a malformed file
+// two chunks may claim one id: rows are therefore written with atomic stores,
+// and nothing reads them for what they mean before the pieces have been seen
+// to fit.
+//
+// What is accepted is what Lean's own reader (LeanExport.Scan) accepts: each
+// line is a JSON object, keys in any order, with the JSON whitespace Lean
+// allows, strict UTF-8 and escapes; duplicate, unknown and missing keys are
+// errors, and a row may only refer to rows before it. Rows written the way
+// lean4export writes them take a fast path; any other shape takes the general
+// parser below, which decides the same way.
+#include "store.h"
+#include "wk.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <thread>
+#include <vector>
+
+Store G;
+WellKnown WK;
+
+namespace {
+
+struct ParseError {};
+[[noreturn]] NOINLINE void bad() { throw ParseError(); }
+
+// ---------------------------------------------------------------------------
+// UTF-8, as Lean validates it.
+
+}  // namespace
+
+bool valid_utf8(const u8* s, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    // skip ASCII eight bytes at a time
+    while (i + 8 <= n && (load64(s + i) & 0x8080808080808080ull) == 0) i += 8;
+    if (i >= n) break;
+    u8 c = s[i];
+    if (c < 0x80) { i++; continue; }
+    if ((c & 0xE0) == 0xC0) {
+      if (i + 1 >= n || (s[i + 1] & 0xC0) != 0x80) return false;
+      u32 r = ((u32)(c & 0x1F) << 6) | (s[i + 1] & 0x3F);
+      if (r < 0x80) return false;
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      if (i + 2 >= n || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return false;
+      u32 r = ((u32)(c & 0x0F) << 12) | ((u32)(s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+      if (r < 0x800 || (r >= 0xD800 && r <= 0xDFFF)) return false;
+      i += 3;
+    } else if ((c & 0xF8) == 0xF0) {
+      if (i + 3 >= n || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 ||
+          (s[i + 3] & 0xC0) != 0x80)
+        return false;
+      u32 r = ((u32)(c & 0x07) << 18) | ((u32)(s[i + 1] & 0x3F) << 12) |
+              ((u32)(s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F);
+      if (r < 0x10000 || r > 0x10FFFF) return false;
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Keys of the format.
+
+enum Key : u8 {
+  kUnknown, kAll, kApp, kArg, kAxiom, kBinderInfo, kBody, kBvar, kByteArrayVal, kCidx, kConst,
+  kCtor, kCtors, kData, kDef, kExpr, kFn, kForallE, kHasEta, kHasLargeElim, kHasProjections,
+  kHints, kI, kIdx, kIe, kIl, kImax, kIn, kInduct, kInductive, kIsImpredicative, kIsK, kIsRec,
+  kIsReflexive, kIsUnsafe, kK, kKind, kLam, kLetE, kLevelParams, kMax, kMdata, kMeta, kName,
+  kNatVal, kNfields, kNondep, kNum, kNumFields, kNumIndices, kNumMinors, kNumMotives,
+  kNumNested, kNumParams, kOpaque, kParam, kPre, kProj, kQuot, kRecs, kRegular, kRhs, kRules,
+  kSafety, kSort, kStr, kStrVal, kStruct, kSucc, kThm, kType, kTypeName, kTypes, kUs, kValue
+};
+
+struct KeyName {
+  const char* s;
+  Key k;
+};
+const KeyName KEYS[] = {
+    {"all", kAll}, {"app", kApp}, {"arg", kArg}, {"axiom", kAxiom}, {"binderInfo", kBinderInfo},
+    {"body", kBody}, {"bvar", kBvar}, {"byteArrayVal", kByteArrayVal}, {"cidx", kCidx},
+    {"const", kConst}, {"ctor", kCtor}, {"ctors", kCtors}, {"data", kData}, {"def", kDef},
+    {"expr", kExpr}, {"fn", kFn}, {"forallE", kForallE}, {"hasEta", kHasEta},
+    {"hasLargeElim", kHasLargeElim}, {"hasProjections", kHasProjections}, {"hints", kHints},
+    {"i", kI}, {"idx", kIdx}, {"ie", kIe}, {"il", kIl}, {"imax", kImax}, {"in", kIn},
+    {"induct", kInduct}, {"inductive", kInductive}, {"isImpredicative", kIsImpredicative},
+    {"isK", kIsK}, {"isRec", kIsRec}, {"isReflexive", kIsReflexive}, {"isUnsafe", kIsUnsafe},
+    {"k", kK}, {"kind", kKind}, {"lam", kLam}, {"letE", kLetE}, {"levelParams", kLevelParams},
+    {"max", kMax}, {"mdata", kMdata}, {"meta", kMeta}, {"name", kName}, {"natVal", kNatVal},
+    {"nfields", kNfields}, {"nondep", kNondep}, {"num", kNum}, {"numFields", kNumFields},
+    {"numIndices", kNumIndices}, {"numMinors", kNumMinors}, {"numMotives", kNumMotives},
+    {"numNested", kNumNested}, {"numParams", kNumParams}, {"opaque", kOpaque}, {"param", kParam},
+    {"pre", kPre}, {"proj", kProj}, {"quot", kQuot}, {"recs", kRecs}, {"regular", kRegular},
+    {"rhs", kRhs}, {"rules", kRules}, {"safety", kSafety}, {"sort", kSort}, {"str", kStr},
+    {"strVal", kStrVal}, {"struct", kStruct}, {"succ", kSucc}, {"thm", kThm}, {"type", kType},
+    {"typeName", kTypeName}, {"types", kTypes}, {"us", kUs}, {"value", kValue}};
+const size_t NKEYS = sizeof(KEYS) / sizeof(KEYS[0]);
+
+// Keys bucketed by length and first byte for a quick lookup.
+struct KeyTable {
+  u8 start[18][26];   // index + 1 of the first key with this length and letter
+  u8 next[NKEYS];     // index + 1 of the next key in the same bucket
+  u8 len[NKEYS];
+  KeyTable() {
+    memset(start, 0, sizeof start);
+    memset(next, 0, sizeof next);
+    for (size_t i = NKEYS; i-- > 0;) {
+      size_t n = strlen(KEYS[i].s);
+      len[i] = (u8)n;
+      u8& head = start[n][KEYS[i].s[0] - 'a'];
+      next[i] = head;
+      head = (u8)(i + 1);
+    }
+  }
+};
+const KeyTable KT;
+
+FORCE_INLINE Key key_of(const u8* s, size_t n) {
+  if (n == 0 || n > 15) return kUnknown;
+  u32 c = (u32)s[0] - 'a';
+  if (c >= 26) return kUnknown;
+  for (u8 i = KT.start[n][c]; i; i = KT.next[i - 1]) {
+    if (memcmp(KEYS[i - 1].s, s, n) == 0) return KEYS[i - 1].k;
+  }
+  return kUnknown;
+}
+
+// ---------------------------------------------------------------------------
+// One chunk of the file and the worker that parses it.
+
+const size_t PAD = 64;   // zero bytes after the data, so short look-ahead is safe
+
+bool g_general_only = false;   // testing: every line takes the general parser
+
+// Writes to the store while several threads parse.
+template <class T, class U> FORCE_INLINE void put_field(T& dst, U v) {
+  __atomic_store_n(&dst, (T)v, __ATOMIC_RELAXED);
+}
+template <class T> FORCE_INLINE T get_field(const T& src) { return __atomic_load_n(&src, __ATOMIC_RELAXED); }
+
+// Store::level_flags while reading: LV_READY says that LV_PARAM is known.
+const u8 LV_PARAM = 1, LV_READY = 2;
+
+// The attributes of a row with these fields (F_READY, F_LPARAM and the
+// variables it reads, see store.h), or 0 if those of a part are not there yet.
+FORCE_INLINE u32 row_attrs(u32 tag, u32 a, u32 b, u32 c) {
+  const Node* nodes = G.nodes;
+  u32 x, y, z;
+  switch (tag) {
+    case T_BVAR: return F_READY | ((a < SUP_BITS ? 1u << a : SUP_OVF) << SUP_SHIFT);
+    case T_SORT: {
+      u8 f = get_field(G.level_flags[a]);
+      return f & LV_READY ? F_READY | ((f & LV_PARAM) ? F_LPARAM : 0) : 0;
+    }
+    case T_CONST: {
+      const u32* us = (const u32*)(uintptr_t)((u64)b | ((u64)c << 32));
+      u8 all = LV_READY, any = 0;
+      for (u32 i = 1; i <= us[0]; i++) {
+        u8 f = get_field(G.level_flags[us[i]]);
+        all &= f;
+        any |= f;
+      }
+      return all ? F_READY | ((any & LV_PARAM) ? F_LPARAM : 0) : 0;
+    }
+    case T_APP:
+      x = get_field(nodes[a].w);
+      y = get_field(nodes[b].w);
+      if (!(x & y & F_READY)) return 0;
+      return ((x | y) & (F_LPARAM | (~0u << SUP_SHIFT))) | F_READY;
+    case T_LAM: case T_PI:
+      x = get_field(nodes[a].w);
+      y = get_field(nodes[b].w);
+      if (!(x & y & F_READY)) return 0;
+      return ((x | y) & F_LPARAM) | F_READY | ((node_sup(x) | sup_under_binder(node_sup(y))) << SUP_SHIFT);
+    case T_LET:
+      x = get_field(nodes[a].w);
+      y = get_field(nodes[b].w);
+      z = get_field(nodes[c].w);
+      if (!(x & y & z & F_READY)) return 0;
+      return ((x | y | z) & F_LPARAM) | F_READY |
+             ((node_sup(x) | node_sup(y) | sup_under_binder(node_sup(z))) << SUP_SHIFT);
+    case T_PROJ:
+      x = get_field(nodes[c].w);
+      return x & F_READY ? x & (F_READY | F_LPARAM | (~0u << SUP_SHIFT)) : 0;
+    case T_MDATA:
+      x = get_field(nodes[a].w);
+      return x & F_READY ? x & (F_READY | F_LPARAM | (~0u << SUP_SHIFT)) : 0;
+    default: return F_READY;   // literals
+  }
+}
+
+struct Chunk {
+  bool known[3] = {false, false, false};   // 0 names, 1 levels, 2 expressions
+  u32 first[3] = {0, 0, 0};
+  u32 next[3] = {0, 0, 0};    // ids below this are defined, once known
+  u32 pend[3] = {0, 0, 0};    // 1 + largest id referenced before the chunk defined any
+  Vec<Decl> decls;
+  Vec<Task> tasks;
+  Vec<u64> lets;              // (expression id << 32) | binder name, for each let
+  Vec<u64> crefs;             // (expression id << 32) | name, for each constant row; literals: CREF_*
+  u32 row_base = 0;           // expressions defined before this chunk
+  Vec<u32> late;              // rows whose attributes wait for another chunk's
+  u64 lines = 0;
+  bool failed = false;
+};
+
+struct Worker {
+  Arena arena{(size_t)1 << 20};   // strings, big literals, lists: lives as long as the store
+  Vec<u8> buf;
+  Vec<u8> sbuf;                   // decoded string
+  Vec<u32> list;                  // scratch number list
+  Vec<Decl> dtypes, dctors, drecs;
+  Vec<u32> ext;
+  Chunk* ck = nullptr;
+  const u8* data_end = nullptr;   // end of the bytes read; zeros follow
+  bool at_file_end = false;       // data_end is the end of the file
+  int depth = 0;
+
+  // ---- ids ----------------------------------------------------------------
+  u32 cap(int kind) const { return kind == 0 ? G.name_cap : kind == 1 ? G.level_cap : G.node_cap; }
+
+  FORCE_INLINE void ref(int kind, u64 id) {
+    if (LIKELY(id < ck->next[kind])) return;
+    ref_slow(kind, id);
+  }
+  NOINLINE void ref_slow(int kind, u64 id) {
+    if (ck->known[kind]) bad();
+    if (id >= cap(kind)) bad();
+    if (id + 1 > ck->pend[kind]) ck->pend[kind] = (u32)(id + 1);
+  }
+  FORCE_INLINE void define(int kind, u64 id) {
+    if (LIKELY(ck->known[kind] && id == ck->next[kind])) {
+      if (UNLIKELY(id >= cap(kind))) bad();
+      ck->next[kind] = (u32)id + 1;
+      return;
+    }
+    define_slow(kind, id);
+  }
+  NOINLINE void define_slow(int kind, u64 id) {
+    if (ck->known[kind]) bad();
+    if (id >= cap(kind) || ck->pend[kind] > id) bad();
+    ck->known[kind] = true;
+    ck->first[kind] = (u32)id;
+    ck->next[kind] = (u32)id + 1;
+  }
+
+  const u32* keep_list(const u32* v, size_t n) {
+    u32* p = (u32*)arena.alloc((n + 1) * 4);
+    p[0] = (u32)n;
+    if (n) memcpy(p + 1, v, n * 4);
+    return p;
+  }
+  const Str* keep_str(const u8* s, size_t n) {
+    if (n > 0x3FFFFFFFu) decline("string too long");
+    Str* p = (Str*)arena.alloc(4 + n + 1);
+    p->len = (u32)n;
+    if (n) memcpy(p->s, s, n);
+    return p;
+  }
+
+  // ---- rows ---------------------------------------------------------------
+  FORCE_INLINE void put(u64 ie, u32 w, u32 a, u32 b, u32 c) {
+    define(2, ie);
+    u32 at = row_attrs(w & 15u, a, b, c);
+    if (UNLIKELY(!at)) ck->late.push((u32)ie);
+    Node& n = G.nodes[ie];
+    put_field(n.a, a);
+    put_field(n.b, b);
+    put_field(n.c, c);
+    put_field(n.w, w | at);
+  }
+  FORCE_INLINE void put_ptr(u64 ie, u32 w, const void* p, u32 c) {
+    u64 v = (u64)(uintptr_t)p;
+    put(ie, w, (u32)v, (u32)(v >> 32), c);
+  }
+  void put_const(u64 ie, u32 name, const u32* us, size_t n) {
+    static const u32 EMPTY[1] = {0};
+    const u32* l = n ? keep_list(us, n) : EMPTY;
+    u64 v = (u64)(uintptr_t)l;
+    put(ie, T_CONST, name, (u32)v, (u32)(v >> 32));
+    ck->crefs.push((ie << 32) | name);
+  }
+  void put_nat(u64 ie, const u8* digits, size_t n) {
+    ck->crefs.push((ie << 32) | CREF_NAT);
+    while (n > 1 && *digits == '0') { digits++; n--; }
+    if (n <= 19) {
+      u64 v = 0;
+      for (size_t i = 0; i < n; i++) v = v * 10 + (u64)(digits[i] - '0');
+      put(ie, T_NAT, (u32)v, (u32)(v >> 32), 0);
+      return;
+    }
+    const BN* b = bn_from_decimal(arena, digits, n);
+    if (bn_fits_u64(b)) {
+      u64 v = bn_low(b);
+      put(ie, T_NAT, (u32)v, (u32)(v >> 32), 0);
+    } else {
+      put_ptr(ie, T_NAT | F_X, b, 0);
+    }
+  }
+  void put_name_str(u64 in, u32 pre, const u8* s, size_t n) {
+    ref(0, pre);
+    const Str* k = keep_str(s, n);
+    define(0, in);
+    NameEnt& e = G.names[in];
+    put_field(e.pre, pre);
+    put_field(e.len_kind, (u32)n | (NK_STR << 30));
+    put_field(e.str, k->s);
+  }
+  void put_name_num(u64 in, u32 pre, const u8* digits, size_t n) {
+    ref(0, pre);
+    define(0, in);
+    NameEnt& e = G.names[in];
+    put_field(e.pre, pre);
+    if (n <= 19) {
+      u64 v = 0;
+      for (size_t i = 0; i < n; i++) v = v * 10 + (u64)(digits[i] - '0');
+      put_field(e.len_kind, NK_NUM << 30);
+      put_field(e.num, v);
+    } else {
+      const Str* k = keep_str(digits, n);
+      put_field(e.len_kind, (u32)n | (NK_BIGNUM << 30));
+      put_field(e.str, k->s);
+    }
+  }
+  void put_level(u64 il, u32 kind, u32 a, u32 b) {
+    define(1, il);
+    LevelEnt& e = G.levels[il];
+    put_field(e.kind, kind);
+    put_field(e.a, a);
+    put_field(e.b, b);
+    put_field(G.level_flags[il], level_attrs(kind, a, b));
+  }
+  // LV_* of a level with these parts; 0 if not known yet.
+  static u8 level_attrs(u32 kind, u32 a, u32 b) {
+    switch (kind) {
+      case L_SUCC: return get_field(G.level_flags[a]);
+      case L_MAX: case L_IMAX: {
+        u8 x = get_field(G.level_flags[a]), y = get_field(G.level_flags[b]);
+        return (x & y & LV_READY) ? (u8)(x | y) : (u8)0;
+      }
+      case L_PARAM: return LV_PARAM | LV_READY;
+      default: return LV_READY;
+    }
+  }
+
+  // ---- the fast path --------------------------------------------------------
+  bool fast_line(const u8*& pp);
+
+  // ---- the general parser ---------------------------------------------------
+  const u8* p = nullptr;   // cursor
+  const u8* e = nullptr;   // end of the line (the newline, or the end of the data)
+
+  FORCE_INLINE u8 at() const { return p < e ? *p : 0; }
+  FORCE_INLINE void ws() {
+    while (p < e && (*p == 32 || *p == 9 || *p == 13)) p++;
+  }
+  void expect(u8 c) {
+    if (at() != c) bad();
+    p++;
+  }
+
+  // A JSON number that denotes a natural number: digits without a leading
+  // zero, or "-0". Leaves the digits in [*ds, *ds + *dn).
+  void nat_digits(const u8** ds, size_t* dn) {
+    static const u8 ZERO[1] = {'0'};
+    if (at() == '-') {
+      if (p + 1 < e && p[1] == '0' && !(p + 2 < e && p[2] >= '0' && p[2] <= '9')) {
+        p += 2;
+        *ds = ZERO;
+        *dn = 1;
+        return;
+      }
+      bad();
+    }
+    const u8* s = p;
+    while (p < e && *p >= '0' && *p <= '9') p++;
+    if (p == s) bad();
+    if (*s == '0' && p != s + 1) bad();
+    *ds = s;
+    *dn = (size_t)(p - s);
+  }
+  // The same, as a saturating 64-bit value.
+  u64 nat() {
+    const u8* s;
+    size_t n;
+    nat_digits(&s, &n);
+    if (n > 19) return ~(u64)0;
+    u64 v = 0;
+    for (size_t i = 0; i < n; i++) v = v * 10 + (u64)(s[i] - '0');
+    return v;
+  }
+  u32 nat32() {   // saturating
+    u64 v = nat();
+    return v > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)v;
+  }
+  u32 nat_mod32() {   // modulo 2^32, as Nat.toUInt32
+    const u8* s;
+    size_t n;
+    nat_digits(&s, &n);
+    u32 v = 0;
+    for (size_t i = 0; i < n; i++) v = v * 10 + (u32)(s[i] - '0');
+    return v;
+  }
+  u32 idref(int kind) {
+    u64 v = nat();
+    ref(kind, v);
+    return (u32)v;
+  }
+  bool boolean() {
+    if (e - p >= 4 && memcmp(p, "true", 4) == 0) { p += 4; return true; }
+    if (e - p >= 5 && memcmp(p, "false", 5) == 0) { p += 5; return false; }
+    bad();
+  }
+
+  // The closing quote of the string whose contents start at s.
+  const u8* str_close(const u8* s) {
+    for (;;) {
+      if (s >= e) bad();
+      u8 c = *s;
+      if (c == '"') return s;
+      if (c == '\\') {
+        if (s + 1 >= e || s[1] < 32) bad();
+        s += 2;
+        continue;
+      }
+      if (c < 32) bad();
+      s++;
+    }
+  }
+  static int hexval(u8 c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  }
+  static int hex4(const u8* s, const u8* lim) {
+    if (lim - s < 4) return -1;
+    int v = 0;
+    for (int i = 0; i < 4; i++) {
+      int h = hexval(s[i]);
+      if (h < 0) return -1;
+      v = v * 16 + h;
+    }
+    return v;
+  }
+  void push_utf8(u32 c) {
+    if (c < 0x80) {
+      sbuf.push((u8)c);
+    } else if (c < 0x800) {
+      sbuf.push((u8)(0xC0 | (c >> 6)));
+      sbuf.push((u8)(0x80 | (c & 0x3F)));
+    } else if (c < 0x10000) {
+      sbuf.push((u8)(0xE0 | (c >> 12)));
+      sbuf.push((u8)(0x80 | ((c >> 6) & 0x3F)));
+      sbuf.push((u8)(0x80 | (c & 0x3F)));
+    } else {
+      sbuf.push((u8)(0xF0 | (c >> 18)));
+      sbuf.push((u8)(0x80 | ((c >> 12) & 0x3F)));
+      sbuf.push((u8)(0x80 | ((c >> 6) & 0x3F)));
+      sbuf.push((u8)(0x80 | (c & 0x3F)));
+    }
+  }
+  // Decode the string body [s, t), which has escapes, into sbuf. False on a
+  // bad escape, a lone surrogate or bytes that are not UTF-8.
+  bool unescape(const u8* s, const u8* t) {
+    sbuf.clear();
+    while (s < t) {
+      if (*s == '\\') {
+        if (s + 1 >= t) return false;
+        u8 d = s[1];
+        if (d == 'u') {
+          int u = hex4(s + 2, t);
+          if (u < 0) return false;
+          if (u < 0xD800 || u >= 0xE000) {
+            push_utf8((u32)u);
+            s += 6;
+          } else if (u >= 0xDC00) {
+            return false;
+          } else {
+            if (t - s < 12 || s[6] != '\\' || s[7] != 'u') return false;
+            int u2 = hex4(s + 8, t);
+            if (u2 < 0xDC00 || u2 >= 0xE000) return false;
+            push_utf8(0x10000u + (((u32)u - 0xD800u) << 10) + ((u32)u2 - 0xDC00u));
+            s += 12;
+          }
+        } else {
+          u32 c;
+          switch (d) {
+            case '"': c = '"'; break;
+            case '\\': c = '\\'; break;
+            case '/': c = '/'; break;
+            case 'b': c = 8; break;
+            case 'f': c = 12; break;
+            case 'n': c = 10; break;
+            case 'r': c = 13; break;
+            case 't': c = 9; break;
+            default: return false;
+          }
+          sbuf.push((u8)c);
+          s += 2;
+        }
+      } else {
+        const u8* k = s + 1;
+        while (k < t && *k != '\\') k++;
+        if (!valid_utf8(s, (size_t)(k - s))) return false;
+        sbuf.append(s, (size_t)(k - s));
+        s = k;
+      }
+    }
+    return true;
+  }
+  // A JSON string at the cursor. The result is valid until the next call.
+  void string(const u8** s, size_t* n) {
+    if (at() != '"') bad();
+    const u8* b = p + 1;
+    const u8* t = str_close(b);
+    p = t + 1;
+    if (memchr(b, '\\', (size_t)(t - b))) {
+      if (!unescape(b, t)) bad();
+      *s = sbuf.d ? sbuf.d : (const u8*)"";
+      *n = sbuf.n;
+    } else {
+      if (!valid_utf8(b, (size_t)(t - b))) bad();
+      *s = b;
+      *n = (size_t)(t - b);
+    }
+  }
+  bool string_is(const u8* s, size_t n, const char* lit) {
+    size_t l = strlen(lit);
+    return n == l && memcmp(s, lit, l) == 0;
+  }
+
+  // A member key at the cursor (which is at the opening quote), and the
+  // colon after it.
+  Key key() {
+    const u8* b = p + 1;
+    const u8* t = str_close(b);
+    Key k = key_of(b, (size_t)(t - b));
+    if (k == kUnknown && memchr(b, '\\', (size_t)(t - b))) {
+      if (unescape(b, t)) k = key_of(sbuf.d, sbuf.n);
+    }
+    p = t + 1;
+    ws();
+    expect(':');
+    ws();
+    if (k == kUnknown) bad();
+    return k;
+  }
+
+  // The members of an object whose '{' has been read. f(key) reads the value.
+  template <class F> void members(F&& f) {
+    bool want = true, any = false;
+    for (;;) {
+      ws();
+      u8 c = at();
+      if (c == '}') {
+        if (want && any) bad();
+        p++;
+        return;
+      }
+      if (c == ',') {
+        if (want) bad();
+        want = true;
+        p++;
+        continue;
+      }
+      if (c != '"' || !want) bad();
+      Key k = key();
+      f(k);
+      want = false;
+      any = true;
+    }
+  }
+  // The elements of a list at the cursor.
+  template <class F> void elements(F&& f) {
+    expect('[');
+    bool want = true, any = false;
+    for (;;) {
+      ws();
+      u8 c = at();
+      if (c == ']') {
+        if (want && any) bad();
+        p++;
+        return;
+      }
+      if (c == ',') {
+        if (want) bad();
+        want = true;
+        p++;
+        continue;
+      }
+      if (!want) bad();
+      f();
+      want = false;
+      any = true;
+    }
+  }
+  // A list of ids of one kind, appended to `list`.
+  size_t id_list(int kind) {
+    u32 start = list.n;
+    elements([&] {
+      u8 c = at();
+      if (!((c >= '0' && c <= '9') || c == '-')) bad();
+      list.push(idref(kind));
+    });
+    return list.n - start;
+  }
+  FORCE_INLINE void once(u32& seen, u32 bit) {
+    if (seen & bit) bad();
+    seen |= bit;
+  }
+
+  // Any JSON value with integers only, checked and skipped.
+  void skip_value() {
+    if (++depth > 4000) decline("JSON nested too deeply");
+    u8 c = at();
+    if (c == '"') {
+      const u8* s;
+      size_t n;
+      string(&s, &n);
+    } else if (c == '[') {
+      p++;
+      ws();
+      if (at() == ']') {
+        p++;
+      } else {
+        for (;;) {
+          skip_value();
+          ws();
+          if (at() == ',') { p++; ws(); continue; }
+          if (at() == ']') { p++; break; }
+          bad();
+        }
+      }
+    } else if (c == '{') {
+      p++;
+      ws();
+      if (at() == '}') {
+        p++;
+      } else {
+        for (;;) {
+          const u8* s;
+          size_t n;
+          string(&s, &n);
+          ws();
+          expect(':');
+          ws();
+          skip_value();
+          ws();
+          if (at() == ',') { p++; ws(); continue; }
+          if (at() == '}') { p++; break; }
+          bad();
+        }
+      }
+    } else if (c == 'n') {
+      if (e - p < 4 || memcmp(p, "null", 4)) bad();
+      p += 4;
+    } else if (c == 't') {
+      if (e - p < 4 || memcmp(p, "true", 4)) bad();
+      p += 4;
+    } else if (c == 'f') {
+      if (e - p < 5 || memcmp(p, "false", 5)) bad();
+      p += 5;
+    } else {
+      if (c == '-') p++;
+      const u8* s = p;
+      while (p < e && *p >= '0' && *p <= '9') p++;
+      if (p == s) bad();
+      if (*s == '0' && p != s + 1) bad();
+    }
+    depth--;
+  }
+
+  u32 binder_info_value() {
+    const u8* s;
+    size_t n;
+    if (at() != '"') bad();
+    string(&s, &n);
+    if (string_is(s, n, "default")) return 0;
+    if (string_is(s, n, "implicit")) return 1;
+    if (string_is(s, n, "strictImplicit")) return 2;
+    if (string_is(s, n, "instImplicit")) return 3;
+    bad();
+  }
+
+  // ---- payloads -------------------------------------------------------------
+  enum Payload : u8 { P_NONE, P_NAME, P_LEVEL, P_EXPR, P_DECL, P_HEADER };
+  struct Row {
+    Payload pl = P_NONE;
+    u32 tag = 0, a = 0, b = 0, c = 0, flags = 0;
+    u32 lname = 0;           // let: binder name
+    u32 nkind = 0;           // names: NK_STR or NK_NUM
+    const u8* s = nullptr;   // string contents or digits (owned by sbuf or the line)
+    size_t sn = 0;
+    u32 list_at = 0, list_n = 0;
+    bool copied = false;
+  };
+  // Strings needed after more parsing are copied to the arena first.
+  void hold(Row& r) {
+    const Str* k = keep_str(r.s, r.sn);
+    r.s = k->s;
+    r.copied = true;
+  }
+
+  void name_str(Row& r) {
+    expect('{');
+    u32 seen = 0;
+    members([&](Key k) {
+      if (k == kPre) { once(seen, 1); r.a = idref(0); }
+      else if (k == kStr) { once(seen, 2); string(&r.s, &r.sn); hold(r); }
+      else bad();
+    });
+    if (seen != 3) bad();
+    r.pl = P_NAME;
+    r.nkind = NK_STR;
+  }
+  void name_num(Row& r) {
+    expect('{');
+    u32 seen = 0;
+    members([&](Key k) {
+      if (k == kPre) { once(seen, 1); r.a = idref(0); }
+      else if (k == kI) { once(seen, 2); nat_digits(&r.s, &r.sn); hold(r); }
+      else bad();
+    });
+    if (seen != 3) bad();
+    r.pl = P_NAME;
+    r.nkind = NK_NUM;
+  }
+  void expr_app(Row& r) {
+    expect('{');
+    u32 seen = 0;
+    members([&](Key k) {
+      if (k == kArg) { once(seen, 1); r.b = idref(2); }
+      else if (k == kFn) { once(seen, 2); r.a = idref(2); }
+      else bad();
+    });
+    if (seen != 3) bad();
+    r.pl = P_EXPR;
+    r.tag = T_APP;
+  }
+  void expr_binder(Row& r, u32 tag) {
+    expect('{');
+    u32 seen = 0, bi = 0, name = 0;
+    members([&](Key k) {
+      if (k == kBinderInfo) { once(seen, 1); bi = binder_info_value(); }
+      else if (k == kBody) { once(seen, 2); r.b = idref(2); }
+      else if (k == kName) { once(seen, 4); name = idref(0); }
+      else if (k == kType) { once(seen, 8); r.a = idref(2); }
+      else bad();
+    });
+    if (seen != 15) bad();
+    r.c = name | (bi << 30);
+    r.pl = P_EXPR;
+    r.tag = tag;
+  }
+  void expr_let(Row& r) {
+    expect('{');
+    u32 seen = 0;
+    members([&](Key k) {
+      if (k == kBody) { once(seen, 1); r.c = idref(2); }
+      else if (k == kName) { once(seen, 2); r.lname = idref(0); }
+      else if (k == kNondep) { once(seen, 4); r.flags = boolean() ? F_X : 0; }
+      else if (k == kType) { once(seen, 8); r.a = idref(2); }
+      else if (k == kValue) { once(seen, 16); r.b = idref(2); }
+      else bad();
+    });
+    if (seen != 31) bad();
+    r.pl = P_EXPR;
+    r.tag = T_LET;
+  }
+  void expr_const(Row& r) {
+    expect('{');
+    u32 seen = 0;
+    r.list_at = list.n;
+    members([&](Key k) {
+      if (k == kName) { once(seen, 1); r.a = idref(0); }
+      else if (k == kUs) { once(seen, 2); r.list_at = list.n; r.list_n = (u32)id_list(1); }
+      else bad();
+    });
+    if (seen != 3) bad();
+    r.pl = P_EXPR;
+    r.tag = T_CONST;
+  }
+  void expr_proj(Row& r) {
+    expect('{');
+    u32 seen = 0;
+    members([&](Key k) {
+      if (k == kIdx) { once(seen, 1); r.b = nat32(); }
+      else if (k == kStruct) { once(seen, 2); r.c = idref(2); }
+      else if (k == kTypeName) { once(seen, 4); r.a = idref(0); }
+      else bad();
+    });
+    if (seen != 7) bad();
+    r.pl = P_EXPR;
+    r.tag = T_PROJ;
+  }
+  void expr_mdata(Row& r) {
+    expect('{');
+    u32 seen = 0;
+    members([&](Key k) {
+      if (k == kData) {
+        once(seen, 1);
+        if (at() != '{') bad();
+        skip_value();
+      } else if (k == kExpr) {
+        once(seen, 2);
+        r.a = idref(2);
+      } else {
+        bad();
+      }
+    });
+    if (seen != 3) bad();
+    r.pl = P_EXPR;
+    r.tag = T_MDATA;
+  }
+
+  // ---- declarations ---------------------------------------------------------
+  struct D {
+    Decl d;
+    u32 seen = 0;
+    u32 all_at = 0, all_n = 0, lps_at = 0, lps_n = 0, ctors_at = 0, ctors_n = 0, rules_at = 0,
+        rules_n = 0;
+    D() {
+      memset((void*)&d, 0, sizeof d);
+      d.value = NONE;
+    }
+  };
+  enum : u32 {
+    S_NAME = 1, S_LPS = 2, S_TYPE = 4, S_VALUE = 8, S_ALL = 16, S_UNSAFE = 32, S_HINTS = 64,
+    S_SAFETY = 128, S_KIND = 256, S_CTORS = 512, S_ISREC = 1 << 10, S_NIDX = 1 << 11,
+    S_NNESTED = 1 << 12, S_NPARAMS = 1 << 13, S_REFL = 1 << 14, S_IMPRED = 1 << 15, S_ISK = 1 << 16,
+    S_PROJS = 1 << 17, S_ETA = 1 << 18, S_LARGE = 1 << 19, S_CIDX = 1 << 20, S_INDUCT = 1 << 21,
+    S_NFIELDS = 1 << 22, S_K = 1 << 23, S_NMINORS = 1 << 24, S_NMOTIVES = 1 << 25, S_RULES = 1 << 26
+  };
+  // Fields every declaration shares. True if the key was one of them.
+  bool common(D& x, Key k) {
+    if (k == kName) { once(x.seen, S_NAME); x.d.name = idref(0); return true; }
+    if (k == kType) { once(x.seen, S_TYPE); x.d.type = idref(2); return true; }
+    if (k == kLevelParams) {
+      once(x.seen, S_LPS);
+      x.lps_at = list.n;
+      x.lps_n = (u32)id_list(0);
+      return true;
+    }
+    return false;
+  }
+  void finish_lps(D& x) {
+    x.d.nlp = x.lps_n;
+    x.d.lps = keep_list(list.d + x.lps_at, x.lps_n) + 1;
+  }
+  void hints(D& x) {
+    if (at() == '"') {
+      const u8* s;
+      size_t n;
+      string(&s, &n);
+      if (string_is(s, n, "abbrev")) x.d.hint = HINT_ABBREV;
+      else if (string_is(s, n, "opaque")) x.d.hint = HINT_OPAQUE;
+      else bad();
+    } else if (at() == '{') {
+      p++;
+      ws();
+      if (at() != '"') bad();
+      const u8* b = p + 1;
+      const u8* t = str_close(b);
+      Key k = key_of(b, (size_t)(t - b));
+      if (k == kUnknown && memchr(b, '\\', (size_t)(t - b)) && unescape(b, t)) k = key_of(sbuf.d, sbuf.n);
+      if (k != kRegular) bad();
+      p = t + 1;
+      ws();
+      expect(':');
+      ws();
+      x.d.hint = HINT_REGULAR;
+      x.d.height = nat_mod32();
+      ws();
+      expect('}');
+    } else {
+      bad();
+    }
+  }
+  void decl_axiom() {
+    D x;
+    expect('{');
+    members([&](Key k) {
+      if (common(x, k)) return;
+      if (k == kIsUnsafe) { once(x.seen, S_UNSAFE); x.d.safety = boolean() ? UNSAFE : SAFE; }
+      else bad();
+    });
+    if (x.seen != (S_NAME | S_LPS | S_TYPE | S_UNSAFE)) bad();
+    x.d.kind = DK_AXIOM;
+    finish_lps(x);
+    emit_single(x.d);
+  }
+  void decl_def() {
+    D x;
+    expect('{');
+    members([&](Key k) {
+      if (common(x, k)) return;
+      if (k == kValue) { once(x.seen, S_VALUE); x.d.value = idref(2); }
+      else if (k == kAll) { once(x.seen, S_ALL); x.all_at = list.n; x.all_n = (u32)id_list(0); }
+      else if (k == kHints) { once(x.seen, S_HINTS); hints(x); }
+      else if (k == kSafety) {
+        once(x.seen, S_SAFETY);
+        const u8* s;
+        size_t n;
+        string(&s, &n);
+        if (string_is(s, n, "safe")) x.d.safety = SAFE;
+        else if (string_is(s, n, "unsafe")) x.d.safety = UNSAFE;
+        else if (string_is(s, n, "partial")) x.d.safety = PARTIAL;
+        else bad();
+      } else {
+        bad();
+      }
+    });
+    if (x.seen != (S_NAME | S_LPS | S_TYPE | S_VALUE | S_ALL | S_HINTS | S_SAFETY)) bad();
+    x.d.kind = DK_DEF;
+    finish_lps(x);
+    x.d.ext = keep_list(list.d + x.all_at, x.all_n);
+    emit_single(x.d);
+  }
+  void decl_thm() {
+    D x;
+    expect('{');
+    members([&](Key k) {
+      if (common(x, k)) return;
+      if (k == kValue) { once(x.seen, S_VALUE); x.d.value = idref(2); }
+      else if (k == kAll) { once(x.seen, S_ALL); x.all_at = list.n; x.all_n = (u32)id_list(0); }
+      else bad();
+    });
+    if (x.seen != (S_NAME | S_LPS | S_TYPE | S_VALUE | S_ALL)) bad();
+    x.d.kind = DK_THM;
+    finish_lps(x);
+    x.d.ext = keep_list(list.d + x.all_at, x.all_n);
+    emit_single(x.d);
+  }
+  void decl_opaque() {
+    D x;
+    expect('{');
+    members([&](Key k) {
+      if (common(x, k)) return;
+      if (k == kValue) { once(x.seen, S_VALUE); x.d.value = idref(2); }
+      else if (k == kAll) { once(x.seen, S_ALL); x.all_at = list.n; x.all_n = (u32)id_list(0); }
+      else if (k == kIsUnsafe) { once(x.seen, S_UNSAFE); x.d.safety = boolean() ? UNSAFE : SAFE; }
+      else bad();
+    });
+    if (x.seen != (S_NAME | S_LPS | S_TYPE | S_VALUE | S_ALL | S_UNSAFE)) bad();
+    x.d.kind = DK_OPAQUE;
+    finish_lps(x);
+    x.d.ext = keep_list(list.d + x.all_at, x.all_n);
+    emit_single(x.d);
+  }
+  void decl_quot() {
+    D x;
+    expect('{');
+    members([&](Key k) {
+      if (common(x, k)) return;
+      if (k == kKind) {
+        once(x.seen, S_KIND);
+        const u8* s;
+        size_t n;
+        string(&s, &n);
+        if (string_is(s, n, "type")) x.d.n1 = QK_TYPE;
+        else if (string_is(s, n, "ctor")) x.d.n1 = QK_CTOR;
+        else if (string_is(s, n, "lift")) x.d.n1 = QK_LIFT;
+        else if (string_is(s, n, "ind")) x.d.n1 = QK_IND;
+        else bad();
+      } else {
+        bad();
+      }
+    });
+    if (x.seen != (S_NAME | S_LPS | S_TYPE | S_KIND)) bad();
+    x.d.kind = DK_QUOT;
+    finish_lps(x);
+    emit_single(x.d);
+  }
+  void ind_type() {
+    D x;
+    expect('{');
+    members([&](Key k) {
+      if (common(x, k)) return;
+      switch (k) {
+        case kAll: once(x.seen, S_ALL); x.all_at = list.n; x.all_n = (u32)id_list(0); break;
+        case kCtors: once(x.seen, S_CTORS); x.ctors_at = list.n; x.ctors_n = (u32)id_list(0); break;
+        case kIsRec: once(x.seen, S_ISREC); if (boolean()) x.d.flags |= IF_REC; break;
+        case kIsUnsafe: once(x.seen, S_UNSAFE); x.d.safety = boolean() ? UNSAFE : SAFE; break;
+        case kNumIndices: once(x.seen, S_NIDX); x.d.n2 = nat32(); break;
+        case kNumNested: once(x.seen, S_NNESTED); x.d.n3 = nat32(); break;
+        case kNumParams: once(x.seen, S_NPARAMS); x.d.n1 = nat32(); break;
+        case kIsReflexive:
+          if (G.format != 31) bad();
+          once(x.seen, S_REFL);
+          if (boolean()) x.d.flags |= IF_REFLEXIVE;
+          break;
+        case kIsImpredicative:
+          if (G.format != 32) bad();
+          once(x.seen, S_IMPRED);
+          if (boolean()) x.d.flags |= IF_IMPREDICATIVE;
+          break;
+        case kIsK:
+          if (G.format != 32) bad();
+          once(x.seen, S_ISK);
+          if (boolean()) x.d.flags |= IF_K;
+          break;
+        case kHasProjections:
+          if (G.format != 32) bad();
+          once(x.seen, S_PROJS);
+          if (boolean()) x.d.flags |= IF_PROJECTIONS;
+          break;
+        case kHasEta:
+          if (G.format != 32) bad();
+          once(x.seen, S_ETA);
+          if (boolean()) x.d.flags |= IF_ETA;
+          break;
+        case kHasLargeElim:
+          if (G.format != 32) bad();
+          once(x.seen, S_LARGE);
+          if (boolean()) x.d.flags |= IF_LARGE_ELIM;
+          break;
+        default: bad();
+      }
+    });
+    u32 need = S_NAME | S_LPS | S_TYPE | S_ALL | S_CTORS | S_ISREC | S_UNSAFE | S_NIDX | S_NNESTED |
+               S_NPARAMS;
+    need |= G.format == 32 ? (S_IMPRED | S_ISK | S_PROJS | S_ETA | S_LARGE) : S_REFL;
+    if (x.seen != need) bad();
+    x.d.kind = DK_INDUCT;
+    finish_lps(x);
+    ext.clear();
+    ext.push(x.all_n);
+    ext.append(list.d + x.all_at, x.all_n);
+    ext.push(x.ctors_n);
+    ext.append(list.d + x.ctors_at, x.ctors_n);
+    u32* k = (u32*)arena.alloc((size_t)ext.n * 4);
+    memcpy(k, ext.d, (size_t)ext.n * 4);
+    x.d.ext = k;
+    dtypes.push(x.d);
+  }
+  void ind_ctor() {
+    D x;
+    expect('{');
+    members([&](Key k) {
+      if (common(x, k)) return;
+      switch (k) {
+        case kIsUnsafe: once(x.seen, S_UNSAFE); x.d.safety = boolean() ? UNSAFE : SAFE; break;
+        case kNumFields: once(x.seen, S_NFIELDS); x.d.n4 = nat32(); break;
+        case kNumParams: once(x.seen, S_NPARAMS); x.d.n3 = nat32(); break;
+        case kCidx: once(x.seen, S_CIDX); x.d.n2 = nat32(); break;
+        case kInduct: once(x.seen, S_INDUCT); x.d.n1 = idref(0); break;
+        default: bad();
+      }
+    });
+    if (x.seen != (S_NAME | S_LPS | S_TYPE | S_UNSAFE | S_NFIELDS | S_NPARAMS | S_CIDX | S_INDUCT)) bad();
+    x.d.kind = DK_CTOR;
+    finish_lps(x);
+    dctors.push(x.d);
+  }
+  void rec_rule() {
+    expect('{');
+    u32 seen = 0, ctor = 0, nf = 0, rhs = 0;
+    members([&](Key k) {
+      if (k == kCtor) { once(seen, 1); ctor = idref(0); }
+      else if (k == kNfields) { once(seen, 2); nf = nat32(); }
+      else if (k == kRhs) { once(seen, 4); rhs = idref(2); }
+      else bad();
+    });
+    if (seen != 7) bad();
+    list.push(ctor);
+    list.push(nf);
+    list.push(rhs);
+  }
+  void ind_rec() {
+    D x;
+    expect('{');
+    members([&](Key k) {
+      if (common(x, k)) return;
+      switch (k) {
+        case kAll: once(x.seen, S_ALL); x.all_at = list.n; x.all_n = (u32)id_list(0); break;
+        case kIsUnsafe: once(x.seen, S_UNSAFE); x.d.safety = boolean() ? UNSAFE : SAFE; break;
+        case kK: once(x.seen, S_K); if (boolean()) x.d.flags |= RF_K; break;
+        case kNumIndices: once(x.seen, S_NIDX); x.d.n2 = nat32(); break;
+        case kNumMinors: once(x.seen, S_NMINORS); x.d.n4 = nat32(); break;
+        case kNumMotives: once(x.seen, S_NMOTIVES); x.d.n3 = nat32(); break;
+        case kNumParams: once(x.seen, S_NPARAMS); x.d.n1 = nat32(); break;
+        case kRules:
+          once(x.seen, S_RULES);
+          x.rules_at = list.n;
+          elements([&] {
+            if (at() != '{') bad();
+            rec_rule();
+          });
+          x.rules_n = (list.n - x.rules_at) / 3;
+          break;
+        default: bad();
+      }
+    });
+    if (x.seen != (S_NAME | S_LPS | S_TYPE | S_ALL | S_UNSAFE | S_K | S_NIDX | S_NMINORS | S_NMOTIVES |
+                   S_NPARAMS | S_RULES))
+      bad();
+    x.d.kind = DK_REC;
+    finish_lps(x);
+    ext.clear();
+    ext.push(x.all_n);
+    ext.append(list.d + x.all_at, x.all_n);
+    ext.push(x.rules_n);
+    ext.append(list.d + x.rules_at, (size_t)x.rules_n * 3);
+    u32* k = (u32*)arena.alloc((size_t)ext.n * 4);
+    memcpy(k, ext.d, (size_t)ext.n * 4);
+    x.d.ext = k;
+    drecs.push(x.d);
+  }
+  void decl_inductive() {
+    expect('{');
+    u32 seen = 0;
+    dtypes.clear();
+    dctors.clear();
+    drecs.clear();
+    members([&](Key k) {
+      if (k == kTypes) {
+        once(seen, 1);
+        elements([&] {
+          if (at() != '{') bad();
+          ind_type();
+        });
+      } else if (k == kCtors) {
+        once(seen, 2);
+        elements([&] {
+          if (at() != '{') bad();
+          ind_ctor();
+        });
+      } else if (k == kRecs) {
+        once(seen, 4);
+        elements([&] {
+          if (at() != '{') bad();
+          ind_rec();
+        });
+      } else {
+        bad();
+      }
+    });
+    if (seen != 7) bad();
+    Task t;
+    t.first = ck->decls.n;
+    t.ntypes = dtypes.n;
+    t.nctors = dctors.n;
+    t.nrecs = drecs.n;
+    t.kind = TK_INDUCT;
+    t.rows_end = ck->known[2] ? ck->next[2] : NONE;
+    u32 task = ck->tasks.n;
+    for (u32 i = 0; i < dtypes.n; i++) { dtypes[i].task = task; ck->decls.push(dtypes[i]); }
+    for (u32 i = 0; i < dctors.n; i++) { dctors[i].task = task; ck->decls.push(dctors[i]); }
+    for (u32 i = 0; i < drecs.n; i++) { drecs[i].task = task; ck->decls.push(drecs[i]); }
+    ck->tasks.push(t);
+  }
+  void emit_single(Decl& d) {
+    Task t;
+    t.first = ck->decls.n;
+    t.ntypes = t.nctors = t.nrecs = 0;
+    t.kind = TK_DECL;
+    t.rows_end = ck->known[2] ? ck->next[2] : NONE;
+    d.task = ck->tasks.n;
+    ck->decls.push(d);
+    ck->tasks.push(t);
+  }
+
+  // ---- one line, general form ------------------------------------------------
+  // The line is [b, e). Returns true if it was the meta header.
+  bool general_line(const u8* b, const u8* end) {
+    p = b;
+    e = end;
+    depth = 0;
+    list.clear();
+    ws();
+    expect('{');
+    int idx_kind = 0;   // 1 in, 2 il, 3 ie
+    u64 idx = 0;
+    Row r;
+    members([&](Key k) {
+      switch (k) {
+        case kIn: case kIl: case kIe:
+          if (idx_kind) bad();
+          idx = nat();
+          idx_kind = k == kIn ? 1 : k == kIl ? 2 : 3;
+          return;
+        default: break;
+      }
+      if (r.pl != P_NONE) bad();
+      switch (k) {
+        case kBvar: {
+          u64 v = nat();
+          r.a = v > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)v;
+          r.pl = P_EXPR;
+          r.tag = T_BVAR;
+          break;
+        }
+        case kSort: r.a = idref(1); r.pl = P_EXPR; r.tag = T_SORT; break;
+        case kSucc: r.a = idref(1); r.pl = P_LEVEL; r.tag = L_SUCC; break;
+        case kParam: r.a = idref(0); r.pl = P_LEVEL; r.tag = L_PARAM; break;
+        case kMax: case kImax: {
+          u32 at0 = list.n;
+          if (id_list(1) != 2) bad();
+          r.a = list[at0];
+          r.b = list[at0 + 1];
+          r.pl = P_LEVEL;
+          r.tag = k == kMax ? L_MAX : L_IMAX;
+          break;
+        }
+        case kStr: name_str(r); break;
+        case kNum: name_num(r); break;
+        case kApp: expr_app(r); break;
+        case kLam: expr_binder(r, T_LAM); break;
+        case kForallE: expr_binder(r, T_PI); break;
+        case kLetE: expr_let(r); break;
+        case kConst: expr_const(r); break;
+        case kProj: expr_proj(r); break;
+        case kMdata: expr_mdata(r); break;
+        case kNatVal: {
+          // a quoted decimal; with escapes it is decoded first
+          if (at() != '"') bad();
+          string(&r.s, &r.sn);
+          if (r.sn == 0) bad();
+          for (size_t i = 0; i < r.sn; i++) if (r.s[i] < '0' || r.s[i] > '9') bad();
+          hold(r);
+          r.pl = P_EXPR;
+          r.tag = T_NAT;
+          break;
+        }
+        case kStrVal:
+          string(&r.s, &r.sn);
+          hold(r);
+          r.pl = P_EXPR;
+          r.tag = T_STR;
+          break;
+        case kByteArrayVal: {
+          if (G.format != 32) bad();
+          string(&r.s, &r.sn);
+          if (r.sn % 2) bad();
+          Str* k2 = (Str*)arena.alloc(4 + r.sn / 2 + 1);
+          k2->len = (u32)(r.sn / 2);
+          for (size_t i = 0; i < r.sn; i += 2) {
+            u8 h = r.s[i], l = r.s[i + 1];
+            int hv = (h >= '0' && h <= '9') ? h - '0' : (h >= 'a' && h <= 'f') ? h - 'a' + 10 : -1;
+            int lv = (l >= '0' && l <= '9') ? l - '0' : (l >= 'a' && l <= 'f') ? l - 'a' + 10 : -1;
+            if (hv < 0 || lv < 0) bad();
+            k2->s[i / 2] = (u8)(hv * 16 + lv);
+          }
+          r.s = (const u8*)k2;
+          r.pl = P_EXPR;
+          r.tag = T_BYTES;
+          break;
+        }
+        case kAxiom: decl_axiom(); r.pl = P_DECL; break;
+        case kDef: decl_def(); r.pl = P_DECL; break;
+        case kThm: decl_thm(); r.pl = P_DECL; break;
+        case kOpaque: decl_opaque(); r.pl = P_DECL; break;
+        case kQuot: decl_quot(); r.pl = P_DECL; break;
+        case kInductive: decl_inductive(); r.pl = P_DECL; break;
+        case kMeta:
+          if (at() != '{') bad();
+          skip_value();
+          r.pl = P_HEADER;
+          break;
+        default: bad();
+      }
+    });
+    ws();
+    if (p != e) bad();
+    switch (r.pl) {
+      case P_NAME:
+        if (idx_kind != 1) bad();
+        if (r.nkind == NK_STR) {
+          // the contents are already in the arena
+          ref(0, r.a);
+          define(0, idx);
+          NameEnt& en = G.names[idx];
+          put_field(en.pre, r.a);
+          if (r.sn > 0x3FFFFFFFu) decline("name too long");
+          put_field(en.len_kind, (u32)r.sn | (NK_STR << 30));
+          put_field(en.str, r.s);
+        } else {
+          put_name_num(idx, r.a, r.s, r.sn);
+        }
+        return false;
+      case P_LEVEL:
+        if (idx_kind != 2) bad();
+        put_level(idx, r.tag, r.a, r.b);
+        return false;
+      case P_EXPR:
+        if (idx_kind != 3) bad();
+        switch (r.tag) {
+          case T_CONST: put_const(idx, r.a, list.d + r.list_at, r.list_n); break;
+          case T_NAT: put_nat(idx, r.s, r.sn); break;
+          case T_STR:
+            put_ptr(idx, T_STR, (const void*)(r.s - 4), 0);
+            ck->crefs.push(((u64)idx << 32) | CREF_STR);
+            break;
+          case T_BYTES:
+            put_ptr(idx, T_BYTES, (const void*)r.s, 0);
+            ck->crefs.push(((u64)idx << 32) | CREF_BYTES);
+            break;
+          default:
+            put(idx, r.tag | r.flags, r.a, r.b, r.c);
+            if (r.tag == T_LET) ck->lets.push(((u64)idx << 32) | r.lname);
+            break;
+        }
+        return false;
+      case P_DECL:
+        if (idx_kind != 0) bad();
+        return false;
+      case P_HEADER:
+        if (idx_kind != 0) bad();
+        return true;
+      default:
+        bad();
+    }
+  }
+
+  // ---- a whole chunk ---------------------------------------------------------
+  void parse(const u8* begin, const u8* limit, bool first_chunk);
+};
+
+// ---------------------------------------------------------------------------
+// The fast path: rows exactly as lean4export writes them.
+
+constexpr u64 lit_val(const char* s, size_t n, size_t off) {
+  u64 v = 0;
+  for (size_t i = 0; i < 8 && off + i < n; i++) v |= (u64)(u8)s[off + i] << (8 * i);
+  return v;
+}
+constexpr u64 lit_mask(size_t n, size_t off) {
+  size_t k = n > off ? (n - off < 8 ? n - off : 8) : 0;
+  return k == 8 ? ~(u64)0 : (((u64)1 << (8 * k)) - 1);
+}
+// A string literal of at most 32 bytes as four masked words, compared with
+// unaligned loads. The buffer is padded, so reading past the data is safe.
+struct Lit {
+  u64 v[4];
+  u64 m[4];
+  u32 n;
+};
+template <size_t N> constexpr Lit make_lit(const char (&s)[N]) {
+  Lit l{};
+  l.n = (u32)(N - 1);
+  for (size_t w = 0; w < 4; w++) {
+    l.v[w] = lit_val(s, N - 1, w * 8);
+    l.m[w] = lit_mask(N - 1, w * 8);
+  }
+  return l;
+}
+template <Lit L> FORCE_INLINE bool eq_lit(const u8* p) {
+  if ((load64(p) & L.m[0]) != L.v[0]) return false;
+  if constexpr (L.n > 8) {
+    if ((load64(p + 8) & L.m[1]) != L.v[1]) return false;
+  }
+  if constexpr (L.n > 16) {
+    if ((load64(p + 16) & L.m[2]) != L.v[2]) return false;
+  }
+  if constexpr (L.n > 24) {
+    if ((load64(p + 24) & L.m[3]) != L.v[3]) return false;
+  }
+  return true;
+}
+#define EQ(p, s) eq_lit<make_lit(s)>(p)
+#define EQ8(p, s) EQ(p, s)
+#define EQ16(p, s) EQ(p, s)
+#define EQ24(p, s) EQ(p, s)
+#define SKIP(s) (p += sizeof(s) - 1)
+
+// A JSON natural number of at most ten digits, no leading zero.
+FORCE_INLINE bool fast_num(const u8*& p, u32& out) {
+  const u8* s = p;
+  u32 d = (u32)*p - '0';
+  if (d > 9) return false;
+  u64 v = d;
+  p++;
+  if (d == 0) {
+    if ((u32)*p - '0' <= 9) return false;
+    out = 0;
+    return true;
+  }
+  for (;;) {
+    d = (u32)*p - '0';
+    if (d > 9) break;
+    v = v * 10 + d;
+    p++;
+  }
+  if (p - s > 10 || v > 0xFFFFFFFFull) return false;
+  out = (u32)v;
+  return true;
+}
+
+// The binder annotation and the comma after it; p is after `"binderInfo":`.
+FORCE_INLINE bool fast_binfo(const u8*& p, u32& bi) {
+  if (EQ16(p, "\"default\",")) { p += 10; bi = 0; return true; }
+  if (EQ16(p, "\"implicit\",")) { p += 11; bi = 1; return true; }
+  if (EQ16(p, "\"instImplicit\",")) { p += 15; bi = 3; return true; }
+  if (EQ24(p, "\"strictImplicit\",")) { p += 17; bi = 2; return true; }
+  return false;
+}
+
+// Tries the row at pp. On success the row is stored and pp moves past its
+// newline. On failure nothing has been done.
+FORCE_INLINE bool Worker::fast_line(const u8*& pp) {
+  const u8* p = pp;
+  u32 a, b, c, ie;
+#define END_ROW()                                                              \
+  do {                                                                         \
+    if (p[0] != '}') return false;                                             \
+    if (p[1] == '\n') p += 2;                                                  \
+    else if (p + 1 == data_end && at_file_end) p += 1;                         \
+    else return false;                                                         \
+  } while (0)
+#define END_ROW2()                                                             \
+  do {                                                                         \
+    if (p[0] != '}' || p[1] != '}') return false;                              \
+    if (p[2] == '\n') p += 3;                                                  \
+    else if (p + 2 == data_end && at_file_end) p += 2;                         \
+    else return false;                                                         \
+  } while (0)
+  if (EQ8(p, "{\"app\":{")) {
+    p += 8;
+    if (!EQ8(p, "\"arg\":")) return false;
+    SKIP("\"arg\":");
+    if (!fast_num(p, b)) return false;
+    if (!EQ8(p, ",\"fn\":")) return false;
+    SKIP(",\"fn\":");
+    if (!fast_num(p, a)) return false;
+    if (!EQ8(p, "},\"ie\":")) return false;
+    SKIP("},\"ie\":");
+    if (!fast_num(p, ie)) return false;
+    END_ROW();
+    ref(2, a);
+    ref(2, b);
+    put(ie, T_APP, a, b, 0);
+    pp = p;
+    return true;
+  }
+  if (EQ8(p, "{\"ie\":")) {
+    SKIP("{\"ie\":");
+    if (!fast_num(p, ie)) return false;
+    if (EQ8(p, ",\"lam\":{")) {
+      p += 8;
+      u32 bi;
+      if (!EQ16(p, "\"binderInfo\":")) return false;
+      SKIP("\"binderInfo\":");
+      if (!fast_binfo(p, bi)) return false;
+      if (!EQ8(p, "\"body\":")) return false;
+      SKIP("\"body\":");
+      if (!fast_num(p, b)) return false;
+      if (!EQ8(p, ",\"name\":")) return false;
+      SKIP(",\"name\":");
+      if (!fast_num(p, c)) return false;
+      if (!EQ8(p, ",\"type\":")) return false;
+      SKIP(",\"type\":");
+      if (!fast_num(p, a)) return false;
+      END_ROW2();
+      ref(2, a);
+      ref(2, b);
+      ref(0, c);
+      put(ie, T_LAM, a, b, c | (bi << 30));
+      pp = p;
+      return true;
+    }
+    if (EQ8(p, ",\"sort\":")) {
+      p += 8;
+      if (!fast_num(p, a)) return false;
+      END_ROW();
+      ref(1, a);
+      put(ie, T_SORT, a, 0, 0);
+      pp = p;
+      return true;
+    }
+    if (EQ16(p, ",\"proj\":{\"idx\":")) {
+      SKIP(",\"proj\":{\"idx\":");
+      if (!fast_num(p, b)) return false;
+      if (!EQ16(p, ",\"struct\":")) return false;
+      SKIP(",\"struct\":");
+      if (!fast_num(p, c)) return false;
+      if (!EQ16(p, ",\"typeName\":")) return false;
+      SKIP(",\"typeName\":");
+      if (!fast_num(p, a)) return false;
+      END_ROW2();
+      ref(0, a);
+      ref(2, c);
+      put(ie, T_PROJ, a, b, c);
+      pp = p;
+      return true;
+    }
+    if (EQ16(p, ",\"letE\":{\"body\":")) {
+      SKIP(",\"letE\":{\"body\":");
+      u32 body, name, type, value, nd;
+      if (!fast_num(p, body)) return false;
+      if (!EQ8(p, ",\"name\":")) return false;
+      SKIP(",\"name\":");
+      if (!fast_num(p, name)) return false;
+      if (EQ16(p, ",\"nondep\":false,")) { SKIP(",\"nondep\":false,"); nd = 0; }
+      else if (EQ16(p, ",\"nondep\":true,")) { SKIP(",\"nondep\":true,"); nd = F_X; }
+      else return false;
+      if (!EQ8(p, "\"type\":")) return false;
+      SKIP("\"type\":");
+      if (!fast_num(p, type)) return false;
+      if (!EQ16(p, ",\"value\":")) return false;
+      SKIP(",\"value\":");
+      if (!fast_num(p, value)) return false;
+      END_ROW2();
+      ref(2, body);
+      ref(0, name);
+      ref(2, type);
+      ref(2, value);
+      put(ie, T_LET | nd, type, value, body);
+      ck->lets.push(((u64)ie << 32) | name);
+      pp = p;
+      return true;
+    }
+    if (EQ16(p, ",\"natVal\":\"")) {
+      SKIP(",\"natVal\":\"");
+      const u8* s = p;
+      while ((u32)*p - '0' <= 9) p++;
+      if (p == s || p[0] != '"') return false;
+      size_t n = (size_t)(p - s);
+      p++;
+      END_ROW();
+      put_nat(ie, s, n);
+      pp = p;
+      return true;
+    }
+    if (EQ16(p, ",\"strVal\":\"")) {
+      SKIP(",\"strVal\":\"");
+      const u8* s = p;
+      // plain ASCII without escapes only
+      for (;;) {
+        u8 ch = *p;
+        if (ch == '"') break;
+        if (ch < 32 || ch == '\\' || ch >= 0x80) return false;
+        p++;
+      }
+      size_t n = (size_t)(p - s);
+      p++;
+      END_ROW();
+      put_ptr(ie, T_STR, keep_str(s, n), 0);
+      ck->crefs.push(((u64)ie << 32) | CREF_STR);
+      pp = p;
+      return true;
+    }
+    return false;
+  }
+  if (EQ16(p, "{\"const\":{\"name\":")) {
+    SKIP("{\"const\":{\"name\":");
+    if (!fast_num(p, a)) return false;
+    if (!EQ8(p, ",\"us\":[")) return false;
+    SKIP(",\"us\":[");
+    u32 us[8];
+    u32 n = 0;
+    if (*p == ']') {
+      p++;
+    } else {
+      for (;;) {
+        if (n == 8) return false;
+        if (!fast_num(p, us[n])) return false;
+        n++;
+        if (*p == ',') { p++; continue; }
+        if (*p == ']') { p++; break; }
+        return false;
+      }
+    }
+    if (!EQ8(p, "},\"ie\":")) return false;
+    SKIP("},\"ie\":");
+    if (!fast_num(p, ie)) return false;
+    END_ROW();
+    ref(0, a);
+    for (u32 i = 0; i < n; i++) ref(1, us[i]);
+    put_const(ie, a, us, n);
+    pp = p;
+    return true;
+  }
+  if (EQ8(p, "{\"bvar\":")) {
+    p += 8;
+    if (!fast_num(p, a)) return false;
+    if (!EQ8(p, ",\"ie\":")) return false;
+    SKIP(",\"ie\":");
+    if (!fast_num(p, ie)) return false;
+    END_ROW();
+    put(ie, T_BVAR, a, 0, 0);
+    pp = p;
+    return true;
+  }
+  if (EQ16(p, "{\"forallE\":{")) {
+    SKIP("{\"forallE\":{");
+    u32 bi;
+    if (!EQ16(p, "\"binderInfo\":")) return false;
+    SKIP("\"binderInfo\":");
+    if (!fast_binfo(p, bi)) return false;
+    if (!EQ8(p, "\"body\":")) return false;
+    SKIP("\"body\":");
+    if (!fast_num(p, b)) return false;
+    if (!EQ8(p, ",\"name\":")) return false;
+    SKIP(",\"name\":");
+    if (!fast_num(p, c)) return false;
+    if (!EQ8(p, ",\"type\":")) return false;
+    SKIP(",\"type\":");
+    if (!fast_num(p, a)) return false;
+    if (!EQ8(p, "},\"ie\":")) return false;
+    SKIP("},\"ie\":");
+    if (!fast_num(p, ie)) return false;
+    END_ROW();
+    ref(2, a);
+    ref(2, b);
+    ref(0, c);
+    put(ie, T_PI, a, b, c | (bi << 30));
+    pp = p;
+    return true;
+  }
+  if (EQ8(p, "{\"in\":")) {
+    SKIP("{\"in\":");
+    u32 in;
+    if (!fast_num(p, in)) return false;
+    if (!EQ16(p, ",\"str\":{\"pre\":")) return false;
+    SKIP(",\"str\":{\"pre\":");
+    if (!fast_num(p, a)) return false;
+    if (!EQ8(p, ",\"str\":\"")) return false;
+    SKIP(",\"str\":\"");
+    const u8* s = p;
+    for (;;) {
+      u8 ch = *p;
+      if (ch == '"') break;
+      if (ch < 32 || ch == '\\' || ch >= 0x80) return false;
+      p++;
+    }
+    size_t n = (size_t)(p - s);
+    p++;
+    END_ROW2();
+    put_name_str(in, a, s, n);
+    pp = p;
+    return true;
+  }
+  return false;
+#undef END_ROW
+#undef END_ROW2
+}
+
+void Worker::parse(const u8* begin, const u8* limit, bool first_chunk) {
+  // Lines that start in [begin, limit) are ours. The data extends to
+  // data_end, which is past the end of the last such line.
+  const u8* q = begin;
+  u64 lines = 0;
+  if (first_chunk && q < limit) {
+    // the header
+    const u8* nl = (const u8*)memchr(q, '\n', (size_t)(data_end - q));
+    const u8* end = nl ? nl : data_end;
+    if (!general_line(q, end)) bad();
+    q = nl ? nl + 1 : data_end;
+    lines++;
+  }
+  while (q < limit) {
+    lines++;
+    if (LIKELY(!g_general_only) && LIKELY(fast_line(q))) continue;
+    const u8* nl = (const u8*)memchr(q, '\n', (size_t)(data_end - q));
+    const u8* end = nl ? nl : data_end;
+    if (general_line(q, end)) bad();   // a header after the first line
+    q = nl ? nl + 1 : data_end;
+  }
+  ck->lines = lines;
+}
+
+// ---------------------------------------------------------------------------
+// The header: which format is this?
+
+// Returns 31, 32, or 0 for a format this checker does not know (decline).
+// Throws ParseError if the line is not a well-formed header.
+int header_format(Worker& w, const u8* b, const u8* end) {
+  // Validate the line as a whole first.
+  Chunk scratch;
+  scratch.known[0] = scratch.known[1] = scratch.known[2] = true;
+  w.ck = &scratch;
+  if (!w.general_line(b, end)) bad();
+  // Now find meta.format.version. The line is known to be well formed.
+  w.p = b;
+  w.e = end;
+  w.ws();
+  w.expect('{');
+  int found = 0;
+  int fmt = 32;
+  Vec<u8> ver;
+  w.members([&](Key k) {
+    if (k != kMeta) bad();
+    w.expect('{');
+    // members of meta: arbitrary keys
+    w.ws();
+    if (w.at() == '}') { w.p++; return; }
+    for (;;) {
+      const u8* s;
+      size_t n;
+      w.string(&s, &n);
+      bool is_format = n == 6 && memcmp(s, "format", 6) == 0;
+      w.ws();
+      w.expect(':');
+      w.ws();
+      if (is_format && w.at() == '{') {
+        w.p++;
+        w.ws();
+        if (w.at() == '}') {
+          w.p++;
+        } else {
+          for (;;) {
+            w.string(&s, &n);
+            bool is_version = n == 7 && memcmp(s, "version", 7) == 0;
+            w.ws();
+            w.expect(':');
+            w.ws();
+            if (is_version && w.at() == '"') {
+              w.string(&s, &n);
+              ver.clear();
+              ver.append(s, n);
+              found++;
+            } else {
+              if (is_version) found += 2;   // a version that is not a string
+              w.skip_value();
+            }
+            w.ws();
+            if (w.at() == ',') { w.p++; w.ws(); continue; }
+            if (w.at() == '}') { w.p++; break; }
+            bad();
+          }
+        }
+      } else {
+        if (is_format) found += 2;
+        w.skip_value();
+      }
+      w.ws();
+      if (w.at() == ',') { w.p++; w.ws(); continue; }
+      if (w.at() == '}') { w.p++; break; }
+      bad();
+    }
+  });
+  if (found == 0) return 32;   // Lean's reader does not look at the header
+  if (found != 1) return 0;
+  // major.minor
+  size_t i = 0;
+  u64 major = 0, minor = 0;
+  if (ver.n == 0 || ver[0] < '0' || ver[0] > '9') return 0;
+  while (i < ver.n && ver[i] >= '0' && ver[i] <= '9' && major < 1000) major = major * 10 + (ver[i++] - '0');
+  if (i >= ver.n || ver[i] != '.') return 0;
+  i++;
+  if (i >= ver.n || ver[i] < '0' || ver[i] > '9') return 0;
+  while (i < ver.n && ver[i] >= '0' && ver[i] <= '9' && minor < 1000) minor = minor * 10 + (ver[i++] - '0');
+  if (major != 3) return 0;
+  if (minor <= 1) fmt = 31;
+  else if (minor == 2) fmt = 32;
+  else return 0;
+  return fmt;
+}
+
+// ---------------------------------------------------------------------------
+// Name index.
+
+u64 name_key_hash(u32 pre, u32 kind, const u8* s, size_t n, u64 num) {
+  if (kind == NK_NUM) return hash3(pre, 0x6e756d, num);
+  return hash_bytes(s, n, hash2(pre, kind));
+}
+u64 name_ent_hash(const NameEnt& en) {
+  return name_key_hash(en.pre, name_kind(en), en.str, name_len(en), en.num);
+}
+bool name_ent_eq(const NameEnt& x, const NameEnt& y) {
+  if (x.pre != y.pre || x.len_kind != y.len_kind) return false;
+  if (name_kind(x) == NK_NUM) return x.num == y.num;
+  return memcmp(x.str, y.str, name_len(x)) == 0;
+}
+
+// Insert name id into the index. Returns the id already there with the same
+// content, or NONE.
+u32 name_index_insert(u32 id) {
+  const NameEnt& en = G.names[id];
+  u32 i = (u32)name_ent_hash(en) & G.name_index_mask;
+  for (;;) {
+    u32 cur = __atomic_load_n(&G.name_index[i], __ATOMIC_ACQUIRE);
+    if (cur == 0) {
+      u32 expect = 0;
+      if (__atomic_compare_exchange_n(&G.name_index[i], &expect, id + 1, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE))
+        return NONE;
+      cur = expect;
+    }
+    if (cur - 1 != id && name_ent_eq(G.names[cur - 1], en)) return cur - 1;
+    if (cur - 1 == id) return NONE;
+    i = (i + 1) & G.name_index_mask;
+  }
+}
+
+// Give every well-known name an id, adding the ones the export lacks.
+void add_wellknown_names() {
+  auto intern = [](const char* dotted) -> u32 {
+    u32 cur = 0;
+    const char* p = dotted;
+    while (*p) {
+      const char* q = p;
+      while (*q && *q != '.') q++;
+      size_t len = (size_t)(q - p);
+      u32 found = find_name_str(cur, (const u8*)p, len);
+      if (found == NONE) {
+        if (G.nnames >= G.name_cap) decline("name table full");
+        NameEnt& e = G.names[G.nnames];
+        e.pre = cur;
+        e.len_kind = (u32)len | (NK_STR << 30);
+        u8* k = (u8*)xmalloc(len + 1);
+        memcpy(k, p, len);
+        k[len] = 0;
+        e.str = k;
+        found = G.nnames++;
+        name_index_insert(found);
+      }
+      cur = found;
+      p = *q ? q + 1 : q;
+    }
+    return cur;
+  };
+#define X(id, str) WK.id = intern(str);
+  WK_NAMES(X)
+#undef X
+}
+
+template <class F> void run_parallel(int threads, F&& f) {
+  if (threads <= 1) {
+    f(0);
+    return;
+  }
+  std::vector<std::thread> ts;
+  for (int t = 1; t < threads; t++) ts.emplace_back([&f, t] { f(t); });
+  f(0);
+  for (auto& t : ts) t.join();
+}
+
+}  // namespace
+
+u32 find_name_str(u32 pre, const u8* s, size_t len) {
+  if (!G.name_index) return NONE;
+  u32 i = (u32)name_key_hash(pre, NK_STR, s, len, 0) & G.name_index_mask;
+  for (;;) {
+    u32 cur = G.name_index[i];
+    if (cur == 0) return NONE;
+    const NameEnt& en = G.names[cur - 1];
+    if (en.pre == pre && en.len_kind == ((u32)len | (NK_STR << 30)) && memcmp(en.str, s, len) == 0)
+      return cur - 1;
+    i = (i + 1) & G.name_index_mask;
+  }
+}
+
+u32 find_name_num(u32 pre, u64 v) {
+  if (!G.name_index) return NONE;
+  u32 i = (u32)name_key_hash(pre, NK_NUM, nullptr, 0, v) & G.name_index_mask;
+  for (;;) {
+    u32 cur = G.name_index[i];
+    if (cur == 0) return NONE;
+    const NameEnt& en = G.names[cur - 1];
+    if (en.pre == pre && en.len_kind == (NK_NUM << 30) && en.num == v) return cur - 1;
+    i = (i + 1) & G.name_index_mask;
+  }
+}
+
+u32 export_let_name(u32 gid) {
+  u32 lo = 0, hi = G.nlets;
+  while (lo < hi) {
+    u32 mid = lo + (hi - lo) / 2;
+    u32 id = (u32)(G.lets[mid] >> 32);
+    if (id == gid) return (u32)G.lets[mid];
+    if (id < gid) lo = mid + 1;
+    else hi = mid;
+  }
+  return 0;
+}
+
+u32 find_name_path(const char* dotted) {
+  u32 cur = 0;
+  const char* s = dotted;
+  while (*s) {
+    const char* dot = strchr(s, '.');
+    size_t n = dot ? (size_t)(dot - s) : strlen(s);
+    cur = find_name_str(cur, (const u8*)s, n);
+    if (cur == NONE) return NONE;
+    s += n;
+    if (*s == '.') s++;
+  }
+  return cur;
+}
+
+bool name_eq_content(u32 a, u32 b) {
+  while (a != b) {
+    if (a == 0 || b == 0) return false;
+    const NameEnt& x = G.names[a];
+    const NameEnt& y = G.names[b];
+    if (x.len_kind != y.len_kind) return false;
+    if (name_kind(x) == NK_NUM) {
+      if (x.num != y.num) return false;
+    } else if (memcmp(x.str, y.str, name_len(x)) != 0) {
+      return false;
+    }
+    a = x.pre;
+    b = y.pre;
+  }
+  return true;
+}
+
+char* name_to_string(u32 id) {
+  Vec<u32> parts;
+  for (u32 c = id; c != 0 && c < G.nnames; c = G.names[c].pre) parts.push(c);
+  Vec<char> out;
+  if (parts.n == 0) {
+    const char* anon = "[anonymous]";
+    out.append(anon, strlen(anon));
+  }
+  for (u32 i = parts.n; i-- > 0;) {
+    const NameEnt& en = G.names[parts[i]];
+    if (out.n) out.push('.');
+    if (name_kind(en) == NK_NUM) {
+      char tmp[32];
+      int k = snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)en.num);
+      out.append(tmp, (size_t)k);
+    } else {
+      out.append((const char*)en.str, name_len(en));
+    }
+  }
+  out.push(0);
+  char* r = out.d;
+  out.d = nullptr;
+  out.n = out.cap = 0;
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// Attributes that had to wait for another chunk.
+
+namespace {
+
+// Settle one row, its parts first. Several threads may settle the same row at
+// once: they all store the same word.
+void settle_row(u32 root, Vec<u32>& stack) {
+  stack.clear();
+  stack.push(root);
+  while (stack.n) {
+    u32 id = stack.back();
+    Node& n = G.nodes[id];
+    u32 w = get_field(n.w);
+    if (w & F_READY) {
+      stack.n--;
+      continue;
+    }
+    u32 at = row_attrs(node_tag(w), n.a, n.b, n.c);
+    if (at) {
+      put_field(n.w, w | at);
+      stack.n--;
+      continue;
+    }
+    auto part = [&](u32 k) {
+      if (!(get_field(G.nodes[k].w) & F_READY)) stack.push(k);
+    };
+    switch (node_tag(w)) {
+      case T_APP: case T_LAM: case T_PI: part(n.a); part(n.b); break;
+      case T_LET: part(n.a); part(n.b); part(n.c); break;
+      case T_PROJ: part(n.c); break;
+      case T_MDATA: part(n.a); break;
+      default: bug(__FILE__, __LINE__, "a row whose attributes cannot be settled");
+    }
+  }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Reading.
+
+namespace {
+
+const size_t CHUNK = (size_t)2 << 20;
+
+struct Reader {
+  int fd = -1;
+  u64 size = 0;
+  u64 nchunks = 0;
+  Chunk* chunks = nullptr;
+  std::atomic<u64> next_chunk{0};
+  std::atomic<bool> failed{false};
+  std::vector<Worker*> workers;
+
+  // Read [off, off + want) into w.buf, zero padded. Returns the byte count.
+  size_t fill(Worker& w, u64 off, size_t want, size_t keep) {
+    if (off + want > size) want = (size_t)(size - off);
+    w.buf.reserve(keep + want + PAD);
+    size_t got = 0;
+    while (got < want) {
+      ssize_t r = pread(fd, w.buf.d + keep + got, want - got, (off_t)(off + got));
+      if (r < 0) decline("cannot read the export");
+      if (r == 0) break;
+      got += (size_t)r;
+    }
+    memset(w.buf.d + keep + got, 0, PAD);
+    return got;
+  }
+
+  void work(int t) {
+    Worker& w = *workers[t];
+    for (;;) {
+      u64 ci = next_chunk.fetch_add(1);
+      if (ci >= nchunks || failed.load(std::memory_order_relaxed)) break;
+      Chunk& ck = chunks[ci];
+      w.ck = &ck;
+      if (ci == 0) {
+        ck.known[0] = ck.known[1] = ck.known[2] = true;
+        ck.first[0] = ck.next[0] = 1;
+        ck.first[1] = ck.next[1] = 1;
+        ck.first[2] = ck.next[2] = 0;
+      }
+      u64 start = ci * CHUNK;
+      u64 stop = start + CHUNK < size ? start + CHUNK : size;
+      // One byte before the chunk tells whether a line starts at its start.
+      u64 from = ci == 0 ? 0 : start - 1;
+      size_t have = fill(w, from, (size_t)(stop - from) + 4096, 0);
+      const u8* base = w.buf.d;
+      const u8* begin = base;
+      if (ci != 0) {
+        const u8* nl = (const u8*)memchr(base, '\n', have < (size_t)(stop - from) ? have : (size_t)(stop - from));
+        if (!nl) continue;   // no line starts in this chunk
+        begin = nl + 1;
+      }
+      // Extend the data until the last line that starts before `stop` ends.
+      for (;;) {
+        u64 end_off = from + have;
+        if (end_off >= size) break;
+        // Is there a newline at or after the last byte of the chunk proper?
+        size_t tail_from = (size_t)(stop - from) - 1;
+        if (have > tail_from && memchr(w.buf.d + tail_from, '\n', have - tail_from)) break;
+        size_t more = have < ((size_t)1 << 30) ? have : ((size_t)1 << 30);
+        if (more < 65536) more = 65536;
+        size_t off_begin = (size_t)(begin - w.buf.d);
+        size_t got = fill(w, end_off, more, have);
+        begin = w.buf.d + off_begin;
+        base = w.buf.d;
+        if (got == 0) break;
+        have += got;
+      }
+      w.data_end = w.buf.d + have;
+      w.at_file_end = from + have >= size;
+      const u8* limit = w.buf.d + (size_t)(stop - from);
+      try {
+        w.parse(begin, limit, ci == 0);
+      } catch (const ParseError&) {
+        ck.failed = true;
+        failed.store(true);
+      }
+    }
+  }
+};
+
+}  // namespace
+
+int read_export(const char* path, int threads, bool verbose) {
+  double t0 = now_seconds();
+  Reader R;
+  R.fd = open(path, O_RDONLY);
+  if (R.fd < 0) {
+    fprintf(stderr, "cannot open %s\n", path);
+    _exit(EXIT_DECLINE);
+  }
+  struct stat st;
+  if (fstat(R.fd, &st) != 0) decline("cannot stat the export");
+  R.size = (u64)st.st_size;
+  G.file_size = R.size;
+  if (threads < 1) threads = 1;
+
+  // Capacities follow from the shortest possible row of each kind.
+  u64 ncap = R.size / 30 + 160, lcap = R.size / 18 + 16, ecap = R.size / 17 + 16;
+  if (ncap >= 0x3FFFFFFFull || ecap >= 0x7FFFFFFFull || lcap >= 0x7FFFFFFFull) decline("export too large");
+  G.name_cap = (u32)ncap;
+  G.level_cap = (u32)lcap;
+  G.node_cap = (u32)ecap;
+  G.names = (NameEnt*)reserve_pages((size_t)ncap * sizeof(NameEnt));
+  G.levels = (LevelEnt*)reserve_pages((size_t)lcap * sizeof(LevelEnt));
+  G.nodes = (Node*)reserve_pages((size_t)ecap * sizeof(Node));
+  G.names[0].pre = 0;
+  G.names[0].len_kind = 0;
+  G.names[0].str = (const u8*)"";
+  G.levels[0].kind = L_ZERO;
+  G.level_flags = (u8*)reserve_pages((size_t)lcap);
+  G.level_flags[0] = LV_READY;
+  if (const char* m = getenv("PLU_READER")) g_general_only = strcmp(m, "general") == 0;
+
+  R.nchunks = (R.size + CHUNK - 1) / CHUNK;
+  if ((u64)threads > R.nchunks) threads = R.nchunks ? (int)R.nchunks : 1;
+  for (int t = 0; t < threads; t++) R.workers.push_back(new Worker());
+  R.chunks = new Chunk[R.nchunks ? R.nchunks : 1];
+
+  // The header decides the format before anything else is parsed. A file of
+  // no bytes has none: it is the empty environment.
+  if (R.size != 0) {
+    Worker& w = *R.workers[0];
+    size_t want = 65536;
+    size_t have;
+    const u8* nl;
+    for (;;) {
+      have = R.fill(w, 0, want, 0);
+      nl = (const u8*)memchr(w.buf.d, '\n', have);
+      if (nl || have >= R.size) break;
+      want *= 4;
+    }
+    const u8* end = nl ? nl : w.buf.d + have;
+    w.data_end = w.buf.d + have;
+    int fmt;
+    try {
+      fmt = header_format(w, w.buf.d, end);
+    } catch (const ParseError&) {
+      if (verbose) fprintf(stderr, "rejected: the first line is not a well-formed header\n");
+      return EXIT_REJECT;
+    }
+    if (fmt == 0) decline("unknown export format version");
+    G.format = fmt;
+  }
+
+  run_parallel(threads, [&](int t) { R.work(t); });
+  close(R.fd);
+  double t1 = now_seconds();
+
+  // Fit the chunks together.
+  u32 run[3] = {1, 1, 0};
+  u64 ndecls = 0, ntasks = 0, lines = 0;
+  for (u64 i = 0; i < R.nchunks; i++) {
+    Chunk& ck = R.chunks[i];
+    if (ck.failed || R.failed.load()) {
+      if (verbose) fprintf(stderr, "rejected: malformed export\n");
+      return EXIT_REJECT;
+    }
+    ck.row_base = run[2];
+    for (int k = 0; k < 3; k++) {
+      if (ck.known[k]) {
+        if (ck.first[k] != run[k]) {
+          if (verbose) fprintf(stderr, "rejected: ids out of order\n");
+          return EXIT_REJECT;
+        }
+        run[k] = ck.next[k];
+      } else if (ck.pend[k] > run[k]) {
+        if (verbose) fprintf(stderr, "rejected: reference to a later row\n");
+        return EXIT_REJECT;
+      }
+    }
+    ndecls += ck.decls.n;
+    ntasks += ck.tasks.n;
+    lines += ck.lines;
+  }
+  if (ndecls >= 0x7FFFFFFFull) decline("too many declarations");
+  G.nnames = run[0];
+  G.nlevels = run[1];
+  G.nnodes = run[2];
+  G.nlines = lines;
+  G.ndecls = (u32)ndecls;
+  G.ntasks = (u32)ntasks;
+  G.decls = (Decl*)reserve_pages((size_t)(ndecls + 1) * sizeof(Decl));
+  G.tasks = (Task*)reserve_pages((size_t)(ntasks + 1) * sizeof(Task));
+  {
+    std::vector<u64> dbase(R.nchunks + 1), tbase(R.nchunks + 1);
+    u64 d = 0, tk = 0;
+    for (u64 i = 0; i < R.nchunks; i++) {
+      dbase[i] = d;
+      tbase[i] = tk;
+      d += R.chunks[i].decls.n;
+      tk += R.chunks[i].tasks.n;
+    }
+    std::atomic<u64> nextc{0};
+    run_parallel(threads, [&](int) {
+      for (;;) {
+        u64 i = nextc.fetch_add(1);
+        if (i >= R.nchunks) break;
+        Chunk& ck = R.chunks[i];
+        for (u32 j = 0; j < ck.decls.n; j++) {
+          Decl& dd = G.decls[dbase[i] + j];
+          dd = ck.decls[j];
+          dd.task += (u32)tbase[i];
+        }
+        for (u32 j = 0; j < ck.tasks.n; j++) {
+          Task& tt = G.tasks[tbase[i] + j];
+          tt = ck.tasks[j];
+          tt.first += (u32)dbase[i];
+          if (tt.rows_end == NONE) tt.rows_end = ck.row_base;
+        }
+        ck.decls.release();
+        ck.tasks.release();
+      }
+    });
+  }
+
+  // Binder names of lets, in order of expression id.
+  {
+    u64 total = 0;
+    for (u64 i = 0; i < R.nchunks; i++) total += R.chunks[i].lets.n;
+    if (total >= 0xFFFFFFF0ull) decline("too many lets");
+    G.lets = (u64*)xmalloc((size_t)(total + 1) * 8);
+    u64 at = 0;
+    for (u64 i = 0; i < R.nchunks; i++) {
+      Chunk& ck = R.chunks[i];
+      if (ck.lets.n) memcpy(G.lets + at, ck.lets.d, (size_t)ck.lets.n * 8);
+      at += ck.lets.n;
+      ck.lets.release();
+    }
+    G.nlets = (u32)total;
+  }
+  // Rows that name a constant or are a literal, in order of expression id.
+  {
+    u64 total = 0;
+    for (u64 i = 0; i < R.nchunks; i++) total += R.chunks[i].crefs.n;
+    G.crefs = (u64*)reserve_pages((size_t)(total + 1) * 8);
+    std::vector<u64> base(R.nchunks + 1);
+    u64 at = 0;
+    for (u64 i = 0; i < R.nchunks; i++) {
+      base[i] = at;
+      at += R.chunks[i].crefs.n;
+    }
+    std::atomic<u64> nextc{0};
+    run_parallel(threads, [&](int) {
+      for (;;) {
+        u64 i = nextc.fetch_add(1);
+        if (i >= R.nchunks) break;
+        Chunk& ck = R.chunks[i];
+        if (ck.crefs.n) memcpy(G.crefs + base[i], ck.crefs.d, (size_t)ck.crefs.n * 8);
+        ck.crefs.release();
+      }
+    });
+    G.ncrefs = total;
+  }
+
+  // Attributes that waited for another chunk: the levels' in order, then the
+  // rows'. From here on every row has its own, and rows do not change.
+  for (u32 i = 1; i < G.nlevels; i++) {
+    const LevelEnt& l = G.levels[i];
+    if (!(G.level_flags[i] & LV_READY)) G.level_flags[i] = Worker::level_attrs(l.kind, l.a, l.b);
+  }
+  u64 nlate = 0;
+  {
+    for (u64 i = 0; i < R.nchunks; i++) nlate += R.chunks[i].late.n;
+    std::atomic<u64> nextc{0};
+    run_parallel(nlate ? threads : 1, [&](int) {
+      Vec<u32> stack;
+      for (;;) {
+        u64 i = nextc.fetch_add(1);
+        if (i >= R.nchunks) break;
+        Vec<u32>& late = R.chunks[i].late;
+        for (u32 j = 0; j < late.n; j++) settle_row(late[j], stack);
+        late.release();
+      }
+    });
+  }
+  for (u32 i = 0; i < G.nlevels; i++) G.level_flags[i] &= LV_PARAM;
+
+  // Index the names and look for two ids with one spelling.
+  {
+    u64 want = ((u64)G.nnames + 128) * 2 + 16;   // room for the well-known names
+    u64 capn = 64;
+    while (capn < want) capn <<= 1;
+    G.name_index = (u32*)reserve_pages((size_t)capn * 4);
+    G.name_index_mask = (u32)(capn - 1);
+    std::atomic<u32> nexti{1};
+    std::atomic<bool> dup{false};
+    run_parallel(threads, [&](int) {
+      for (;;) {
+        u32 lo = nexti.fetch_add(4096);
+        if (lo >= G.nnames) break;
+        u32 hi = lo + 4096 < G.nnames ? lo + 4096 : G.nnames;
+        for (u32 i = lo; i < hi; i++) {
+          if (name_index_insert(i) != NONE) dup.store(true);
+        }
+      }
+    });
+    G.dup_names = dup.load();
+  }
+  if (G.dup_names) {
+    // Two ids spell the same name. Rewrite every use to the first such id, so
+    // that from here on equal ids mean equal names.
+    Vec<u32> canon;
+    canon.resize(G.nnames);
+    memset(G.name_index, 0, ((size_t)G.name_index_mask + 1) * 4);
+    canon[0] = 0;
+    for (u32 i = 1; i < G.nnames; i++) {
+      G.names[i].pre = canon[G.names[i].pre];
+      u32 prev = name_index_insert(i);
+      canon[i] = prev == NONE ? i : prev;
+    }
+    for (u32 i = 0; i < G.nnodes; i++) {
+      Node& n = G.nodes[i];
+      switch (node_tag(n.w)) {
+        case T_CONST: case T_PROJ: n.a = canon[n.a]; break;
+        case T_LAM: case T_PI: n.c = canon[binder_name(n)] | (binder_info(n) << 30); break;
+        default: break;
+      }
+    }
+    for (u32 i = 1; i < G.nlevels; i++) {
+      if (G.levels[i].kind == L_PARAM) G.levels[i].a = canon[G.levels[i].a];
+    }
+    for (u32 i = 0; i < G.nlets; i++) {
+      G.lets[i] = (G.lets[i] & 0xFFFFFFFF00000000ull) | canon[(u32)G.lets[i]];
+    }
+    for (u64 i = 0; i < G.ncrefs; i++) {
+      u32 nm = (u32)G.crefs[i];
+      if (nm < CREF_BYTES) G.crefs[i] = (G.crefs[i] & 0xFFFFFFFF00000000ull) | canon[nm];
+    }
+    for (u32 i = 0; i < G.ndecls; i++) {
+      Decl& d = G.decls[i];
+      d.name = canon[d.name];
+      u32* lps = (u32*)d.lps;
+      for (u32 j = 0; j < d.nlp; j++) lps[j] = canon[lps[j]];
+      u32* x = (u32*)d.ext;
+      if (d.kind == DK_CTOR) d.n1 = canon[d.n1];
+      if (x) {
+        u32 nall = x[0];
+        for (u32 j = 1; j <= nall; j++) x[j] = canon[x[j]];
+        if (d.kind == DK_INDUCT) {
+          u32* c = x + 1 + nall;
+          for (u32 j = 1; j <= c[0]; j++) c[j] = canon[c[j]];
+        } else if (d.kind == DK_REC) {
+          u32* r = x + 1 + nall;
+          for (u32 j = 0; j < r[0]; j++) r[1 + 3 * j] = canon[r[1 + 3 * j]];
+        }
+      }
+    }
+  }
+
+  // Names the kernel refers to by spelling get ids of their own.
+  add_wellknown_names();
+
+  // Declarations by name; a name may be declared once.
+  G.decl_of_name = (u32*)xmalloc((size_t)G.nnames * 4);
+  memset(G.decl_of_name, 0xFF, (size_t)G.nnames * 4);
+  {
+    std::atomic<u32> nexti{0};
+    std::atomic<bool> dup{false};
+    run_parallel(threads, [&](int) {
+      for (;;) {
+        u32 lo = nexti.fetch_add(4096);
+        if (lo >= G.ndecls) break;
+        u32 hi = lo + 4096 < G.ndecls ? lo + 4096 : G.ndecls;
+        for (u32 i = lo; i < hi; i++) {
+          u32 expect = NONE;
+          if (!__atomic_compare_exchange_n(&G.decl_of_name[G.decls[i].name], &expect, i, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            dup.store(true);
+        }
+      }
+    });
+    if (dup.load()) {
+      if (verbose) fprintf(stderr, "rejected: a name is declared twice\n");
+      return EXIT_REJECT;
+    }
+  }
+  double t2 = now_seconds();
+  if (verbose) {
+    fprintf(stderr,
+            "read %.3fs + join %.3fs: %llu lines, %u names, %u levels, %u exprs (%llu settled late), %u decls, "
+            "%u tasks, format 3.%d%s\n",
+            t1 - t0, t2 - t1, (unsigned long long)lines, G.nnames, G.nlevels, G.nnodes,
+            (unsigned long long)nlate, G.ndecls, G.ntasks, G.format == 31 ? 1 : 2,
+            G.dup_names ? ", duplicate names merged" : "");
+  }
+  return 0;
+}

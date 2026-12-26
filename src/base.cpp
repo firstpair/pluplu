@@ -1,0 +1,217 @@
+#include "base.h"
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+thread_local bool g_decline_throws = false;
+thread_local char g_decline_msg[160];
+
+[[noreturn]] void decline(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  if (g_decline_throws) {
+    vsnprintf(g_decline_msg, sizeof g_decline_msg, fmt, ap);
+    va_end(ap);
+    throw Declined{};
+  }
+  fputs("declined: ", stderr);
+  vfprintf(stderr, fmt, ap);
+  fputc('\n', stderr);
+  va_end(ap);
+  fflush(stderr);
+  _exit(EXIT_DECLINE);
+}
+
+[[noreturn]] void bug(const char* file, int line, const char* what) {
+  fprintf(stderr, "internal error: %s:%d: %s\n", file, line, what);
+  fflush(stderr);
+  abort();
+}
+
+void* xmalloc(size_t n) {
+  void* p = malloc(n ? n : 1);
+  if (!p) decline("out of memory");
+  return p;
+}
+
+void* xrealloc(void* p, size_t n) {
+  void* q = realloc(p, n ? n : 1);
+  if (!q) decline("out of memory");
+  return q;
+}
+
+void* reserve_pages(size_t bytes) {
+  if (bytes == 0) bytes = 1;
+  int flags = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_NORESERVE
+  flags |= MAP_NORESERVE;
+#endif
+  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+  if (p == MAP_FAILED) decline("cannot reserve %zu bytes", bytes);
+  return p;
+}
+
+void release_pages(void* p, size_t bytes) {
+  if (p) munmap(p, bytes ? bytes : 1);
+}
+
+double now_seconds() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+void* Arena::alloc_slow(size_t n) {
+  // Park the current block and take a spare one that fits, or a new one.
+  size_t need = n + sizeof(Blk);
+  Blk* b = nullptr;
+  Blk** link = &spare;
+  while (*link) {
+    if ((*link)->size >= need) { b = *link; *link = b->next; break; }
+    link = &(*link)->next;
+  }
+  if (!b) {
+    size_t sz = blk_size;
+    if (sz < need) sz = need;
+    b = (Blk*)xmalloc(sz);
+    b->size = sz;
+  }
+  b->next = blks;
+  blks = b;
+  total += b->size;
+  cur = (u8*)b + sizeof(Blk);
+  lim = (u8*)b + b->size;
+  void* r = cur;
+  cur += n;
+  return r;
+}
+
+void Arena::reset() {
+  while (blks) {
+    Blk* b = blks;
+    blks = b->next;
+    b->next = spare;
+    spare = b;
+  }
+  cur = lim = nullptr;
+  total = 0;
+}
+
+void Arena::free_all() {
+  reset();
+  while (spare) {
+    Blk* b = spare;
+    spare = b->next;
+    free(b);
+  }
+}
+
+void Arena::release_to(Mark m) {
+  while (blks != m.blk) {
+    Blk* b = blks;
+    blks = b->next;
+    total -= b->size;
+    b->next = spare;
+    spare = b;
+  }
+  if (blks) {
+    cur = m.cur;
+    lim = (u8*)blks + blks->size;
+  } else {
+    cur = lim = nullptr;
+  }
+}
+
+u64 hash_bytes(const u8* p, size_t n, u64 seed) {
+  u64 h = seed ^ (n * 0x9e3779b97f4a7c15ull);
+  while (n >= 8) {
+    h = mix64(h ^ load64(p)) * 0x9fb21c651e98df25ull;
+    p += 8;
+    n -= 8;
+  }
+  if (n) {
+    u64 t = 0;
+    memcpy(&t, p, n);
+    h = mix64(h ^ t) * 0x9fb21c651e98df25ull;
+  }
+  return mix64(h);
+}
+
+void Map64::init(u32 cap_pow2) {
+  free(t);
+  if (cap_pow2 < 16) cap_pow2 = 16;
+  t = (Slot*)xmalloc((size_t)cap_pow2 * sizeof(Slot));
+  memset((void*)t, 0, (size_t)cap_pow2 * sizeof(Slot));
+  mask = cap_pow2 - 1;
+  count = 0;
+}
+
+void Map64::clear() {
+  if (t) memset((void*)t, 0, ((size_t)mask + 1) * sizeof(Slot));
+  count = 0;
+}
+
+void Map64::grow() {
+  if (!t) { init(64); return; }
+  Slot* old = t;
+  u32 oldcap = mask + 1;
+  if (oldcap >= 0x40000000u) decline("hash table too large");
+  t = nullptr;
+  init(oldcap * 2);
+  for (u32 i = 0; i < oldcap; i++) {
+    if (old[i].k) {
+      u32 j = (u32)mix64(old[i].k) & mask;
+      while (t[j].k) j = (j + 1) & mask;
+      t[j] = old[i];
+      count++;
+    }
+  }
+  free(old);
+}
+
+void GenMap::clear() {
+  count = 0;
+  if (!t) return;
+  if (++gen == 0) {
+    memset((void*)t, 0, ((size_t)mask + 1) * sizeof(Slot));
+    gen = 1;
+  }
+}
+
+void GenMap::grow() {
+  u32 old_cap = t ? mask + 1 : 0;
+  u32 cap = old_cap ? old_cap * 2 : 256;
+  if (cap < old_cap) decline("table too large");
+  Slot* old = t;
+  u32 g = gen;
+  t = (Slot*)xmalloc((size_t)cap * sizeof(Slot));
+  memset((void*)t, 0, (size_t)cap * sizeof(Slot));
+  mask = cap - 1;
+  gen = 1;
+  for (u32 i = 0; i < old_cap; i++) {
+    if (old[i].gen != g) continue;
+    u32 j = (u32)mix64(old[i].k) & mask;
+    while (t[j].gen == gen) j = (j + 1) & mask;
+    t[j] = old[i];
+    t[j].gen = gen;
+  }
+  free(old);
+}
+
+void IdTable::init(u32 cap_pow2) {
+  free(t);
+  t = (Slot*)xmalloc((size_t)cap_pow2 * sizeof(Slot));
+  memset((void*)t, 0, (size_t)cap_pow2 * sizeof(Slot));
+  mask = cap_pow2 - 1;
+  count = 0;
+  gen = 1;
+}
+
+void IdTable::clear() {
+  count = 0;
+  if (!t) { init(1024); return; }
+  if (++gen == 0) {
+    memset((void*)t, 0, ((size_t)mask + 1) * sizeof(Slot));
+    gen = 1;
+  }
+}

@@ -1,0 +1,290 @@
+// pluplu: a Lean 4 kernel in C++ for FTLC.
+// Common definitions: integer types, arenas, growable arrays, hashing.
+#pragma once
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdarg>
+#include <atomic>
+#include <new>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t i32;
+typedef int64_t i64;
+typedef unsigned __int128 u128;
+
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define NOINLINE __attribute__((noinline))
+#define FORCE_INLINE inline __attribute__((always_inline))
+
+static const u32 NONE = 0xFFFFFFFFu;
+
+// Exit codes of the Lean Kernel Arena protocol.
+enum { EXIT_ACCEPT = 0, EXIT_REJECT = 1, EXIT_DECLINE = 2 };
+
+// A resource limit or an input this checker does not support: decline.
+// In a thread that checks declarations it throws Declined instead of ending
+// the process, because another declaration may still be rejected.
+struct Declined {};
+extern thread_local bool g_decline_throws;
+extern thread_local char g_decline_msg[160];
+[[noreturn]] void decline(const char* fmt, ...);
+// An internal invariant failed: a bug. Aborts.
+[[noreturn]] void bug(const char* file, int line, const char* what);
+#define CHECK(c) do { if (UNLIKELY(!(c))) bug(__FILE__, __LINE__, #c); } while (0)
+#ifdef PLU_DEBUG
+#define DCHECK(c) CHECK(c)
+#else
+#define DCHECK(c) do { } while (0)
+#endif
+
+void* xmalloc(size_t n);
+void* xrealloc(void* p, size_t n);
+// Reserve zeroed address space; pages are committed on first touch.
+void* reserve_pages(size_t bytes);
+void release_pages(void* p, size_t bytes);
+double now_seconds();
+
+// ---------------------------------------------------------------------------
+// Bump arena. Memory is returned only by reset() or release_to().
+struct Arena {
+  struct Blk { Blk* next; size_t size; };
+  u8* cur = nullptr;
+  u8* lim = nullptr;
+  Blk* blks = nullptr;      // most recent first
+  Blk* spare = nullptr;     // blocks kept for reuse
+  size_t blk_size;
+  size_t total = 0;         // bytes handed out by blocks in use
+
+  explicit Arena(size_t block = (size_t)1 << 20) : blk_size(block) {}
+  Arena(const Arena&) = delete;
+  Arena& operator=(const Arena&) = delete;
+
+  FORCE_INLINE void* alloc(size_t n) {
+    n = (n + 7) & ~(size_t)7;
+    if (UNLIKELY((size_t)(lim - cur) < n)) return alloc_slow(n);
+    void* r = cur;
+    cur += n;
+    return r;
+  }
+  template <class T> FORCE_INLINE T* make(size_t count = 1) { return (T*)alloc(sizeof(T) * count); }
+  void* alloc_slow(size_t n);
+  void reset();             // keep blocks for reuse
+  void free_all();
+  struct Mark { Blk* blk; u8* cur; };
+  Mark mark() const { return Mark{blks, cur}; }
+  void release_to(Mark m);
+};
+
+// ---------------------------------------------------------------------------
+// Growable array of trivially copyable values.
+template <class T> struct Vec {
+  T* d = nullptr;
+  u32 n = 0;
+  u32 cap = 0;
+  Vec() {}
+  Vec(const Vec&) = delete;
+  Vec& operator=(const Vec&) = delete;
+  ~Vec() { free(d); }
+  // By value: the argument may be an element of this very array.
+  FORCE_INLINE void push(T v) {
+    if (UNLIKELY(n == cap)) grow(n + 1);
+    d[n++] = v;
+  }
+  FORCE_INLINE T& operator[](size_t i) { return d[i]; }
+  FORCE_INLINE const T& operator[](size_t i) const { return d[i]; }
+  FORCE_INLINE T& back() { return d[n - 1]; }
+  FORCE_INLINE T pop() { return d[--n]; }
+  void clear() { n = 0; }
+  u32 size() const { return n; }
+  bool empty() const { return n == 0; }
+  void reserve(size_t want) { if (want > cap) grow(want); }
+  void resize(size_t want) { reserve(want); n = (u32)want; }
+  void resize_zero(size_t want) {
+    reserve(want);
+    if (want > n) memset((void*)(d + n), 0, (want - n) * sizeof(T));
+    n = (u32)want;
+  }
+  T* begin() { return d; }
+  T* end() { return d + n; }
+  const T* begin() const { return d; }
+  const T* end() const { return d + n; }
+  NOINLINE void grow(size_t want) {
+    size_t c = cap ? (size_t)cap * 2 : 8;
+    if (c < want) c = want;
+    if (c > 0xFFFFFFF0u) decline("array too large");
+    d = (T*)xrealloc((void*)d, c * sizeof(T));
+    cap = (u32)c;
+  }
+  void append(const T* src, size_t count) {
+    reserve((size_t)n + count);
+    if (count) memcpy((void*)(d + n), src, count * sizeof(T));
+    n += (u32)count;
+  }
+  void release() { free(d); d = nullptr; n = cap = 0; }
+};
+
+// ---------------------------------------------------------------------------
+// Hashing.
+FORCE_INLINE u64 mix64(u64 x) {
+  x ^= x >> 32;
+  x *= 0xd6e8feb86659fd93ull;
+  x ^= x >> 32;
+  x *= 0xd6e8feb86659fd93ull;
+  x ^= x >> 32;
+  return x;
+}
+FORCE_INLINE u64 hash2(u64 a, u64 b) { return mix64(a * 0x9e3779b97f4a7c15ull + b + 0x7f4a7c159e3779b9ull); }
+FORCE_INLINE u64 hash3(u64 a, u64 b, u64 c) { return hash2(hash2(a, b), c); }
+FORCE_INLINE u64 load64(const void* p) { u64 v; memcpy(&v, p, 8); return v; }
+FORCE_INLINE u32 load32(const void* p) { u32 v; memcpy(&v, p, 4); return v; }
+u64 hash_bytes(const u8* p, size_t n, u64 seed);
+
+// Open-addressing map from a nonzero u64 key to a u32 value.
+struct Map64 {
+  struct Slot { u64 k; u32 v; u32 pad; };
+  Slot* t = nullptr;
+  u32 mask = 0;
+  u32 count = 0;
+  Map64() {}
+  Map64(const Map64&) = delete;
+  Map64& operator=(const Map64&) = delete;
+  ~Map64() { free(t); }
+  void init(u32 cap_pow2);
+  void clear();
+  void grow();
+  // Returns the slot for key k; *found says whether it was present. A missing
+  // key gets a new slot whose value the caller must set.
+  FORCE_INLINE u32* slot(u64 k, bool* found) {
+    if (UNLIKELY((u64)(count + 1) * 4 > (u64)mask * 3)) grow();
+    u32 i = (u32)mix64(k) & mask;
+    for (;;) {
+      Slot& s = t[i];
+      if (s.k == k) { *found = true; return &s.v; }
+      if (s.k == 0) { s.k = k; count++; *found = false; return &s.v; }
+      i = (i + 1) & mask;
+    }
+  }
+  FORCE_INLINE u32 get(u64 k, u32 dflt = NONE) const {
+    if (!t) return dflt;
+    u32 i = (u32)mix64(k) & mask;
+    for (;;) {
+      const Slot& s = t[i];
+      if (s.k == k) return s.v;
+      if (s.k == 0) return dflt;
+      i = (i + 1) & mask;
+    }
+  }
+  void put(u64 k, u32 v) { bool f; *slot(k, &f) = v; }
+};
+
+// Length-prefixed bytes, as stored for names and string literals.
+struct Str {
+  u32 len;
+  u8 s[4];
+};
+
+// ---------------------------------------------------------------------------
+// Tables that are emptied in constant time: a slot counts only while its
+// stamp equals the table's current one.
+
+// Map from a u64 key to a u32 value.
+struct GenMap {
+  struct Slot { u64 k; u32 gen; u32 v; };
+  Slot* t = nullptr;
+  u32 mask = 0;
+  u32 count = 0;
+  u32 gen = 1;
+  GenMap() {}
+  GenMap(const GenMap&) = delete;
+  GenMap& operator=(const GenMap&) = delete;
+  ~GenMap() { free(t); }
+  void clear();
+  void grow();
+  FORCE_INLINE u32* find(u64 k) {
+    if (UNLIKELY(!t)) return nullptr;
+    u32 i = (u32)mix64(k) & mask;
+    for (;;) {
+      Slot& s = t[i];
+      if (s.gen != gen) return nullptr;
+      if (s.k == k) return &s.v;
+      i = (i + 1) & mask;
+    }
+  }
+  // The slot for k; *found says whether it was there. A new slot's value is
+  // for the caller to set.
+  FORCE_INLINE u32* slot(u64 k, bool* found) {
+    if (UNLIKELY((u64)(count + 1) * 2 > (u64)mask)) grow();
+    u32 i = (u32)mix64(k) & mask;
+    for (;;) {
+      Slot& s = t[i];
+      if (s.gen != gen) {
+        s.gen = gen;
+        s.k = k;
+        count++;
+        *found = false;
+        return &s.v;
+      }
+      if (s.k == k) { *found = true; return &s.v; }
+      i = (i + 1) & mask;
+    }
+  }
+  void put(u64 k, u32 v) { bool f; *slot(k, &f) = v; }
+  bool has(u64 k) { return find(k) != nullptr; }
+};
+
+// Set of u32 ids found by a hash the caller computes and an equality the
+// caller supplies: the table for hash-consing.
+struct IdTable {
+  struct Slot { u32 gen; u32 v; };
+  Slot* t = nullptr;
+  u32 mask = 0;
+  u32 count = 0;
+  u32 gen = 1;
+  IdTable() {}
+  IdTable(const IdTable&) = delete;
+  IdTable& operator=(const IdTable&) = delete;
+  ~IdTable() { free(t); }
+  void clear();
+  void init(u32 cap_pow2);
+  // The id whose entry satisfies eq, or NONE. *where is the slot to give to
+  // add() if it is absent.
+  template <class Eq> FORCE_INLINE u32 find(u64 h, Eq&& eq, u32* where) const {
+    u32 i = (u32)h & mask;
+    for (;;) {
+      const Slot& s = t[i];
+      if (s.gen != gen) { *where = i; return NONE; }
+      if (eq(s.v)) return s.v;
+      i = (i + 1) & mask;
+    }
+  }
+  // Add id at the slot find() gave. rehash(id) must give the hash of an id
+  // already in the table; it is used when the table grows.
+  template <class Rehash> FORCE_INLINE void add(u32 where, u32 id, Rehash&& rehash) {
+    t[where].gen = gen;
+    t[where].v = id;
+    if (UNLIKELY((u64)(++count) * 2 > (u64)mask)) {
+      u32 old_cap = mask + 1;
+      Slot* old = t;
+      u32 g = gen;
+      t = (Slot*)xmalloc((size_t)old_cap * 2 * sizeof(Slot));
+      memset((void*)t, 0, (size_t)old_cap * 2 * sizeof(Slot));
+      mask = old_cap * 2 - 1;
+      gen = 1;
+      for (u32 i = 0; i < old_cap; i++) {
+        if (old[i].gen != g) continue;
+        u32 j = (u32)rehash(old[i].v) & mask;
+        while (t[j].gen == gen) j = (j + 1) & mask;
+        t[j].gen = gen;
+        t[j].v = old[i].v;
+      }
+      free(old);
+    }
+  }
+};

@@ -1,0 +1,459 @@
+// Checking a whole export.
+//
+// Before any declaration is checked the file as a whole is looked at: what
+// its prelude lets the kernel compute natively (prelude.h), and whether its
+// declarations could be replayed one after the other at all (order.h).
+//
+// Then workers take runs of records in file order. The fast kernel (fast.h)
+// tries each axiom, definition, theorem and opaque constant; what it does not
+// accept, and every inductive block and quotient constant, is for the
+// reference kernel (ref.h), which alone rejects. One rejected declaration
+// rejects the file at once. One that could not be decided declines the file,
+// unless another one is rejected.
+#include "check.h"
+#include "fast.h"
+#include "order.h"
+#include "prelude.h"
+#include "ref.h"
+#include <atomic>
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+
+static std::atomic<u32> g_next{0};
+static std::atomic<bool> g_declined{false};
+static u32 g_batch = 1;
+static bool g_verbose = false;
+static bool g_quot_init = false;
+static size_t g_stack_bytes = 0;
+static u32 g_only_task = NONE;
+static bool g_fast = true;
+
+[[noreturn]] static void reject_now(const Decl* d, const char* msg) {
+  if (g_verbose) {
+    char* n = d ? name_to_string(d->name) : nullptr;
+    fprintf(stderr, "rejected: %s: %s\n", n ? n : "?", msg);
+    fflush(stderr);
+  }
+  _exit(EXIT_REJECT);
+}
+
+// ---------------------------------------------------------------------------
+// Workers.
+
+struct WhyCount { const char* why; u64 n; u64 ns; };
+
+// One worker's kernels and what it saw. Only the worker writes to it; the
+// totals are formed after all have ended.
+struct WorkerState {
+  RK* K = nullptr;
+  FK* F = nullptr;
+  // -v: CPU time and number of records by kind of declaration (7: blocks)
+  u64 kind_ns[8] = {}, kind_n[8] = {};
+  u64 slowest_ns = 0;
+  u32 slowest_task = NONE;
+  // -v: why the fast kernel gave up, and what it and then the reference
+  // kernel spent on those records
+  WhyCount why[64];
+  u32 nwhy = 0;
+  u64 gave_up_ns = 0, retry_ns = 0;
+  // -v: records only the reference kernel may check
+  u64 ref_only_n = 0, ref_only_ns = 0;
+};
+
+static u64 cpu_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+
+static void note_why(WhyCount* tab, u32* n, const char* why, u64 k, u64 ns) {
+  for (u32 i = 0; i < *n; i++) {
+    if (tab[i].why == why || strcmp(tab[i].why, why) == 0) {
+      tab[i].n += k;
+      tab[i].ns += ns;
+      return;
+    }
+  }
+  if (*n < 64) tab[(*n)++] = WhyCount{why, k, ns};
+}
+
+// Is this record for the fast kernel to try?
+static bool fast_may_check(const WorkerState& W, u32 t) {
+  if (!W.F) return false;
+  const Task& T = G.tasks[t];
+  if (T.kind != TK_DECL || T.careful) return false;
+  const Decl& d = G.decls[T.first];
+  return d.safety == SAFE && d.kind <= DK_OPAQUE;
+}
+
+static void run_task(WorkerState& W, u32 t) {
+  RK& K = *W.K;
+  K.failed_decl = nullptr;
+  try {
+    bool fast = fast_may_check(W, t);
+    if (LIKELY(!g_verbose)) {
+      if (fast && W.F->check_decl(&G.decls[G.tasks[t].first])) return;
+      K.check_task(t);
+      return;
+    }
+    const Task& T = G.tasks[t];
+    u64 t0 = cpu_ns();
+    bool done = fast && W.F->check_decl(&G.decls[T.first]);
+    u64 t1 = cpu_ns();
+    if (fast && !done) {
+      const char* why = W.F->why ? W.F->why : "?";
+      note_why(W.why, &W.nwhy, why, 1, t1 - t0);
+      W.gave_up_ns += t1 - t0;
+      if (g_trace) {
+        char* n = name_to_string(G.decls[T.first].name);
+        fprintf(stderr, "fast kernel gave up after %.3fs: %s: %s\n", (double)(t1 - t0) * 1e-9, n, why);
+        free(n);
+      }
+    }
+    if (!done) K.check_task(t);
+    u64 t2 = cpu_ns();
+    if (fast) {
+      if (!done) W.retry_ns += t2 - t1;
+    } else {
+      W.ref_only_n++;
+      W.ref_only_ns += t2 - t1;
+    }
+    u32 k = T.kind == TK_INDUCT ? 7 : G.decls[T.first].kind;
+    W.kind_ns[k] += t2 - t0;
+    W.kind_n[k]++;
+    if (t2 - t0 > W.slowest_ns) {
+      W.slowest_ns = t2 - t0;
+      W.slowest_task = t;
+    }
+  } catch (KernelError& e) {
+    reject_now(K.failed_decl, e.msg);
+  } catch (Declined&) {
+    if (g_verbose) {
+      char* n = K.failed_decl ? name_to_string(K.failed_decl->name) : nullptr;
+      fprintf(stderr, "declined: %s: %s\n", n ? n : "?", g_decline_msg);
+      free(n);
+    }
+    g_declined.store(true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Testing: both kernels on every record (PLU_BOTH=1).
+//
+// Nothing stops at the first rejection, and each kernel's answer to each
+// record is kept. The fast kernel accepting what the reference kernel rejects
+// is a disagreement, unless the record stands on a rejected one: what the
+// kernels make of declarations that are wrong proves nothing.
+
+static bool g_both = false;
+enum : u8 { R_NONE = 0, R_ACCEPT, R_GAVE_UP, R_REJECT, R_DECLINE, R_SKIP };
+struct BothRow {
+  std::atomic<u8> fast{R_NONE}, ref{R_NONE};
+  const char* msg = nullptr;
+};
+static BothRow* g_rows = nullptr;
+
+static u8 ref_answer(RK& K, u32 t, const char** msg) {
+  K.failed_decl = nullptr;
+  try {
+    K.check_task(t);
+    return R_ACCEPT;
+  } catch (KernelError& e) {
+    *msg = e.msg;
+    return R_REJECT;
+  } catch (Declined&) {
+    return R_DECLINE;
+  }
+}
+
+static void run_both(WorkerState& W, u32 t) {
+  BothRow& R = g_rows[t];
+  // A record that names a rejected one is passed over: the kernels could run
+  // for ever on what it stands on.
+  Vec<u32> deps;
+  record_deps(t, deps);
+  for (u32 i = 0; i < deps.n; i++) {
+    u8 r = g_rows[G.decls[deps[i]].task].ref.load();
+    if (r == R_REJECT || r == R_SKIP) {
+      R.ref.store(R_SKIP);
+      return;
+    }
+  }
+  if (fast_may_check(W, t)) R.fast.store(W.F->check_decl(&G.decls[G.tasks[t].first]) ? R_ACCEPT : R_GAVE_UP);
+  R.ref.store(ref_answer(*W.K, t, &R.msg));
+}
+
+// Does the record stand, by however many steps, on one that was not accepted?
+static bool stands_on_rejected(u32 t) {
+  GenMap seen;
+  Vec<u32> work;
+  work.push(t);
+  while (work.n) {
+    u32 x = work.pop();
+    if (seen.has(x + 1ull)) continue;
+    seen.put(x + 1ull, 1);
+    if (x != t) {
+      u8 r = g_rows[x].ref.load();
+      if (r == R_REJECT || r == R_SKIP) return true;
+    }
+    Vec<u32> deps;
+    record_deps(x, deps);
+    for (u32 i = 0; i < deps.n; i++) work.push(G.decls[deps[i]].task);
+  }
+  return false;
+}
+
+static void new_kernels(WorkerState& W) {
+  W.K = new RK();
+  W.K->init();
+  W.K->format = G.format;
+  W.K->quot_init = g_quot_init;
+  if (g_fast) {
+    W.F = new FK();
+    W.F->init();
+    W.F->format = G.format;
+    W.F->quot_init = g_quot_init;
+  }
+}
+
+struct Fresh { u32 task; u8 fast, ref; const char* msg; };
+static void* fresh_thread(void* p) {
+  // One record again, by kernels that have seen nothing else.
+  Fresh& f = *(Fresh*)p;
+  set_stack_limit(g_stack_bytes);
+  g_decline_throws = true;
+  WorkerState W;
+  new_kernels(W);
+  f.fast = W.F->check_decl(&G.decls[G.tasks[f.task].first]) ? R_ACCEPT : R_GAVE_UP;
+  f.ref = ref_answer(*W.K, f.task, &f.msg);
+  g_decline_throws = false;
+  return nullptr;
+}
+
+static int report_both(const pthread_attr_t* attr) {
+  u64 fast = 0, agreed = 0, gave_up = 0, rejected = 0, skipped = 0, undecided = 0, disagree = 0, tainted = 0;
+  for (u32 t = 0; t < G.ntasks; t++) {
+    const BothRow& R = g_rows[t];
+    u8 f = R.fast.load(), r = R.ref.load();
+    fast += f == R_ACCEPT;
+    agreed += f == R_ACCEPT && r == R_ACCEPT;
+    gave_up += f == R_GAVE_UP && r == R_ACCEPT;
+    rejected += r == R_REJECT;
+    skipped += r == R_SKIP;
+    undecided += r == R_DECLINE;
+    char* n = name_to_string(G.decls[G.tasks[t].first].name);
+    if (f == R_ACCEPT && r == R_REJECT) {
+      if (stands_on_rejected(t)) {
+        tainted++;
+        fprintf(stderr, "no evidence: record %u, %s, stands on a rejected one; reference kernel: %s\n", t, n, R.msg);
+      } else {
+        disagree++;
+        fprintf(stderr, "DISAGREE: record %u: the fast kernel accepts %s; reference kernel: %s\n", t, n, R.msg);
+        Fresh again{t, R_NONE, R_NONE, nullptr};
+        pthread_t th;
+        if (pthread_create(&th, attr, fresh_thread, &again) == 0) {
+          pthread_join(th, nullptr);
+          fprintf(stderr, "  alone, the fast kernel %s it and the reference kernel %s it\n",
+                  again.fast == R_ACCEPT ? "accepts" : "gives up on", again.ref == R_ACCEPT ? "accepts" : "rejects");
+        }
+      }
+    } else if (r == R_REJECT && g_verbose) {
+      fprintf(stderr, "rejected: record %u: %s: %s\n", t, n, R.msg);
+    }
+    free(n);
+  }
+  // tools/fuzz.py reads this line.
+  fprintf(stderr,
+          "both: %u records, %llu accepted by the fast kernel, %llu by both, %llu given up by the fast kernel "
+          "and accepted, %llu rejected, %llu skipped, %llu undecided, %llu disagreements, %llu without evidence\n",
+          G.ntasks, (unsigned long long)fast, (unsigned long long)agreed, (unsigned long long)gave_up,
+          (unsigned long long)rejected, (unsigned long long)skipped, (unsigned long long)undecided,
+          (unsigned long long)disagree, (unsigned long long)tainted);
+  if (disagree) return EXIT_DISAGREE;
+  if (rejected) return EXIT_REJECT;
+  if (undecided) return EXIT_DECLINE;
+  return EXIT_ACCEPT;
+}
+
+// ---------------------------------------------------------------------------
+
+static void* worker(void* arg) {
+  WorkerState& W = *(WorkerState*)arg;
+  set_stack_limit(g_stack_bytes);
+  g_decline_throws = true;
+  new_kernels(W);
+  auto run = [&](u32 t) {
+    if (g_both) run_both(W, t);
+    else run_task(W, t);
+  };
+  if (g_only_task != NONE) {
+    run(g_only_task);
+  } else {
+    for (;;) {
+      u32 lo = g_next.fetch_add(g_batch);
+      if (lo >= G.ntasks) break;
+      u32 hi = lo + g_batch < G.ntasks ? lo + g_batch : G.ntasks;
+      for (u32 t = lo; t < hi; t++) run(t);
+    }
+  }
+  g_decline_throws = false;
+  return nullptr;
+}
+
+static void print_totals(WorkerState* ws, int n) {
+  static const char* kn[8] = {"axiom", "def", "thm", "opaque", "quot", "induct", "ctor", "block"};
+  u64 kind_ns[8] = {}, kind_n[8] = {};
+  WorkerState sum;
+  FastStats f;
+  for (int i = 0; i < n; i++) {
+    const WorkerState& W = ws[i];
+    for (int k = 0; k < 8; k++) {
+      kind_ns[k] += W.kind_ns[k];
+      kind_n[k] += W.kind_n[k];
+    }
+    if (W.slowest_ns > sum.slowest_ns) {
+      sum.slowest_ns = W.slowest_ns;
+      sum.slowest_task = W.slowest_task;
+    }
+    for (u32 j = 0; j < W.nwhy; j++) note_why(sum.why, &sum.nwhy, W.why[j].why, W.why[j].n, W.why[j].ns);
+    sum.gave_up_ns += W.gave_up_ns;
+    sum.retry_ns += W.retry_ns;
+    sum.ref_only_n += W.ref_only_n;
+    sum.ref_only_ns += W.ref_only_ns;
+    if (W.F) f.add(W.F->totals());
+  }
+  fprintf(stderr, "cpu by kind:");
+  for (int k = 0; k < 8; k++)
+    if (kind_n[k]) fprintf(stderr, " %s %.2fs/%llu", kn[k], (double)kind_ns[k] * 1e-9, (unsigned long long)kind_n[k]);
+  fprintf(stderr, "\n");
+  fprintf(stderr, "reference kernel only: %llu records, %.2fs\n", (unsigned long long)sum.ref_only_n,
+          (double)sum.ref_only_ns * 1e-9);
+  if (g_fast) {
+    fprintf(stderr, "fast kernel: %llu accepted, %llu given up after %.2fs (then %.2fs in the reference kernel)\n",
+            (unsigned long long)f.accepted, (unsigned long long)f.fallbacks, (double)sum.gave_up_ns * 1e-9,
+            (double)sum.retry_ns * 1e-9);
+    for (u32 i = 0; i < sum.nwhy; i++)
+      fprintf(stderr, "  given up: %llu in %.2fs: %s\n", (unsigned long long)sum.why[i].n,
+              (double)sum.why[i].ns * 1e-9, sum.why[i].why);
+    f.print();
+  }
+  if (sum.slowest_task != NONE) {
+    char* nm = name_to_string(G.decls[G.tasks[sum.slowest_task].first].name);
+    fprintf(stderr, "slowest: %s %.3fs\n", nm, (double)sum.slowest_ns * 1e-9);
+    free(nm);
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+// Format 3.1 does not state what Lean 4.37 works out where it needs it: a
+// projection wants a one-constructor type, eta a non-recursive structure
+// without indices. Noted on each stored type once, for the kernel to read.
+static void derive_classic_flags() {
+  for (u32 i = 0; i < G.ndecls; i++) {
+    Decl& d = G.decls[i];
+    if (d.kind != DK_INDUCT) continue;
+    const u32* ctors = d.ext + 1 + d.ext[0];
+    d.flags &= (u8)(IF_REC | IF_REFLEXIVE);
+    if (ctors[0] == 1) {
+      d.flags |= IF_PROJECTIONS;
+      if (d.n2 == 0 && !(d.flags & IF_REC)) d.flags |= IF_ETA;
+    }
+  }
+}
+
+static void* admit_thread(void*) {
+  set_stack_limit(g_stack_bytes);
+  g_decline_throws = true;
+  prelude_admit(g_verbose);
+  g_decline_throws = false;
+  return nullptr;
+}
+
+int check_export(const CheckOptions& opt) {
+  g_verbose = opt.verbose;
+  g_trace = getenv("PLU_TRACE") != nullptr;
+  g_stack_bytes = opt.stack_bytes;
+  if (const char* f = getenv("PLU_FAST")) g_fast = f[0] != '0';
+  if (const char* f = getenv("PLU_BOTH")) g_both = f[0] != '0';
+  if (g_both && !g_fast) decline("PLU_BOTH compares the two kernels: PLU_FAST=0 leaves only one");
+  for (u32 i = 0; i < G.ndecls; i++)
+    if (G.decls[i].kind == DK_QUOT && G.decls[i].safety == SAFE) g_quot_init = true;
+  if (G.format < 32) derive_classic_flags();
+  int threads = opt.threads < 1 ? 1 : opt.threads;
+  if (opt.only) {
+    u32 name = find_name_path(opt.only);
+    const Decl* d = name == NONE ? nullptr : stored_decl(name);
+    if (!d) {
+      fprintf(stderr, "no safe declaration named %s\n", opt.only);
+      return EXIT_DECLINE;
+    }
+    g_only_task = d->task;
+    threads = 1;
+  }
+  u64 b = (u64)G.ntasks / ((u64)4 * (u64)threads);
+  g_batch = b < 1 ? 1 : b > 128 ? 128 : (u32)b;
+
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  if (pthread_attr_setstacksize(&attr, opt.stack_bytes) != 0) decline("cannot set the thread stack size");
+  {
+    // What this export's prelude lets the kernel compute natively: decided
+    // before any declaration is checked, on a stack as deep as a worker's.
+    pthread_t th;
+    if (pthread_create(&th, &attr, admit_thread, nullptr) != 0) decline("cannot start a thread");
+    pthread_join(th, nullptr);
+  }
+
+  // Could the declarations be replayed one after the other? Settled first:
+  // definitions that unfold into each other would keep a kernel busy for ever.
+  double t0 = now_seconds();
+  bool ordered = file_order_is_replayable(threads);
+  double t1 = now_seconds();
+  bool searched = false;
+  if (!ordered || getenv("PLU_SEARCH")) {
+    searched = true;
+    if (g_only_task == NONE && has_cycle()) {
+      if (g_verbose) fprintf(stderr, "rejected: declarations refer to each other in a circle\n");
+      return EXIT_REJECT;
+    }
+  }
+  if (g_verbose) {
+    u32 careful = 0, plain = 0;
+    for (u32 i = 0; i < G.ntasks; i++) {
+      if (G.tasks[i].kind != TK_DECL) continue;
+      plain++;
+      careful += G.tasks[i].careful;
+    }
+    fprintf(stderr, "order %.3fs: %s; %u of %u plain records are for the reference kernel only", t1 - t0,
+            ordered ? "every record comes after what it names" : "out of order", careful, plain);
+    if (searched) fprintf(stderr, "; search for a circle %.3fs", now_seconds() - t1);
+    fprintf(stderr, "\n");
+  }
+
+  if (g_both) g_rows = new BothRow[G.ntasks ? G.ntasks : 1];
+  WorkerState* ws = new WorkerState[threads];
+  Vec<pthread_t> ths;
+  for (int i = 0; i < threads; i++) {
+    pthread_t th;
+    if (pthread_create(&th, &attr, worker, &ws[i]) != 0) {
+      if (i == 0) decline("cannot start a thread");
+      break;
+    }
+    ths.push(th);
+  }
+  for (u32 i = 0; i < ths.n; i++) pthread_join(ths[i], nullptr);
+
+  bool forward = false;
+  for (u32 i = 0; i < ths.n; i++) forward |= ws[i].K->saw_forward_ref;
+  if (g_verbose && !g_both) print_totals(ws, (int)ths.n);
+  if (forward && !searched && g_only_task == NONE) {
+    // The order of the file said this could not be.
+    if (g_verbose) fprintf(stderr, "a lookup reached forward in an ordered file\n");
+    if (has_cycle()) return EXIT_REJECT;
+  }
+  if (g_both) return report_both(&attr);
+  if (g_declined.load()) return EXIT_DECLINE;
+  return EXIT_ACCEPT;
+}

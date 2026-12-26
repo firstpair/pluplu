@@ -1,0 +1,800 @@
+// See prelude.h.
+#include "prelude.h"
+#include "ref.h"
+#include "sha256.h"
+#include "wk.h"
+#include <stdlib.h>
+#include <string.h>
+
+Prelude P;
+
+static const Decl* safe_decl(u32 name) {
+  if (name == NONE || name >= G.nnames) return nullptr;
+  u32 di = G.decl_of_name[name];
+  if (di == NONE) return nullptr;
+  const Decl* d = &G.decls[di];
+  return d->safety == SAFE ? d : nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Shapes of declarations, read off the export's own rows.
+
+static u32 strip(u32 e) {
+  while (node_tag(G.nodes[e].w) == T_MDATA) e = G.nodes[e].a;
+  return e;
+}
+
+// The value of a level without parameters.
+static bool level_value(u32 l, u64* out, int depth = 0) {
+  if (depth > 64 || l >= G.nlevels) return false;
+  const LevelEnt& x = G.levels[l];
+  u64 a, b;
+  switch (x.kind) {
+    case L_ZERO: *out = 0; return true;
+    case L_SUCC:
+      if (!level_value(x.a, &a, depth + 1)) return false;
+      *out = a + 1;
+      return true;
+    case L_MAX:
+      if (!level_value(x.a, &a, depth + 1) || !level_value(x.b, &b, depth + 1)) return false;
+      *out = a > b ? a : b;
+      return true;
+    case L_IMAX:
+      if (!level_value(x.a, &a, depth + 1) || !level_value(x.b, &b, depth + 1)) return false;
+      *out = b == 0 ? 0 : (a > b ? a : b);
+      return true;
+    default: return false;
+  }
+}
+
+static bool level_is_param(u32 l, u32 p) {
+  return l < G.nlevels && G.levels[l].kind == L_PARAM && G.levels[l].a == p;
+}
+
+static bool level_is_param_succ(u32 l, u32 p) {
+  return l < G.nlevels && G.levels[l].kind == L_SUCC && level_is_param(G.levels[l].a, p);
+}
+
+// e is the constant `name` without universe levels.
+static bool g_const0(u32 e, u32 name) {
+  const Node& x = G.nodes[strip(e)];
+  return node_tag(x.w) == T_CONST && x.a == name && const_levels(x)[0] == 0;
+}
+
+// e is `name.{l}` with l of value `v`.
+static bool g_const_closed(u32 e, u32 name, u64 v) {
+  const Node& x = G.nodes[strip(e)];
+  if (node_tag(x.w) != T_CONST || x.a != name) return false;
+  const u32* ls = const_levels(x);
+  u64 got;
+  return ls[0] == 1 && level_value(ls[1], &got) && got == v;
+}
+
+// e is `name.{p}` for the universe parameter p.
+static bool g_const_param(u32 e, u32 name, u32 p) {
+  const Node& x = G.nodes[strip(e)];
+  if (node_tag(x.w) != T_CONST || x.a != name) return false;
+  const u32* ls = const_levels(x);
+  return ls[0] == 1 && level_is_param(ls[1], p);
+}
+
+static bool g_pi(u32 e, u32* dom, u32* body) {
+  const Node& x = G.nodes[strip(e)];
+  if (node_tag(x.w) != T_PI) return false;
+  *dom = x.a;
+  *body = x.b;
+  return true;
+}
+
+static bool g_app(u32 e, u32* fn, u32* arg) {
+  const Node& x = G.nodes[strip(e)];
+  if (node_tag(x.w) != T_APP) return false;
+  *fn = x.a;
+  *arg = x.b;
+  return true;
+}
+
+static bool g_bvar(u32 e, u32 idx) {
+  const Node& x = G.nodes[strip(e)];
+  return node_tag(x.w) == T_BVAR && x.a == idx;
+}
+
+static bool g_sort_closed(u32 e, u64 v) {
+  const Node& x = G.nodes[strip(e)];
+  u64 got;
+  return node_tag(x.w) == T_SORT && level_value(x.a, &got) && got == v;
+}
+
+// e is `Sort (p + 1)`.
+static bool g_type_of_param(u32 e, u32 p) {
+  const Node& x = G.nodes[strip(e)];
+  return node_tag(x.w) == T_SORT && level_is_param_succ(x.a, p);
+}
+
+// The constructor `name`: number `cidx` of the inductive type `induct`.
+static const Decl* ctor_decl(u32 name, u32 induct, u32 cidx, u32 nparams, u32 nfields, u32 nlp) {
+  const Decl* c = safe_decl(name);
+  if (!c || c->kind != DK_CTOR || c->n1 != induct || c->n2 != cidx || c->n3 != nparams || c->n4 != nfields) return nullptr;
+  if (c->nlp != nlp) return nullptr;
+  return c;
+}
+
+// The inductive type `name`, alone in its block, with these constructors.
+static const Decl* induct_decl(u32 name, u32 nlp, u32 nparams, const u32* ctors, u32 nctors) {
+  const Decl* d = safe_decl(name);
+  if (!d || d->kind != DK_INDUCT || d->nlp != nlp || d->n1 != nparams || d->n2 != 0) return nullptr;
+  const u32* all = d->ext;
+  if (all[0] != 1 || all[1] != name) return nullptr;
+  const u32* cs = all + 1 + all[0];
+  if (cs[0] != nctors) return nullptr;
+  for (u32 i = 0; i < nctors; i++)
+    if (cs[1 + i] != ctors[i]) return nullptr;
+  return d;
+}
+
+// inductive Nat : Type | zero : Nat | succ (n : Nat) : Nat
+static bool nat_shape() {
+  u32 ctors[2] = {WK.Nat_zero, WK.Nat_succ};
+  const Decl* n = induct_decl(WK.Nat, 0, 0, ctors, 2);
+  if (!n || !g_sort_closed(n->type, 1)) return false;
+  const Decl* z = ctor_decl(WK.Nat_zero, WK.Nat, 0, 0, 0, 0);
+  if (!z || !g_const0(z->type, WK.Nat)) return false;
+  const Decl* s = ctor_decl(WK.Nat_succ, WK.Nat, 1, 0, 1, 0);
+  u32 dom, body;
+  if (!s || !g_pi(s->type, &dom, &body) || !g_const0(dom, WK.Nat) || !g_const0(body, WK.Nat)) return false;
+  return true;
+}
+
+// The declared type of `name` is `A → B → C`, or `A → C` when b is NONE.
+static const Decl* fn_decl(u32 name, u32 a, u32 b, u32 c) {
+  const Decl* d = safe_decl(name);
+  if (!d || d->nlp != 0) return nullptr;
+  u32 dom, body;
+  if (!g_pi(d->type, &dom, &body) || !g_const0(dom, a)) return nullptr;
+  if (b != NONE) {
+    u32 dom2, body2;
+    if (!g_pi(body, &dom2, &body2) || !g_const0(dom2, b)) return nullptr;
+    body = body2;
+  }
+  return g_const0(body, c) ? d : nullptr;
+}
+
+// inductive List.{u} (α : Type u) : Type u | nil : List α | cons (head : α) (tail : List α) : List α
+static bool list_shape() {
+  u32 ctors[2] = {WK.List_nil, WK.List_cons};
+  const Decl* l = induct_decl(WK.List, 1, 1, ctors, 2);
+  if (!l) return false;
+  u32 u = l->lps[0];
+  u32 dom, body;
+  if (!g_pi(l->type, &dom, &body) || !g_type_of_param(dom, u) || !g_type_of_param(body, u)) return false;
+  // `List.{u} α` with α the bound variable `idx`
+  auto list_of = [&](u32 e, u32 p, u32 idx) {
+    u32 fn, arg;
+    return g_app(e, &fn, &arg) && g_const_param(fn, WK.List, p) && g_bvar(arg, idx);
+  };
+  const Decl* nil = ctor_decl(WK.List_nil, WK.List, 0, 1, 0, 1);
+  if (!nil) return false;
+  if (!g_pi(nil->type, &dom, &body) || !g_type_of_param(dom, nil->lps[0]) || !list_of(body, nil->lps[0], 0)) return false;
+  const Decl* cons = ctor_decl(WK.List_cons, WK.List, 1, 1, 2, 1);
+  if (!cons) return false;
+  u32 p = cons->lps[0];
+  u32 d1, b1, d2, b2;
+  if (!g_pi(cons->type, &dom, &body) || !g_type_of_param(dom, p)) return false;
+  if (!g_pi(body, &d1, &b1) || !g_bvar(d1, 0)) return false;
+  if (!g_pi(b1, &d2, &b2) || !list_of(d2, p, 1) || !list_of(b2, p, 2)) return false;
+  return true;
+}
+
+// Format 3.1: `String.ofList [Char.ofNat c₁, ..]` is a well-typed term of type
+// `String` for any code points, so a string literal can stand for it.
+static bool oflist_shape() {
+  if (!P.nat_ok || !list_shape()) return false;
+  const Decl* ch = safe_decl(WK.Char);
+  if (!ch || ch->nlp != 0 || !g_sort_closed(ch->type, 1)) return false;
+  const Decl* st = safe_decl(WK.String);
+  if (!st || st->nlp != 0 || !g_sort_closed(st->type, 1)) return false;
+  if (!fn_decl(WK.Char_ofNat, WK.Nat, NONE, WK.Char)) return false;
+  const Decl* of = safe_decl(WK.String_ofList);
+  if (!of || of->nlp != 0) return false;
+  u32 dom, body, fn, arg;
+  if (!g_pi(of->type, &dom, &body) || !g_const0(body, WK.String)) return false;
+  if (!g_app(dom, &fn, &arg) || !g_const_closed(fn, WK.List, 0) || !g_const0(arg, WK.Char)) return false;
+  return true;
+}
+
+// `String` is a one-constructor type whose first field is a `ByteArray`: the
+// shape the kernel's rules for string literals are written for.
+static bool string_shape() {
+  const Decl* s = safe_decl(WK.String);
+  if (!s || s->kind != DK_INDUCT || s->nlp != 0 || s->n1 != 0 || s->n2 != 0) return false;
+  if (!g_sort_closed(s->type, 1)) return false;
+  const u32* all = s->ext;
+  if (all[0] != 1 || all[1] != WK.String) return false;
+  const u32* cs = all + 1 + all[0];
+  if (cs[0] != 1) return false;
+  const Decl* c = safe_decl(cs[1]);
+  if (!c || c->kind != DK_CTOR || c->n1 != WK.String || c->nlp != 0 || c->n3 != 0 || c->n4 != 2) return false;
+  u32 dom, body;
+  return g_pi(c->type, &dom, &body) && g_const0(dom, WK.ByteArray);
+}
+
+// `ByteArray` is a one-constructor type with one field.
+static bool bytes_shape() {
+  const Decl* s = safe_decl(WK.ByteArray);
+  if (!s || s->kind != DK_INDUCT || s->nlp != 0 || s->n1 != 0 || s->n2 != 0) return false;
+  if (!g_sort_closed(s->type, 1)) return false;
+  const u32* all = s->ext;
+  if (all[0] != 1 || all[1] != WK.ByteArray) return false;
+  const u32* cs = all + 1 + all[0];
+  if (cs[0] != 1) return false;
+  const Decl* c = safe_decl(cs[1]);
+  return c && c->kind == DK_CTOR && c->n1 == WK.ByteArray && c->nlp == 0 && c->n3 == 0 && c->n4 == 1;
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprints.
+//
+// The fingerprint of a constant covers the constant and everything its
+// meaning depends on: its type, its value unless it is a theorem (whose proof
+// cannot matter), and the same for every constant mentioned there. Binder
+// names and annotations are left out. Two exports give the same fingerprint
+// for `Nat.div` exactly when they define the same function with the same
+// helpers under the same names.
+
+struct D16 {
+  u8 b[16];
+};
+
+struct Fingerprint {
+  GenMap ememo, lmemo, nmemo, seen;   // id -> index into digs, plus 1
+  Vec<D16> digs;
+  Vec<u32> todo;                      // constants still to visit
+  bool poison = false;                // something a release's prelude never has
+  struct Frame { u32 e; u32 phase; };
+  Vec<Frame> work;
+  struct Entry { D16 name; u8 local[32]; };
+  Vec<Entry> entries;
+  u32 nconsts = 0;
+
+  static D16 cut(Sha256& s) {
+    u8 full[32];
+    s.finish(full);
+    D16 d;
+    memcpy(d.b, full, 16);
+    return d;
+  }
+
+  D16 name_dig(u32 name) {
+    if (u32* m = nmemo.find(name)) return digs[*m - 1];
+    Sha256 s;
+    s.add_u8(0x20);
+    // components from the root down
+    Vec<u32> chain;
+    for (u32 n = name; n != 0 && n < G.nnames && chain.n < 4096; n = G.names[n].pre) chain.push(n);
+    if (chain.n >= 4096) poison = true;
+    for (u32 i = chain.n; i-- > 0;) {
+      const NameEnt& x = G.names[chain[i]];
+      u32 k = name_kind(x);
+      s.add_u8((u8)k);
+      if (k == NK_NUM) {
+        s.add_u64(x.num);
+      } else {
+        s.add_u32(name_len(x));
+        s.add(x.str, name_len(x));
+      }
+    }
+    D16 d = cut(s);
+    digs.push(d);
+    nmemo.put(name, digs.n);
+    chain.release();
+    return d;
+  }
+
+  D16 level_dig(u32 l, int depth = 0) {
+    if (u32* m = lmemo.find(l)) return digs[*m - 1];
+    Sha256 s;
+    if (depth > 512 || l >= G.nlevels) {
+      poison = true;
+      s.add_u8(0x1F);
+    } else {
+      const LevelEnt& x = G.levels[l];
+      switch (x.kind) {
+        case L_ZERO: s.add_u8(0x10); break;
+        case L_SUCC: {
+          D16 a = level_dig(x.a, depth + 1);
+          s.add_u8(0x11);
+          s.add(a.b, 16);
+          break;
+        }
+        case L_MAX: case L_IMAX: {
+          D16 a = level_dig(x.a, depth + 1);
+          D16 b = level_dig(x.b, depth + 1);
+          s.add_u8(x.kind == L_MAX ? 0x12 : 0x13);
+          s.add(a.b, 16);
+          s.add(b.b, 16);
+          break;
+        }
+        default: {
+          D16 a = name_dig(x.a);
+          s.add_u8(0x14);
+          s.add(a.b, 16);
+          break;
+        }
+      }
+    }
+    D16 d = cut(s);
+    digs.push(d);
+    lmemo.put(l, digs.n);
+    return d;
+  }
+
+  void want(u32 name) {
+    bool was;
+    u32* slot = seen.slot(name, &was);
+    if (was) return;
+    *slot = 1;
+    todo.push(name);
+  }
+
+  D16 memo(u32 e) { return digs[*ememo.find(e) - 1]; }
+
+  // The digest of a term, children first, without recursion.
+  D16 expr_dig(u32 root) {
+    work.clear();
+    work.push({root, 0});
+    while (work.n) {
+      Frame f = work.back();
+      u32 e = f.e;
+      if (ememo.has(e)) {
+        work.pop();
+        continue;
+      }
+      const Node x = G.nodes[e];
+      u32 t = node_tag(x.w);
+      u32 kids[3];
+      u32 nk = 0;
+      switch (t) {
+        case T_APP: case T_LAM: case T_PI: kids[0] = x.a; kids[1] = x.b; nk = 2; break;
+        case T_LET: kids[0] = x.a; kids[1] = x.b; kids[2] = x.c; nk = 3; break;
+        case T_PROJ: kids[0] = x.c; nk = 1; break;
+        case T_MDATA: kids[0] = x.a; nk = 1; break;
+        default: break;
+      }
+      if (f.phase == 0 && nk) {
+        work.back().phase = 1;
+        for (u32 i = 0; i < nk; i++)
+          if (!ememo.has(kids[i])) work.push({kids[i], 0});
+        continue;
+      }
+      work.pop();
+      D16 d;
+      if (t == T_MDATA) {
+        d = memo(kids[0]);
+      } else {
+        Sha256 s;
+        s.add_u8((u8)(1 + t));
+        switch (t) {
+          case T_BVAR: s.add_u32(x.a); break;
+          case T_SORT: {
+            D16 l = level_dig(x.a);
+            s.add(l.b, 16);
+            break;
+          }
+          case T_CONST: {
+            D16 n = name_dig(x.a);
+            s.add(n.b, 16);
+            const u32* ls = const_levels(x);
+            s.add_u32(ls[0]);
+            for (u32 i = 0; i < ls[0]; i++) {
+              D16 l = level_dig(ls[1 + i]);
+              s.add(l.b, 16);
+            }
+            want(x.a);
+            break;
+          }
+          case T_PROJ: {
+            D16 n = name_dig(x.a);
+            s.add(n.b, 16);
+            s.add_u32(x.b);
+            want(x.a);
+            D16 k = memo(kids[0]);
+            s.add(k.b, 16);
+            break;
+          }
+          case T_NAT:
+            if (x.w & F_X) {
+              const BN* b = (const BN*)node_ptr(x);
+              s.add_u32(b->n);
+              for (u32 i = 0; i < b->n; i++) s.add_u64(b->d[i]);
+            } else {
+              u64 v = node_u64(x);
+              s.add_u32(v ? 1 : 0);
+              if (v) s.add_u64(v);
+            }
+            want(WK.Nat);
+            break;
+          case T_STR: case T_BYTES:
+            // No release has a string in the definitions looked at here, and
+            // a string's own meaning rests on some of them.
+            poison = true;
+            break;
+          default:
+            for (u32 i = 0; i < nk; i++) {
+              D16 k = memo(kids[i]);
+              s.add(k.b, 16);
+            }
+            break;
+        }
+        d = cut(s);
+      }
+      digs.push(d);
+      ememo.put(e, digs.n);
+    }
+    return memo(root);
+  }
+
+  void visit(u32 name) {
+    Entry en;
+    en.name = name_dig(name);
+    Sha256 s;
+    const Decl* d = safe_decl(name);
+    if (!d) {
+      // An unsafe or missing constant: nothing a release's closure has.
+      poison = true;
+      s.add_u8(0xFF);
+      s.finish(en.local);
+      entries.push(en);
+      return;
+    }
+    nconsts++;
+    s.add_u8((u8)(0x40 + d->kind));
+    s.add_u32(d->nlp);
+    for (u32 i = 0; i < d->nlp; i++) {
+      D16 p = name_dig(d->lps[i]);
+      s.add(p.b, 16);
+    }
+    D16 ty = expr_dig(d->type);
+    s.add(ty.b, 16);
+    switch (d->kind) {
+      case DK_DEF: case DK_OPAQUE: {
+        D16 v = expr_dig(d->value);
+        s.add(v.b, 16);
+        break;
+      }
+      case DK_THM: case DK_AXIOM: break;
+      case DK_QUOT:
+        s.add_u32(d->n1);
+        want(WK.Eq);
+        break;
+      case DK_INDUCT: {
+        s.add_u32(d->n1);
+        s.add_u32(d->n2);
+        const u32* all = d->ext;
+        s.add_u32(all[0]);
+        for (u32 i = 0; i < all[0]; i++) {
+          D16 n = name_dig(all[1 + i]);
+          s.add(n.b, 16);
+          want(all[1 + i]);
+        }
+        const u32* cs = all + 1 + all[0];
+        s.add_u32(cs[0]);
+        for (u32 i = 0; i < cs[0]; i++) {
+          D16 n = name_dig(cs[1 + i]);
+          s.add(n.b, 16);
+          want(cs[1 + i]);
+        }
+        break;
+      }
+      case DK_CTOR: {
+        D16 n = name_dig(d->n1);
+        s.add(n.b, 16);
+        s.add_u32(d->n2);
+        s.add_u32(d->n3);
+        s.add_u32(d->n4);
+        want(d->n1);
+        break;
+      }
+      default: {   // DK_REC: made by the kernel from its types
+        s.add_u32(d->n1);
+        s.add_u32(d->n2);
+        s.add_u32(d->n3);
+        s.add_u32(d->n4);
+        const u32* all = d->ext;
+        for (u32 i = 0; i < all[0]; i++) want(all[1 + i]);
+        const u32* rules = all + 1 + all[0];
+        s.add_u32(rules[0]);
+        for (u32 i = 0; i < rules[0]; i++) {
+          D16 n = name_dig(rules[1 + 3 * i]);
+          s.add(n.b, 16);
+          s.add_u32(rules[2 + 3 * i]);
+          D16 r = expr_dig(rules[3 + 3 * i]);
+          s.add(r.b, 16);
+        }
+        break;
+      }
+    }
+    s.finish(en.local);
+    entries.push(en);
+  }
+
+  // The fingerprint of `root`; false when it has none.
+  bool run(u32 root, u8 out[32]) {
+    if (!safe_decl(root)) return false;
+    want(root);
+    while (todo.n && !poison) {
+      if (entries.n > 20000) {   // far beyond any prelude closure
+        poison = true;
+        break;
+      }
+      visit(todo.pop());
+    }
+    if (poison) return false;
+    // In order of name digest, so that the order of the file does not matter.
+    Vec<u32> order;
+    for (u32 i = 0; i < entries.n; i++) order.push(i);
+    qsort_r_entries(order);
+    Sha256 s;
+    s.add_u8(0x7E);
+    s.add_u32(entries.n);
+    for (u32 i = 0; i < order.n; i++) {
+      s.add(entries[order[i]].name.b, 16);
+      s.add(entries[order[i]].local, 32);
+    }
+    s.finish(out);
+    order.release();
+    return true;
+  }
+
+  void qsort_r_entries(Vec<u32>& order) {
+    // insertion into a heap would do; closures are a few hundred entries
+    for (u32 i = 1; i < order.n; i++) {
+      u32 v = order[i];
+      u32 j = i;
+      while (j > 0 && memcmp(entries[order[j - 1]].name.b, entries[v].name.b, 16) > 0) {
+        order[j] = order[j - 1];
+        j--;
+      }
+      order[j] = v;
+    }
+  }
+
+  void release() {
+    digs.release();
+    todo.release();
+    work.release();
+    entries.release();
+  }
+};
+
+static void to_hex(const u8 d[32], char out[65]) {
+  static const char* hx = "0123456789abcdef";
+  for (int i = 0; i < 32; i++) {
+    out[2 * i] = hx[d[i] >> 4];
+    out[2 * i + 1] = hx[d[i] & 15];
+  }
+  out[64] = 0;
+}
+
+static bool fingerprint(u32 name, char hex[65], u32* nconsts = nullptr) {
+  Fingerprint* f = new Fingerprint();
+  u8 d[32];
+  bool ok = f->run(name, d);
+  if (ok) to_hex(d, hex);
+  if (nconsts) *nconsts = f->nconsts;
+  f->release();
+  delete f;
+  return ok;
+}
+
+// Fingerprints of the definitions of Lean releases, made with
+// `pluplu --print-pins` from exports of each release.
+struct Pin {
+  const char* name;
+  const char* hex;
+  const char* release;
+};
+static const Pin PINS[] = {
+#include "pins.inc"
+    {nullptr, nullptr, nullptr}};
+
+static const char* PIN_ROOTS[] = {"Nat.div", "Nat.mod", "Nat.gcd", "Nat.land", "Nat.lor", "Nat.xor",
+                                  "String", "ByteArray", "UInt8.ofNat", "ByteArray.size", "ByteArray.getAsNat!"};
+
+static bool pinned(const char* dotted, bool verbose) {
+  u32 name = find_name_path(dotted);
+  if (name == NONE) return false;
+  char hex[65];
+  if (!fingerprint(name, hex)) return false;
+  for (const Pin* p = PINS; p->name; p++)
+    if (strcmp(p->name, dotted) == 0 && strcmp(p->hex, hex) == 0) return true;
+  if (verbose) fprintf(stderr, "prelude: %s is not the definition of a known Lean release\n", dotted);
+  return false;
+}
+
+// Debugging: each constant of a closure with its own digest.
+void prelude_print_closure(const char* dotted) {
+  u32 name = find_name_path(dotted);
+  if (name == NONE) return;
+  Fingerprint* f = new Fingerprint();
+  u8 d[32];
+  bool ok = f->run(name, d);
+  printf("# %s: %s\n", dotted, ok ? "ok" : "none");
+  // entries were pushed in visiting order; print name digests with names
+  f->seen.clear();
+  for (u32 n = 1; n < G.nnames; n++) {
+    if (!safe_decl(n) && true) {}
+  }
+  for (u32 i = 0; i < f->entries.n; i++) {
+    char hex[65];
+    to_hex(f->entries[i].local, hex);
+    // find the name with this digest
+    for (u32 n = 1; n < G.nnames; n++) {
+      u32* m = f->nmemo.find(n);
+      if (m && memcmp(f->digs[*m - 1].b, f->entries[i].name.b, 16) == 0 && G.decl_of_name[n] != NONE) {
+        char* s = name_to_string(n);
+        printf("%s %.16s %u\n", s, hex, (unsigned)G.decls[G.decl_of_name[n]].kind);
+        free(s);
+        break;
+      }
+    }
+  }
+  f->release();
+  delete f;
+}
+
+void prelude_print_pins(const char* label) {
+  for (size_t i = 0; i < sizeof PIN_ROOTS / sizeof PIN_ROOTS[0]; i++) {
+    u32 name = find_name_path(PIN_ROOTS[i]);
+    char hex[65];
+    u32 nconsts = 0;
+    if (name == NONE || !fingerprint(name, hex, &nconsts)) {
+      printf("// %s: none in this export\n", PIN_ROOTS[i]);
+      continue;
+    }
+    printf("{\"%s\", \"%s\", \"%s\"},   // %u constants\n", PIN_ROOTS[i], hex, label, nconsts);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Defining equations, checked by the kernel itself.
+
+struct Equations {
+  RK K;
+  E x, y, zero, succ;
+
+  void start() {
+    K.init();
+    K.format = G.format;
+    for (u32 i = 0; i < G.ndecls; i++)
+      if (G.decls[i].kind == DK_QUOT && G.decls[i].safety == SAFE) K.quot_init = true;
+    K.begin_task(NONE, false);
+    K.cur_is_block = false;
+    RStore& S = K.S;
+    E nat = S.mk_const(WK.Nat, nullptr, 0);
+    x = S.new_local(WK.a, nat);
+    y = S.new_local(WK.b, nat);
+    zero = S.mk_const(WK.Nat_zero, nullptr, 0);
+    succ = S.mk_const(WK.Nat_succ, nullptr, 0);
+  }
+  E c(u32 name) { return K.S.mk_const(name, nullptr, 0); }
+  E s(E a) { return K.S.mk_app(succ, a); }
+  E ap(u32 f, E a, E b) { return K.S.mk_app(K.S.mk_app(c(f), a), b); }
+  E ap1(u32 f, E a) { return K.S.mk_app(c(f), a); }
+
+  // The two sides are convertible, by unfolding alone. Anything else, a
+  // failure included, means the equation is not established.
+  bool eq(E l, E r) {
+    K.fuel = 4000000;
+    bool ok = false;
+    try {
+      ok = K.is_def_eq(l, r);
+    } catch (KernelError&) {
+    } catch (Declined&) {
+    } catch (OutOfFuel&) {
+    } catch (NeedNames&) {
+    }
+    K.fuel = ~0ull;
+    return ok;
+  }
+};
+
+void prelude_admit(bool verbose) {
+  P = Prelude();
+  P.nat_ok = nat_shape();
+  if (P.nat_ok) {
+    Equations* Q = new Equations();
+    Q->start();
+    E x = Q->x, y = Q->y, Z = Q->zero;
+    auto S1 = [&](E a) { return Q->s(a); };
+    auto has = [&](u32 name) { return safe_decl(name) != nullptr; };
+    u32 N = WK.Nat, B = WK.Bool;
+    // Nat.add x 0 = x,  Nat.add x (y+1) = (Nat.add x y)+1
+    if (fn_decl(WK.Nat_add, N, N, N) && Q->eq(Q->ap(WK.Nat_add, x, Z), x) &&
+        Q->eq(Q->ap(WK.Nat_add, x, S1(y)), S1(Q->ap(WK.Nat_add, x, y))))
+      P.native |= 1u << OP_ADD;
+    // Nat.pred 0 = 0,  Nat.pred (x+1) = x,  Nat.sub x 0 = x,  Nat.sub x (y+1) = Nat.pred (Nat.sub x y)
+    u32 pred = find_name_path("Nat.pred");
+    if (pred != NONE && has(pred) && fn_decl(WK.Nat_sub, N, N, N) && Q->eq(Q->ap1(pred, Z), Z) &&
+        Q->eq(Q->ap1(pred, S1(x)), x) && Q->eq(Q->ap(WK.Nat_sub, x, Z), x) &&
+        Q->eq(Q->ap(WK.Nat_sub, x, S1(y)), Q->ap1(pred, Q->ap(WK.Nat_sub, x, y))))
+      P.native |= 1u << OP_SUB;
+    // Nat.mul x 0 = 0,  Nat.mul x (y+1) = Nat.add (Nat.mul x y) x
+    if (P.op(OP_ADD) && fn_decl(WK.Nat_mul, N, N, N) && Q->eq(Q->ap(WK.Nat_mul, x, Z), Z) &&
+        Q->eq(Q->ap(WK.Nat_mul, x, S1(y)), Q->ap(WK.Nat_add, Q->ap(WK.Nat_mul, x, y), x)))
+      P.native |= 1u << OP_MUL;
+    // Nat.pow x 0 = 1,  Nat.pow x (y+1) = Nat.mul (Nat.pow x y) x
+    if (P.op(OP_MUL) && fn_decl(WK.Nat_pow, N, N, N) && Q->eq(Q->ap(WK.Nat_pow, x, Z), S1(Z)) &&
+        Q->eq(Q->ap(WK.Nat_pow, x, S1(y)), Q->ap(WK.Nat_mul, Q->ap(WK.Nat_pow, x, y), x)))
+      P.native |= 1u << OP_POW;
+    if (has(WK.Bool_true) && has(WK.Bool_false)) {
+      E T = Q->c(WK.Bool_true), F = Q->c(WK.Bool_false);
+      // Nat.beq: both zero, one zero, both successors
+      if (fn_decl(WK.Nat_beq, N, N, B) && Q->eq(Q->ap(WK.Nat_beq, Z, Z), T) &&
+          Q->eq(Q->ap(WK.Nat_beq, Z, S1(y)), F) && Q->eq(Q->ap(WK.Nat_beq, S1(x), Z), F) &&
+          Q->eq(Q->ap(WK.Nat_beq, S1(x), S1(y)), Q->ap(WK.Nat_beq, x, y)))
+        P.native |= 1u << OP_BEQ;
+      if (fn_decl(WK.Nat_ble, N, N, B) && Q->eq(Q->ap(WK.Nat_ble, Z, Z), T) &&
+          Q->eq(Q->ap(WK.Nat_ble, Z, S1(y)), T) && Q->eq(Q->ap(WK.Nat_ble, S1(x), Z), F) &&
+          Q->eq(Q->ap(WK.Nat_ble, S1(x), S1(y)), Q->ap(WK.Nat_ble, x, y)))
+        P.native |= 1u << OP_BLE;
+    }
+    E two = S1(S1(Z));
+    // Nat.shiftLeft x 0 = x,  Nat.shiftLeft x (y+1) = Nat.shiftLeft (Nat.mul 2 x) y
+    if (P.op(OP_MUL) && fn_decl(WK.Nat_shiftLeft, N, N, N) && Q->eq(Q->ap(WK.Nat_shiftLeft, x, Z), x) &&
+        Q->eq(Q->ap(WK.Nat_shiftLeft, x, S1(y)), Q->ap(WK.Nat_shiftLeft, Q->ap(WK.Nat_mul, two, x), y)))
+      P.native |= 1u << OP_SHL;
+    // No equations on variables for these: the definitions of known releases.
+    static const struct { const char* name; u32 op; } pins[] = {
+        {"Nat.div", OP_DIV}, {"Nat.mod", OP_MOD}, {"Nat.gcd", OP_GCD},
+        {"Nat.land", OP_LAND}, {"Nat.lor", OP_LOR}, {"Nat.xor", OP_XOR}};
+    for (auto& p : pins) {
+      u32 name = find_name_path(p.name);
+      if (name == NONE || !fn_decl(name, N, N, N)) continue;
+      if (pinned(p.name, verbose)) P.native |= 1u << p.op;
+    }
+    // Nat.shiftRight x 0 = x,  Nat.shiftRight x (y+1) = Nat.div (Nat.shiftRight x y) 2
+    if (P.op(OP_DIV) && fn_decl(WK.Nat_shiftRight, N, N, N) && Q->eq(Q->ap(WK.Nat_shiftRight, x, Z), x) &&
+        Q->eq(Q->ap(WK.Nat_shiftRight, x, S1(y)), Q->ap(WK.Nat_div, Q->ap(WK.Nat_shiftRight, x, y), two)))
+      P.native |= 1u << OP_SHR;
+    delete Q;
+  }
+
+  // Strings and byte arrays.
+  bool str_pinned = safe_decl(WK.String) && pinned("String", verbose);
+  if (G.format < 32) {
+    // Lean 4.37: every rule for a string literal goes through
+    // `String.ofList [Char.ofNat c₁, ..]`, so the literal is that term.
+    if (oflist_shape()) {
+      P.str = STR_OK;
+      P.str_by_oflist = true;
+      P.str_expand = true;
+    } else if (str_pinned) {
+      P.str = STR_OK;
+    } else {
+      P.str = string_shape() ? STR_UNKNOWN : STR_BAD;
+    }
+  } else {
+    // Lean 4.38: a byte array literal is a `ByteArray` of this export, and a
+    // string literal is `String.ofByteArray bytes proof`, which needs the
+    // bytes to be valid for this export's `String`. Both types, and the
+    // functions the kernel computes on the literals, must be a release's.
+    bool ba_pinned = safe_decl(WK.ByteArray) && pinned("ByteArray", verbose);
+    P.bytes = ba_pinned ? STR_OK : bytes_shape() ? STR_UNKNOWN : STR_BAD;
+    P.str = str_pinned && ba_pinned ? STR_OK : string_shape() ? STR_UNKNOWN : STR_BAD;
+    if (ba_pinned && P.nat_ok) {
+      P.bytes_data = safe_decl(WK.UInt8_ofNat) && pinned("UInt8.ofNat", verbose);
+      P.ba_size = safe_decl(WK.ByteArray_size) && pinned("ByteArray.size", verbose);
+      P.ba_get = safe_decl(WK.ByteArray_getAsNat) && pinned("ByteArray.getAsNat!", verbose);
+    }
+  }
+  if (verbose) {
+    static const char* names[OP_COUNT] = {"add", "sub", "mul", "pow", "gcd", "mod", "div", "beq", "ble",
+                                          "land", "lor", "xor", "shiftLeft", "shiftRight"};
+    fprintf(stderr, "prelude: Nat %s; native:", P.nat_ok ? "ok" : "not Lean's");
+    for (u32 i = 0; i < OP_COUNT; i++)
+      if (P.op(i)) fprintf(stderr, " %s", names[i]);
+    static const char* st[3] = {"not Lean's", "ok", "unknown"};
+    fprintf(stderr, "; String %s%s; ByteArray %s%s%s%s\n", st[P.str], P.str_by_oflist ? " (ofList)" : "",
+            st[P.bytes], P.bytes_data ? " +data" : "", P.ba_size ? " +size" : "", P.ba_get ? " +get" : "");
+  }
+}
