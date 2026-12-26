@@ -102,23 +102,40 @@ V FK::infer_app(V v, bool checked) {
   while (i < n) {
     if (!is_pi(T)) T = ensure_pi(T);
     if (checked) {
-      V a = arg(v, i);
-      V at = infer(a, true);
+      // Open consecutive Pi binders directly in the export. Every argument
+      // still gets checked against its domain at the preceding arguments.
       V dom = N[T].a;
-      if (at != dom) {
-        bool ok;
-        if (tag(a) == V_APP && N[a].c == 2 && is_const(N[a].a, WK.eagerReduce)) {
-          bool saved = eager_reduce;
-          eager_reduce = true;
-          ok = def_eq(at, dom);
-          eager_reduce = saved;
-        } else {
-          ok = def_eq(at, dom);
+      u32 row = N[T].b;
+      Env env = N[T].c;
+      for (;;) {
+        V a = arg(v, i);
+        V at = infer(a, true);
+        if (at != dom) {
+          bool ok;
+          if (tag(a) == V_APP && N[a].c == 2 && is_const(N[a].a, WK.eagerReduce)) {
+            bool saved = eager_reduce;
+            eager_reduce = true;
+            ok = def_eq(at, dom);
+            eager_reduce = saved;
+          } else {
+            ok = def_eq(at, dom);
+          }
+          if (!ok) fast_fail("application type mismatch");
         }
-        if (!ok) fast_fail("application type mismatch");
+        i++;
+        if (tag(T) == V_PILAM) {
+          T = inst(T, a);
+          break;
+        }
+        env = push(env, reads0(row) ? a : PH);
+        const Node& x = G.nodes[row];
+        if (i == n || node_tag(x.w) != T_PI) {
+          T = eval(row, env);
+          break;
+        }
+        dom = eval(x.a, env);
+        row = x.b;
       }
-      T = inst(T, a);
-      i++;
     } else {
       // Through the binders as the file wrote them: only the type that is
       // left after the last argument is made a value.

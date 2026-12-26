@@ -43,9 +43,22 @@ def export(case):
     var = expr("bvar", 0)
     A, B = axiom(1, type0), axiom(2, type0)
     a, b = axiom(3, A), axiom(4, B)
-    pick = axiom(5, binder("forallE", type0, var))  # pick : (X : Type) → X
     ident = binder("lam", A, var)
-    if case in ("identity", "wrong argument", "wrong result"):
+    multi = case in ("three arguments", "bad middle", "bad last")
+    # Either (X : Type) → X → B → X or (X : Type) → X.
+    result = binder("forallE", var, binder("forallE", B, expr("bvar", 2))) if multi else var
+    pick = axiom(5, binder("forallE", type0, result))
+    if multi:
+        # Leave a residual Pi in the first declaration and saturate in the next.
+        define(6, binder("forallE", B, A), app(app(pick, A), a))
+        partial = app(app(pick, A), b if case == "bad middle" else a)
+        define(7, A, app(partial, a if case == "bad last" else b))
+    elif case == "exposed function":
+        # The next domain only becomes visible once we instantiate X.
+        fun_ty = binder("forallE", B, A)
+        define(6, fun_ty, app(pick, fun_ty))
+        define(7, A, app(app(pick, fun_ty), b))
+    elif case in ("identity", "wrong argument", "wrong result"):
         define(6, A, app(ident, a))
         arg = b if case == "wrong argument" else app(ident, a)
         define(7, B if case == "wrong result" else A, app(ident, arg))
@@ -79,9 +92,11 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLU_")}
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.ndjson"
-        for case in ("identity", "dependent", "wrong argument", "wrong result",
-                     "invalid generic body", "wrong dependent result"):
-            expected = 0 if case in ("identity", "dependent") else 1
+        good = ("identity", "dependent", "three arguments", "exposed function")
+        bad = ("wrong argument", "wrong result", "invalid generic body",
+               "wrong dependent result", "bad middle", "bad last")
+        for case in good + bad:
+            expected = 0 if case in good else 1
             path.write_text(export(case))
             if len(sys.argv) > 2:
                 check([sys.argv[2], "--silent", "--from-export", path], case, expected, env)
