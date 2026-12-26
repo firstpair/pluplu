@@ -93,13 +93,15 @@ struct HTab {
   }
 };
 
-// Thrown by tick() when the guess in progress has used up its budget.
+// Thrown by tick() when a reduction has gone on far beyond its budget. Unwinding
+// is dear, so a comparison whose budget is used up does not throw: it answers
+// "not equal", and whoever set the budget knows better than to believe it.
 struct ProbeOut {};
 
 struct FastStats {
   u64 decls = 0, accepted = 0, fallbacks = 0, resets = 0;
   u64 values = 0, envs = 0, evals = 0, eval_hits = 0, steps = 0;
-  u64 probes = 0, probes_out = 0, probe_lost = 0;
+  u64 probes = 0, probes_out = 0, probe_lost = 0, thrown = 0, waited = 0;
   void add(const FastStats& o) {
     decls += o.decls;
     accepted += o.accepted;
@@ -113,6 +115,8 @@ struct FastStats {
     probes += o.probes;
     probes_out += o.probes_out;
     probe_lost += o.probe_lost;
+    thrown += o.thrown;
+    waited += o.waited;
   }
   void print() const;
 };
@@ -165,8 +169,10 @@ struct FK {
   V wkv[WKI_COUNT];           // constants without levels, made once a session
   u64 steps = 0;              // work done on this declaration: rule steps and evaluations
   u64 step_limit = 0;         // give up beyond this
-  u64 step_stop = 0;          // step_limit, or where the guess in progress has to stop
+  u64 step_stop = 0;          // where the comparison in progress stops, as far as it is a guess
+  u64 step_hard = 0;          // where a reduction is broken off: step_limit unless on a budget
   bool probing = false;
+  bool cut = false;           // the guess in progress is known to need more than it has
   ProbeBudget probe;
   u32 value_limit = 0;        // a session ends at a declaration boundary past this many values
   u32 value_cap = 0;          // a declaration that needs more is given up
@@ -259,8 +265,10 @@ struct FK {
     return d;
   }
   FORCE_INLINE void tick() {
-    if (UNLIKELY(++steps > step_stop)) out_of_steps();
+    if (UNLIKELY(++steps > step_hard)) out_of_steps();
   }
+  // The guess in progress has used up its budget: "not equal" means nothing now.
+  FORCE_INLINE bool spent() const { return UNLIKELY(steps > step_stop); }
   [[noreturn]] NOINLINE void out_of_steps();
   V whnf_core(V v, bool cheap_proj = false);
   V whnf_core_miss(V v, bool cheap_proj);
@@ -312,7 +320,9 @@ struct FK {
   // levels, or the structure it is projected from, may still differ).
   bool same_call(V a, V b) const;
   bool may_reduce(V head) const;           // a call of it may be more than its head and arguments
+  bool def_eq_heads(V f, V g);             // of a same_call
   bool def_eq_call(V a, V b);              // equal heads and arguments, for a same_call
+  bool guess_args(V a, V b);               // the arguments, in a guess that remembers which were too much
   int probe_call(V a, V b);                // ... on a budget: 1, 0, or -1 for "cannot say"
   template <class F> int guess(u64 key, F&& f);
   bool def_eq_app(V a, V b);

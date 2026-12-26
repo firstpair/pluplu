@@ -109,7 +109,11 @@ V FK::to_ctor_when_K(const Decl* induct, u32 nparams, V e) {
   V c = mk_const(ctors[1], N[I].b);
   V new_app = nparams ? mk_app(c, A.d + N[app_type].b, nparams) : c;
   V new_type = infer(new_app, false);
-  if (!def_eq(app_type, new_type)) return e;
+  if (!def_eq(app_type, new_type)) {
+    // "Not equal" for want of budget must not end up in what is known of e.
+    if (spent()) throw ProbeOut{};
+    return e;
+  }
   return new_app;
 }
 

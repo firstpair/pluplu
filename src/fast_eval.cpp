@@ -15,8 +15,8 @@ void FastStats::print() const {
   fprintf(stderr,
           "  %llu sessions, %.2fM values, %.2fM environments, %.2fM evals + %.2fM cached, %.2fM steps\n",
           (unsigned long long)resets, M(values), M(envs), M(evals), M(eval_hits), M(steps));
-  fprintf(stderr, "  %llu guesses at equal arguments, %llu ran out after %.2fM steps\n",
-          (unsigned long long)probes, (unsigned long long)probes_out, M(probe_lost));
+  fprintf(stderr, "  %.2fM guesses at equal arguments, %.2fM ran out after %.2fM steps; %llu thrown, %llu steps put off\n",
+          M(probes), M(probes_out), M(probe_lost), (unsigned long long)thrown, (unsigned long long)waited);
 }
 
 // ---------------------------------------------------------------------------
@@ -532,6 +532,10 @@ void FK::init() {
   et.init(1u << 19);
   lt.init(1u << 12);
   subt.init(1u << 12);
+  if (const char* s = getenv("PLU_PB")) {   // tuning: START,SHORT,EARN16
+    unsigned long long x, y, z;
+    if (sscanf(s, "%llu,%llu,%llu", &x, &y, &z) == 3) probe.START = x, probe.SHORT = y, probe.EARN16 = z;
+  }
   // testing: a small cache forgets more, which must not change any answer
   u32 evbits = 16;
   if (const char* s = getenv("PLU_EVC")) evbits = (u32)strtoul(s, nullptr, 10);

@@ -15,6 +15,10 @@
 static const u64 NAT_MAX_SIZE = 128ull * 1024 * 1024;   // LEAN_NAT_MAX_SIZE's default
 static FORCE_INLINE u64 nat_size_in_bytes(const BN* b) { return (u64)(b->n ? b->n : 1) * 8; }
 static const u32 MAX_FIELDS = 1u << 20;
+// A reduction may go on this far beyond the budget of the guess it is part of
+// (its result is kept, so the work is not lost), and one side of a comparison
+// this far before the other gets its turn.
+static const u64 WHNF_SLACK = 4096, WHNF_WAIT = 8192;
 
 #define WKV(id) wk(WKI_##id, WK.id)
 
@@ -275,6 +279,7 @@ V FK::infer_miss(V v, bool checked) {
 
 bool FK::def_eq(V a, V b) {
   if (a == b) return true;
+  if (spent()) return false;
   bool r = def_eq_core(a, b);
   if (r) eq_yes.put(pair_key(a, b), 1);
   return r;
@@ -362,38 +367,62 @@ bool FK::may_reduce(V h) const {
   }
 }
 
-bool FK::def_eq_call(V a, V b) {
-  V f = N[a].a, g = N[b].a;
-  if (f != g) {
-    if (tag(f) == V_CONST) {
-      if (!def_eq_levels(N[f].b, N[g].b)) return false;
-    } else if (!def_eq(f, g)) {
-      return false;
-    }
-  }
-  return def_eq_args(a, b);
+bool FK::def_eq_heads(V f, V g) {
+  if (f == g) return true;
+  return tag(f) == V_CONST ? def_eq_levels(N[f].b, N[g].b) : def_eq(f, g);
 }
 
-// Run f on a budget. Its answer is 1 or 0; -1 says that the budget did not
-// suffice, now or at an earlier try for the same key. A guess within a guess
-// runs on the budget of the outer one.
+bool FK::def_eq_call(V a, V b) { return def_eq_heads(N[a].a, N[b].a) && def_eq_args(a, b); }
+
+// Two products of the same factors by instances that were found on different
+// ways: what costs is the instances, and they come back with every product.
+// So the pair of arguments that used the budget up is remembered with what it
+// had, and is not tried again on less.
+bool FK::guess_args(V a, V b) {
+  u32 n = N[a].c;
+  for (u32 i = n; i-- > 0;) {
+    V x = arg(a, i), y = arg(b, i);
+    if (x == y) continue;
+    const u64 pk = pair_key(x, y);
+    if (eq_out.count) {
+      if (u32* had = eq_out.find(pk))
+        if (*had >= step_stop - steps) {
+          cut = true;
+          return false;
+        }
+    }
+    const u64 from = steps;
+    if (def_eq(x, y)) continue;
+    if (spent()) {
+      u64 k = steps - from;
+      eq_out.put(pk, k > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)k);
+    }
+    return false;
+  }
+  return true;
+}
+
+// Run the comparison f on a budget. Its answer is 1 or 0; -1 says that the
+// budget did not suffice, now or at an earlier try for the same key. A guess
+// within a guess runs on the budget of the outer one.
 template <class F> int FK::guess(u64 key, F&& f) {
   if (probing) return f() ? 1 : 0;
-  u64 budget = probe.next(steps);
+  const u64 budget = probe.next(steps);
   if (eq_out.count) {
     if (u32* had = eq_out.find(key))
       if (*had >= budget) return -1;
   }
   st.probes++;
-  const u64 from = steps;
+  const u64 from = steps, hard0 = step_hard;
   const u32 stk0 = stk.n, open0 = open_ty.n;
   const bool eager0 = eager_reduce;
   if (budget < step_limit - steps) step_stop = steps + budget;
+  if (budget + WHNF_SLACK < step_hard - steps) step_hard = steps + budget + WHNF_SLACK;
   probing = true;
+  cut = false;
   int r;
   try {
-    r = f() ? 1 : 0;
-    probe.ended(steps - from);
+    r = f() ? 1 : cut || spent() ? -1 : 0;
   } catch (ProbeOut&) {
     // What was found out on the way stands: every fact is noted when it is
     // complete. Only the work in progress is dropped.
@@ -401,14 +430,20 @@ template <class F> int FK::guess(u64 key, F&& f) {
     stk.n = stk0;
     while (open_ty.n > open0) close_local();
     eager_reduce = eager0;
+    st.thrown++;
+  }
+  probing = false;
+  step_stop = ~0ull;
+  step_hard = hard0;
+  if (r >= 0 || cut) {
+    probe.ended(steps - from);
+  } else {
     probe.ran_out(steps - from);
     st.probes_out++;
     st.probe_lost += steps - from;
     // Worth another try only on a much larger budget.
     eq_out.put(key, budget >= 0x7FFFFFFFull ? 0xFFFFFFFFu : (u32)budget * 2);
   }
-  probing = false;
-  step_stop = step_limit;
   return r;
 }
 
@@ -416,8 +451,10 @@ int FK::probe_call(V a, V b) {
   u64 pk = pair_key(a, b);
   if (eq_no.count && eq_no.has(pk)) return 0;
   // Where nothing can reduce there is no other way, so nothing to save.
-  int r = may_reduce(N[a].a) ? guess(pk, [&] { return def_eq_call(a, b); }) : def_eq_call(a, b);
-  if (r == 0) eq_no.put(pk, 1);
+  int r = probing || !may_reduce(N[a].a)
+              ? def_eq_call(a, b)
+              : guess(pk, [&] { return def_eq_heads(N[a].a, N[b].a) && guess_args(a, b); });
+  if (r == 0 && !spent()) eq_no.put(pk, 1);
   return r;
 }
 
@@ -487,7 +524,26 @@ int FK::step_on_budget(V v, V* out) {
     *out = m;
     return 1;
   }
-  return guess((u64)u << 32, [&] { *out = whnf_core(u, true); return true; });
+  if (probing) {   // on that budget
+    *out = whnf_core(u, true);
+    return 1;
+  }
+  const u64 hard0 = step_hard;
+  const u32 stk0 = stk.n, open0 = open_ty.n;
+  const bool eager0 = eager_reduce;
+  if (WHNF_WAIT < step_hard - steps) step_hard = steps + WHNF_WAIT;
+  int r = 1;
+  try {
+    *out = whnf_core(u, true);
+  } catch (ProbeOut&) {
+    r = -1;
+    stk.n = stk0;
+    while (open_ty.n > open0) close_local();
+    eager_reduce = eager0;
+    st.waited++;
+  }
+  step_hard = hard0;
+  return r;
 }
 
 FK::Status FK::lazy_delta_step(V& t_n, V& s_n) {
@@ -524,6 +580,7 @@ FK::Status FK::lazy_delta_step(V& t_n, V& s_n) {
       if (tag(t_n) == V_APP && tag(s_n) == V_APP && d_t == d_s && d_t->hint == HINT_REGULAR) {
         // Same head: equal arguments settle it without unfolding.
         if (same_call(t_n, s_n) && probe_call(t_n, s_n) == 1) return ST_EQUAL;
+        if (spent()) return ST_DIFF;
       }
       // Both sides. What takes long waits: the other may meanwhile become
       // what this one is.
@@ -589,6 +646,7 @@ int FK::lazy_delta(V& t_n, V& s_n) {
   u32 nt = 0, ns = 0;
   for (;;) {
     tick();
+    if (spent()) return Q_FALSE;
     int r = def_eq_offset(t_n, s_n);
     if (r != Q_UNDEF) return r;
     const V t0 = t_n, s0 = s_n;
@@ -631,6 +689,7 @@ int FK::lazy_delta(V& t_n, V& s_n) {
 bool FK::lazy_delta_proj(V t_n, V s_n, u32 sname, u32 idx) {
   for (;;) {
     tick();
+    if (spent()) return false;
     switch (lazy_delta_step(t_n, s_n)) {
       case ST_CONTINUE: break;
       case ST_EQUAL: return true;
@@ -852,6 +911,7 @@ bool FK::def_eq_unit_like(V t, V s) {
 bool FK::def_eq_core(V t, V s) {
   CHECK_STACK();
   tick();
+  if (spent()) return false;
   int r = quick(t, s);
   if (r != Q_UNDEF) return r == Q_TRUE;
 
@@ -878,6 +938,7 @@ bool FK::def_eq_core(V t, V s) {
              same_call(N[t].c, N[s].c)) {
     if (probe_call(N[t].c, N[s].c) == 1) return true;
   }
+  if (spent()) return false;
 
   // No delta here, and projections reduce only by whnf_core.
   V t_n = whnf_core(t, true);
@@ -907,6 +968,7 @@ bool FK::def_eq_core(V t, V s) {
   if (t_nn != t_n || s_nn != s_n) return def_eq_core(t_nn, s_nn);
 
   if (def_eq_app(t_n, s_n)) return true;
+  if (spent()) return false;
   if (try_eta(t_n, s_n) || try_eta(s_n, t_n)) return true;
   if (try_eta_struct(t_n, s_n) || try_eta_struct(s_n, t_n)) return true;
   if (format < 32 && P.str_expand) {
@@ -925,7 +987,8 @@ bool FK::check_decl(const Decl* d) {
   st.decls++;
   if (N.n > value_limit) reset_session();
   steps = 0;
-  step_stop = step_limit;
+  step_stop = ~0ull;
+  step_hard = step_limit;
   probing = false;
   probe.begin(0);
   eq_no.clear();
