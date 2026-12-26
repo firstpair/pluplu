@@ -59,6 +59,10 @@ struct VMemo {
   u32 corec;   // the same, structures of projections reduced without unfolding
   u32 whnf;
   u32 unf;     // 1: does not unfold; else what it unfolds to
+
+  // Only for V_PILAM. It is already in weak head normal form, so
+  // whnf_core never reads or writes its core slot.
+  V& closed_codomain() { return core; }
 };
 
 struct EnvRow {

@@ -205,17 +205,21 @@ V FK::infer_miss(V v, bool checked) {
     case V_APP: r = infer_app(v, checked); break;
     case V_PROJ: r = infer_proj(v, checked); break;
     case V_LAM: {
+      V body_ty = 0;
       if (checked) {
         ensure_sort(infer(n.a, true));
         if (reads0(n.b)) {
           V x = open_local(n.a);
-          infer(inst(v, x), true);
+          body_ty = infer(inst(v, x), true);
           close_local();
         } else {
-          infer(inst(v, PH), true);
+          body_ty = infer(inst(v, PH), true);
         }
       }
       r = intern(V_PILAM | (n.w & VF_OPEN), n.a, n.b, n.c);
+      // Substitution for the local leaves a closed type unchanged. The
+      // body itself can still depend on the argument and was checked above.
+      if (body_ty && !is_open(body_ty)) M[r].closed_codomain() = body_ty;
       break;
     }
     case V_PI: case V_PILAM: {

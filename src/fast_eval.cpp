@@ -500,6 +500,9 @@ V FK::eval_miss(u32 row, Env env) {
 
 V FK::inst(V binder, V x) {
   const VNode n = N[binder];
+  if ((n.w & 15u) == V_PILAM) {
+    if (V ty = M[binder].closed_codomain()) return ty;
+  }
   V body = eval(n.b, push(n.c, reads0(n.b) ? x : PH));
   if ((n.w & 15u) == V_PILAM) return infer(body, false);
   return body;

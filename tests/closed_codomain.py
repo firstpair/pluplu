@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Exercise checked lambda applications with closed and dependent result types.
+
+Run with python3 tests/closed_codomain.py ./pluplu [path/to/leanchecker].
+The optional oracle must support format 3.2 and --from-export.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def export(case):
+    rows = [{"meta": {"format": {"version": "3.2.0"}}}, {"il": 1, "succ": 0}]
+    for i, name in enumerate(["A", "B", "a", "b", "pick", "warm", "test"], 1):
+        rows.append({"in": i, "str": {"pre": 0, "str": name}})
+
+    next_id = 0
+
+    def expr(kind, data):
+        nonlocal next_id
+        rows.append({"ie": next_id, kind: data})
+        next_id += 1
+        return next_id - 1
+
+    def binder(kind, domain, body):
+        return expr(kind, dict(name=0, binderInfo="default", type=domain, body=body))
+
+    def app(fn, arg):
+        return expr("app", dict(fn=fn, arg=arg))
+
+    def axiom(name, ty):
+        rows.append({"axiom": dict(name=name, type=ty, levelParams=[], isUnsafe=False)})
+        return expr("const", dict(name=name, us=[]))
+
+    def define(name, ty, value):
+        rows.append({"def": dict(name=name, type=ty, value=value, all=[name],
+                                 hints="abbrev", levelParams=[], safety="safe")})
+
+    type0 = expr("sort", 1)
+    var = expr("bvar", 0)
+    A, B = axiom(1, type0), axiom(2, type0)
+    a, b = axiom(3, A), axiom(4, B)
+    pick = axiom(5, binder("forallE", type0, var))  # pick : (X : Type) → X
+    ident = binder("lam", A, var)
+    if case in ("identity", "wrong argument", "wrong result"):
+        define(6, A, app(ident, a))
+        arg = b if case == "wrong argument" else app(ident, a)
+        define(7, B if case == "wrong result" else A, app(ident, arg))
+    elif case == "invalid generic body":
+        # (fun X : Type => (fun x : A => x) (pick X)) A
+        # Checking only the body after applying it to A would miss the error.
+        bad = binder("lam", type0, app(ident, app(pick, var)))
+        define(7, A, app(bad, A))
+    else:
+        # The inner identity's type mentions the outer X, not its own local.
+        inner = binder("lam", var, var)
+        fn = binder("lam", type0, app(inner, app(pick, var)))
+        define(6, A, app(fn, A))
+        define(7, B if case == "dependent" else A, app(fn, B))
+    return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
+
+
+def check(cmd, case, expected, env, both=False):
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
+    ok = p.returncode == expected
+    if both:
+        ok = ok and " 0 disagreements," in p.stderr
+        if expected == 0:
+            ok = ok and " 7 by both," in p.stderr
+    if not ok:
+        raise SystemExit(f"{case} {cmd}: expected {expected}, got {p.returncode}\n{p.stderr}")
+
+
+def main():
+    binary = sys.argv[1] if len(sys.argv) > 1 else "./pluplu"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLU_")}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "test.ndjson"
+        for case in ("identity", "dependent", "wrong argument", "wrong result",
+                     "invalid generic body", "wrong dependent result"):
+            expected = 0 if case in ("identity", "dependent") else 1
+            path.write_text(export(case))
+            if len(sys.argv) > 2:
+                check([sys.argv[2], "--silent", "--from-export", path], case, expected, env)
+            for extra in ({}, {"PLU_VALUES": "1"}):
+                check([binary, "-j", "1", path], case, expected,
+                      dict(env, PLU_BOTH="1", PLU_FAST="1", **extra), both=True)
+            print("ok", case)
+
+    # Bound allocated values rather than elapsed time so a slow runner can
+    # still catch quadratic re-inference. A fallback would hide the regression.
+    ladder = Path(".data/arena/good/perf/beta-ladder.ndjson")
+    if ladder.exists():
+        p = subprocess.run([binary, "-j", "1", "-v", ladder], capture_output=True,
+                           env=dict(env, PLU_FAST="1", PLU_VALUE_CAP="50000"),
+                           text=True, timeout=30)
+        if p.returncode or "fast kernel: 8 accepted, 0 given up" not in p.stderr:
+            raise SystemExit(f"beta-ladder missed its value budget\n{p.stderr}")
+        print("ok beta-ladder within 50,000 values")
+    else:
+        print("skip beta-ladder (Arena data unavailable)")
+
+
+if __name__ == "__main__":
+    main()
