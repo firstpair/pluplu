@@ -276,6 +276,7 @@ struct FK {
   V to_ctor_when_K(const Decl* induct, u32 nparams, V e);
   V to_ctor_when_structure(const Decl* induct, const Decl* rec, V e);
   bool reduce_proj_core(V c, u32 sname, u32 idx, V* out);
+  bool is_nat_op(V v) const;               // a native function of numbers with all its arguments
   bool reduce_nat(V v, V* out);
   bool is_nat_lit_ext(V v) { return tag(v) == V_NAT || is_const0(v, WK.Nat_zero); }
   V nat_lit_to_ctor(V v);
@@ -307,12 +308,21 @@ struct FK {
   bool def_eq_binding(V a, V b);
   bool def_eq_levels(u32 list1, u32 list2);
   bool def_eq_args(V a, V b);
-  int probe_args(V a, V b);                // the arguments of two calls of one definition, on a budget
+  // The same function with as many arguments on both sides (its universe
+  // levels, or the structure it is projected from, may still differ).
+  bool same_call(V a, V b) const;
+  bool may_reduce(V head) const;           // a call of it may be more than its head and arguments
+  bool def_eq_call(V a, V b);              // equal heads and arguments, for a same_call
+  int probe_call(V a, V b);                // ... on a budget: 1, 0, or -1 for "cannot say"
+  template <class F> int guess(u64 key, F&& f);
   bool def_eq_app(V a, V b);
   int proof_irrel(V a, V b);
   int def_eq_offset(V a, V b);
   int lazy_delta(V& a, V& b);
   enum Status { ST_CONTINUE, ST_UNKNOWN, ST_EQUAL, ST_DIFF };
+  bool can_step(V v);                      // unfolds, or is a projection that may reduce
+  V step(V v);                             // one unfolding, and what follows from it
+  int step_on_budget(V v, V* out);
   Status lazy_delta_step(V& a, V& b);
   bool lazy_delta_proj(V a, V b, u32 sname, u32 idx);
   bool try_unfold_proj_app(V e, V* out);

@@ -338,16 +338,50 @@ bool FK::def_eq_args(V a, V b) {
   return true;
 }
 
-// Two calls of one definition: 1 if their arguments are equal, 0 if not, -1
-// if that is not known for the work it may cost. A guess within a guess runs
-// on the budget of the outer one.
-int FK::probe_args(V a, V b) {
-  u32 la = N[N[a].a].b, lb = N[N[b].a].b;
-  if (probing) return def_eq_levels(la, lb) && def_eq_args(a, b);
+bool FK::same_call(V a, V b) const {
+  if (tag(a) != V_APP || tag(b) != V_APP || N[a].c != N[b].c) return false;
+  const VNode& f = N[N[a].a];
+  const VNode& g = N[N[b].a];
+  u32 tf = f.w & 15u;
+  if (N[a].a == N[b].a) return tf != V_LAM && tf != V_LET;
+  if (tf != (g.w & 15u)) return false;
+  if (tf == V_CONST) return f.a == g.a;
+  // f.i a and g.i b: worth a look if f and g are the same call in turn.
+  if (tf == V_PROJ) return f.a == g.a && f.b == g.b && same_call(f.c, g.c);
+  return false;
+}
+
+bool FK::may_reduce(V h) const {
+  switch (tag(h)) {
+    case V_LOCAL: return false;
+    case V_CONST: {
+      const Decl* d = decl_of(h);
+      return !d || d->kind == DK_DEF || d->kind == DK_REC || d->kind == DK_QUOT;
+    }
+    default: return true;
+  }
+}
+
+bool FK::def_eq_call(V a, V b) {
+  V f = N[a].a, g = N[b].a;
+  if (f != g) {
+    if (tag(f) == V_CONST) {
+      if (!def_eq_levels(N[f].b, N[g].b)) return false;
+    } else if (!def_eq(f, g)) {
+      return false;
+    }
+  }
+  return def_eq_args(a, b);
+}
+
+// Run f on a budget. Its answer is 1 or 0; -1 says that the budget did not
+// suffice, now or at an earlier try for the same key. A guess within a guess
+// runs on the budget of the outer one.
+template <class F> int FK::guess(u64 key, F&& f) {
+  if (probing) return f() ? 1 : 0;
   u64 budget = probe.next(steps);
-  u64 pk = pair_key(a, b);
   if (eq_out.count) {
-    if (u32* had = eq_out.find(pk))
+    if (u32* had = eq_out.find(key))
       if (*had >= budget) return -1;
   }
   st.probes++;
@@ -358,7 +392,7 @@ int FK::probe_args(V a, V b) {
   probing = true;
   int r;
   try {
-    r = def_eq_levels(la, lb) && def_eq_args(a, b);
+    r = f() ? 1 : 0;
     probe.ended(steps - from);
   } catch (ProbeOut&) {
     // What was found out on the way stands: every fact is noted when it is
@@ -370,10 +404,20 @@ int FK::probe_args(V a, V b) {
     probe.ran_out(steps - from);
     st.probes_out++;
     st.probe_lost += steps - from;
-    eq_out.put(pk, budget > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)budget);
+    // Worth another try only on a much larger budget.
+    eq_out.put(key, budget >= 0x7FFFFFFFull ? 0xFFFFFFFFu : (u32)budget * 2);
   }
   probing = false;
   step_stop = step_limit;
+  return r;
+}
+
+int FK::probe_call(V a, V b) {
+  u64 pk = pair_key(a, b);
+  if (eq_no.count && eq_no.has(pk)) return 0;
+  // Where nothing can reduce there is no other way, so nothing to save.
+  int r = may_reduce(N[a].a) ? guess(pk, [&] { return def_eq_call(a, b); }) : def_eq_call(a, b);
+  if (r == 0) eq_no.put(pk, 1);
   return r;
 }
 
@@ -381,6 +425,7 @@ bool FK::def_eq_app(V a, V b) {
   if (tag(a) != V_APP || tag(b) != V_APP) return false;
   u32 n = N[a].c;
   if (n != N[b].c) return false;
+  if (eq_no.count && eq_no.has(pair_key(a, b))) return false;
   if (!def_eq(N[a].a, N[b].a)) return false;
   for (u32 i = 0; i < n; i++) {
     if (!def_eq(arg(a, i), arg(b, i))) return false;
@@ -421,6 +466,30 @@ static int compare_hints(const Decl* a, const Decl* b) {
   return 1;
 }
 
+bool FK::can_step(V v) { return tag(head(v)) == V_PROJ ? whnf_core(v) != v : is_delta(v) != nullptr; }
+
+V FK::step(V v) {
+  V u;
+  if (tag(head(v)) == V_PROJ) return whnf_core(v);
+  unfold(v, &u);
+  return whnf_core(u, true);
+}
+
+// A step, unless it takes long: 1, or -1 when the budget did not suffice.
+int FK::step_on_budget(V v, V* out) {
+  V u;
+  unfold(v, &u);
+  switch (tag(u)) {
+    case V_APP: case V_PROJ: case V_LET: break;
+    default: *out = u; return 1;
+  }
+  if (V m = M[u].corec) {
+    *out = m;
+    return 1;
+  }
+  return guess((u64)u << 32, [&] { *out = whnf_core(u, true); return true; });
+}
+
 FK::Status FK::lazy_delta_step(V& t_n, V& s_n) {
   const Decl* d_t = is_delta(t_n);
   const Decl* d_s = is_delta(s_n);
@@ -454,17 +523,24 @@ FK::Status FK::lazy_delta_step(V& t_n, V& s_n) {
     } else {
       if (tag(t_n) == V_APP && tag(s_n) == V_APP && d_t == d_s && d_t->hint == HINT_REGULAR) {
         // Same head: equal arguments settle it without unfolding.
-        u64 pk = pair_key(t_n, s_n);
-        if (!eq_no.has(pk)) {
-          int same = probe_args(t_n, s_n);
-          if (same == 1) return ST_EQUAL;
-          if (same == 0) eq_no.put(pk, 1);
-        }
+        if (same_call(t_n, s_n) && probe_call(t_n, s_n) == 1) return ST_EQUAL;
       }
-      unfold(t_n, &u);
-      t_n = whnf_core(u, true);
-      unfold(s_n, &u);
-      s_n = whnf_core(u, true);
+      // Both sides. What takes long waits: the other may meanwhile become
+      // what this one is.
+      const V t0 = t_n, s0 = s_n;
+      V x;
+      int done_t = step_on_budget(t_n, &x);
+      if (done_t == 1) {
+        t_n = x;
+        if (t_n == s0) return ST_EQUAL;
+      }
+      int done_s = step_on_budget(s_n, &x);
+      if (done_s == 1) {
+        s_n = x;
+        if (s_n == t0) return ST_EQUAL;
+      }
+      if (done_t != 1) t_n = step(t0);
+      if (done_s != 1) s_n = step(s0);
     }
   }
   switch (quick(t_n, s_n)) {
@@ -507,11 +583,28 @@ int FK::def_eq_offset(V t, V s) {
 }
 
 int FK::lazy_delta(V& t_n, V& s_n) {
+  // What the two sides were before their last steps. Each side stays equal to
+  // all it has been, so meeting an earlier form of the other settles it.
+  V was_t[4] = {0, 0, 0, 0}, was_s[4] = {0, 0, 0, 0};
+  u32 nt = 0, ns = 0;
   for (;;) {
     tick();
     int r = def_eq_offset(t_n, s_n);
     if (r != Q_UNDEF) return r;
+    const V t0 = t_n, s0 = s_n;
     if ((!is_open(t_n) && !is_open(s_n)) || eager_reduce) {
+      // Computing a number can be any amount of work. While only one side is
+      // such a computation, the other is unfolded first: it may turn out to be
+      // the same one.
+      bool ot = is_nat_op(t_n), os = is_nat_op(s_n);
+      if (!eager_reduce && ot != os && can_step(ot ? s_n : t_n)) {
+        if (ot) s_n = step(s_n);
+        else t_n = step(t_n);
+        int q = quick(t_n, s_n);
+        if (q != Q_UNDEF) return q;
+        goto stepped;
+      }
+      if (ot && os && same_call(t_n, s_n) && probe_call(t_n, s_n) == 1) return Q_TRUE;
       V v;
       if (reduce_nat(t_n, &v)) return def_eq_core(v, s_n) ? Q_TRUE : Q_FALSE;
       if (reduce_nat(s_n, &v)) return def_eq_core(t_n, v) ? Q_TRUE : Q_FALSE;
@@ -521,6 +614,15 @@ int FK::lazy_delta(V& t_n, V& s_n) {
       case ST_UNKNOWN: return Q_UNDEF;
       case ST_EQUAL: return Q_TRUE;
       case ST_DIFF: return Q_FALSE;
+    }
+  stepped:
+    if (t_n != t0) {
+      was_t[nt++ & 3] = t0;
+      if (t_n == was_s[0] || t_n == was_s[1] || t_n == was_s[2] || t_n == was_s[3]) return Q_TRUE;
+    }
+    if (s_n != s0) {
+      was_s[ns++ & 3] = s0;
+      if (s_n == was_t[0] || s_n == was_t[1] || s_n == was_t[2] || s_n == was_t[3]) return Q_TRUE;
     }
   }
 }
@@ -753,6 +855,13 @@ bool FK::def_eq_core(V t, V s) {
   int r = quick(t, s);
   if (r != Q_UNDEF) return r == Q_TRUE;
 
+  const bool same = same_call(t, s);
+  if (same && tag(N[t].a) == V_CONST) {
+    // A type former never reduces and is no proof: its arguments decide.
+    const Decl* d = decl_of(N[t].a);
+    if (d && d->kind == DK_INDUCT) return def_eq_call(t, s);
+  }
+
   // Proofs by reflection: a closed t against Bool.true is evaluated outright.
   if ((!is_open(t) || eager_reduce) && is_const(s, WK.Bool_true)) {
     if (is_const(whnf(t), WK.Bool_true)) return true;
@@ -760,6 +869,15 @@ bool FK::def_eq_core(V t, V s) {
 
   r = proof_irrel(t, s);
   if (r != Q_UNDEF) return r == Q_TRUE;
+
+  // Lean reduces first. Equal arguments settle it before anything is reduced,
+  // and what reduces may be a loop of a million rounds.
+  if (same) {
+    if (probe_call(t, s) == 1) return true;
+  } else if (tag(t) == V_PROJ && tag(s) == V_PROJ && N[t].a == N[s].a && N[t].b == N[s].b &&
+             same_call(N[t].c, N[s].c)) {
+    if (probe_call(N[t].c, N[s].c) == 1) return true;
+  }
 
   // No delta here, and projections reduce only by whnf_core.
   V t_n = whnf_core(t, true);

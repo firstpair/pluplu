@@ -409,6 +409,24 @@ bool FK::unfold(V v, V* out) {
 // ---------------------------------------------------------------------------
 // Natural number literals.
 
+// Which native function of numbers a constant is: 0 if none.
+static u32 nat_op_of(u32 fname) {
+  const u32 fs[] = {WK.Nat_add, WK.Nat_sub, WK.Nat_mul, WK.Nat_pow, WK.Nat_gcd, WK.Nat_mod, WK.Nat_div,
+                    WK.Nat_beq, WK.Nat_ble, WK.Nat_land, WK.Nat_lor, WK.Nat_xor, WK.Nat_shiftLeft,
+                    WK.Nat_shiftRight};
+  for (u32 i = 0; i < sizeof(fs) / sizeof(fs[0]); i++)
+    if (fs[i] == fname) return i + 1;
+  return 0;
+}
+
+bool FK::is_nat_op(V v) const {
+  if (tag(v) != V_APP || N[v].c != 2) return false;
+  V f = N[v].a;
+  if (tag(f) != V_CONST || N[f].b != 0 || !P.nat_ok) return false;
+  u32 op = nat_op_of(N[f].a);
+  return op && P.op(op - 1);
+}
+
 bool FK::reduce_nat(V v, V* out) {
   if (!P.nat_ok) return false;
   if (tag(v) != V_APP) return false;
