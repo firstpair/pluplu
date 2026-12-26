@@ -1,4 +1,4 @@
-// The fast kernel: an evaluator over hash-consed values.
+// The fast kernel: a checker of terms by their values.
 //
 // It checks definitions, theorems, opaque constants and axioms, and it can
 // only say "accepted". Whatever it cannot accept, for any reason, goes to the
@@ -6,12 +6,28 @@
 // declaration of the file for given but the one it checks; that this is not
 // circular is settled before it starts (order.h).
 //
-// A value is a term of the export with the values of its bound variables put
-// in: evaluation builds, it never reduces. Applications are flat (a head and
-// a run of arguments), functions are closures over the export's own rows, and
-// every value is interned, so equal values have equal ids and what is known
-// about a value (its type, its weak head normal forms, its unfolding) sits in
-// an array beside it. A worker keeps its values over many declarations.
+// A value is a term of the export with values put in for its loose variables:
+// evaluation builds, it never reduces. Applications are flat, functions and
+// function types are closures over the export's own rows, and every value is
+// interned, so equal values have equal ids and what is known about a value
+// (its type, its weak head normal forms, its unfolding) sits in its record.
+//
+// Terms are checked as the file has them, row by row; the type of a row is a
+// value. The value of an argument is made only if a later type mentions it, so
+// most of a proof is checked and never evaluated.
+//
+// While a row is evaluated or typed its loose variables are a frame, a plain
+// run of values: variable i is top[i], and going under a binder puts one more
+// value in front. Applications keep their arguments last first, so the
+// arguments of a call are the frame for the body of what is called.
+//
+// A row has been met before if the variables that it reads have the values
+// they had then, whatever the rest of the frame holds. That is the key of
+// every cache, and a closure keeps these values and no others.
+//
+// Values that mention a local are of use for a declaration or a few, the
+// others for as long as there is room. The two kinds live in stores of their
+// own, told apart by a bit of the id.
 //
 // An opened binder is a local named by its type and by how many binders of
 // that same type were open before it. So the same term under the same types
@@ -23,54 +39,60 @@
 #include "prelude.h"
 #include "probe.h"
 
-typedef u32 V;      // a value; 0 is none
-typedef u32 Env;    // an environment row; 0 is none
+typedef u32 V;      // a value: where its record begins, in units of 8 bytes; 0 is none
 
 enum : u32 {
   V_NONE = 0,
-  V_PH,       // the placeholder: fills a slot that nothing reads
+  V_PH,       // the placeholder: stands for a variable that nothing reads
   V_SORT,     // a = level
-  V_CONST,    // a = name, b = level list, c = declaration + 1 or 0
-  V_APP,      // a = head (never an application), b = first argument in the pool, c = count
-  V_LAM,      // a = domain, b = body row, c = environment
-  V_PI,       // same
-  V_PILAM,    // the type of the function (a, b, c): for x, the type of the body at x
-  V_PROJ,     // a = structure name, b = field, c = structure
+  V_CONST,    // a = name, b = level list
+  V_APP,      // a = head (never an application), then the arguments, last first
+  V_LAM,      // a = the row of the function, then the values that it reads
+  V_PI,       // the same for a function type
+  V_PILAM,    // a = the row of a function: the type of that function
+  V_PROJ,     // a = structure name, b = structure; the field is above VSUB_SHIFT
   V_NAT,      // (a, b) = value below 2^64; VF_BIG: a = index of a big number
   V_STR,      // a = index of the literal
   V_BYTES,    // a = index of the literal
   V_LOCAL,    // a = how many binders of this type were open, b = type
-  V_LET,      // a = type, b = value, c = body with the value put in
+  V_RUN,      // a = a row, then the values that it reads: holds what is known of that row there
 };
-static const u32 VF_OPEN = 1u << 4;   // mentions a local
-static const u32 VF_BIG = 1u << 5;
+static const u32 VF_BIG = 1u << 4;
+// Above the flags: how many arguments, which field, which universe substitution.
+static const u32 VSUB_SHIFT = 8;
+static const u32 VSUB_MAX = 0xFFFFFFu;
 
-static const V PH = 1;                // the placeholder's id
+static const u32 ID_BITS = 27;
+static const u32 ID_MASK = (1u << ID_BITS) - 1;
+static const V OPEN = 1u << (ID_BITS - 1);   // the bit of the ids of values that mention a local
+static const V PH = 4;                       // the placeholder's id
 static const u32 TY_CHECKED = 1u << 31;
 
-struct VNode {
-  u32 w, a, b, c;
+// A value's record: a head of 24 bytes, then what the value is made of.
+// 0 is "not known" for all that is remembered.
+struct Val {
+  u32 w;        // tag, flags, and above VSUB_SHIFT what the tag says
+  u32 ty;       // its type; TY_CHECKED: and the term that it is has been checked
+  union {
+    u32 core;   // weak head normal form without unfolding
+    u32 dom;    // V_LAM, V_PI, V_PILAM: the type of the bound variable
+    u32 decl;   // V_CONST: declaration + 1
+  };
+  union {
+    u32 corec;  // the same as core, structures of projections reduced without unfolding
+    u32 sub;    // V_CONST: the substitution its levels are for the declaration, + 1
+  };
+  union {
+    u32 whnf;
+    u32 cod;    // V_LAM, V_PI, V_PILAM: what inst gives, if it is the same for every argument
+  };
+  union {
+    u32 unf;    // 1: does not unfold; else what it unfolds to
+    u32 done;   // V_PILAM: 1: the function has been checked
+  };
+  u32 a, b;     // the first two words of what it is made of
 };
-
-// What is known about a value. 0 is "not known" throughout.
-struct VMemo {
-  u32 ty;      // its type; TY_CHECKED: and the value has been type checked
-  u32 core;    // weak head normal form without unfolding
-  u32 corec;   // the same, structures of projections reduced without unfolding
-  u32 whnf;
-  u32 unf;     // 1: does not unfold; else what it unfolds to
-
-  // Only for V_PILAM. It is already in weak head normal form, so
-  // whnf_core never reads or writes its core slot.
-  V& closed_codomain() { return core; }
-};
-
-struct EnvRow {
-  u32 val;
-  u32 parent;  // 0 at a root
-  u32 sub;     // the universe substitution in force
-  u32 depth;   // bit 31: some value in the chain mentions a local
-};
+static_assert(sizeof(Val) == 32, "a record's head and first word");
 
 // Thrown when the fast kernel gives a declaration up.
 struct Fallback {
@@ -98,19 +120,33 @@ struct HTab {
 // "not equal", and whoever set the budget knows better than to believe it.
 struct ProbeOut {};
 
+// One of the two stores of values. A slot of the table is an id with some more
+// bits of its hash above ID_BITS; 0 is free.
+struct Tier {
+  u32* tab = nullptr;
+  u32 shift = 0, mask = 0, base_bits = 0;
+  u32 count = 0, grow_at = 0;
+  u32 first = 0, n = 0, lim = 0;   // units in use: first..n
+  u32 used() const { return n - first; }
+};
+
 struct FastStats {
-  u64 decls = 0, accepted = 0, fallbacks = 0, resets = 0;
-  u64 values = 0, envs = 0, evals = 0, eval_hits = 0, steps = 0;
+  u64 decls = 0, accepted = 0, fallbacks = 0, resets = 0, open_resets = 0;
+  u64 values = 0, opens = 0, units = 0, evals = 0, types = 0, checks = 0, hits = 0, steps = 0;
   u64 probes = 0, probes_out = 0, probe_lost = 0, thrown = 0, waited = 0;
   void add(const FastStats& o) {
     decls += o.decls;
     accepted += o.accepted;
     fallbacks += o.fallbacks;
     resets += o.resets;
+    open_resets += o.open_resets;
     values += o.values;
-    envs += o.envs;
+    opens += o.opens;
+    units += o.units;
     evals += o.evals;
-    eval_hits += o.eval_hits;
+    types += o.types;
+    checks += o.checks;
+    hits += o.hits;
     steps += o.steps;
     probes += o.probes;
     probes_out += o.probes_out;
@@ -127,21 +163,20 @@ struct FK {
   int format = 32;
   bool quot_init = false;
 
-  // ---- values
-  Vec<VNode> N;
-  Vec<VMemo> M;
-  Vec<u32> A;                 // arguments of applications
-  HTab vt;
-  // ---- environments
-  Vec<EnvRow> E;
-  HTab et;
+  // ---- values, in reserved address space: a record never moves
+  char* mem = nullptr;
+  Tier tier[2];               // closed, open
+  V* fsp = nullptr;           // the stack of frames grows down: the lowest cell in use
+  V* fbase = nullptr;
+  V* fend = nullptr;
+  const char* stack_limit = nullptr;
   // ---- universe levels
   Arena arena{(size_t)1 << 18};
   Names names;
   Levels L;
   Vec<u32> LP;                // level lists: LP[off] = n, then n levels
   HTab lt;
-  struct Sub { const u32* names; u32 n; u32 list; Env root; };
+  struct Sub { const u32* names; u32 n; u32 list; };
   Vec<Sub> subs;              // subs[0]: no parameters
   HTab subt;
   Vec<Lv> canon;              // the parameters every declaration's own are renamed to
@@ -150,81 +185,123 @@ struct FK {
   // ---- literals
   Vec<const BN*> bigs;
   Vec<const Str*> strs;
-  // ---- evaluation cache: (row, environment) -> value
-  struct EvSlot { u32 row, env, val; };
-  EvSlot* evc = nullptr;
-  u32 evmask = 0;
+  HTab bigt, strt;
+  // ---- caches: a row and the values that it reads -> its value or its type.
+  // One place for each key, the last one stays. In a row's place TYPE_ROW is
+  // set for types, in the type's UNCHECKED if the row has only been typed.
+  static const u32 TYPE_ROW = 1u << 31, UNCHECKED = 1u << 31;
+  struct C0 { u32 row, sub, val; };                        // rows without loose variables
+  struct alignas(32) C6 { u64 q[3]; u32 row, val; };       // up to six values
+  struct alignas(64) C14 { u64 q[7]; u32 row, val; };      // up to fourteen; more: V_RUN
+  C0* c0 = nullptr;
+  C0* t0 = nullptr;           // the same for types
+  C6* c6 = nullptr;
+  C14* c14 = nullptr;
+  u32 c0_bits = 15, c6_bits = 14, c14_bits = 12;
+  // ---- which variables a row reads, where its own word does not say
+  struct RdSlot { u64 m; u32 row, far; };
+  RdSlot* rds = nullptr;
+  u32 rd_mask = 0, rd_count = 0;
+  Vec<u32> fars;              // [n, the variables from the 63rd on that a row reads, in order]
   // ---- conversion
-  GenMap eq_yes;              // pairs found equal: kept for the session
+  GenMap eq_yes[2];           // pairs found equal: of closed values, with an open one
   GenMap eq_no;               // same-head pairs whose arguments differ: per declaration
   GenMap eq_out;              // ... whose comparison ran out, and the budget it had: likewise
-  GenMap unit_like;
+  GenMap unit_like[2];
   GenMap c_major;             // recursor name -> inductive type of its major premise
   bool eager_reduce = false;
   // ---- open binders
   Vec<V> open_ty;             // the types of the locals in scope
   GenMap lcount;              // type -> how many locals of it are open
   // ---- scratch
-  Vec<u32> stk;               // values and rows, used as a stack
+  Vec<u32> stk;               // used as a stack
   V wkv[WKI_COUNT];           // constants without levels, made once a session
-  u64 steps = 0;              // work done on this declaration: rule steps and evaluations
+  u64 steps = 0;              // work done on this declaration
   u64 step_limit = 0;         // give up beyond this
   u64 step_stop = 0;          // where the comparison in progress stops, as far as it is a guess
   u64 step_hard = 0;          // where a reduction is broken off: step_limit unless on a budget
   bool probing = false;
   bool cut = false;           // the guess in progress is known to need more than it has
   ProbeBudget probe;
-  u32 value_limit = 0;        // a session ends at a declaration boundary past this many values
-  u32 value_cap = 0;          // a declaration that needs more is given up
+  u32 closed_limit = 0;       // at a declaration boundary past this many units of closed values all is
+  u32 open_limit = 0;         // dropped, past this many of open ones those
   const char* why = nullptr;
   FastStats st;
 
   void init();
+  void reset_open();
   void reset_session();
   FastStats totals() const {
     FastStats t = st;
-    t.values += N.n;
-    t.envs += E.n;
+    t.values += tier[0].count + tier[1].count;
+    t.opens += tier[1].count;
+    t.units += tier[0].used() + tier[1].used();
     return t;
   }
   // True: the declaration is accepted. False: not decided here.
   bool check_decl(const Decl* d);
 
-  // ---- store (fast_eval.cpp)
-  FORCE_INLINE u32 tag(V v) const { return N[v].w & 15u; }
-  FORCE_INLINE bool is_open(V v) const { return N[v].w & VF_OPEN; }
-  FORCE_INLINE bool is_const(V v, u32 name) const { return tag(v) == V_CONST && N[v].a == name; }
+  // ---- values (fast_eval.cpp)
+  FORCE_INLINE Val& at(V v) const { return *(Val*)(mem + (size_t)v * 8); }
+  FORCE_INLINE u32 tag(V v) const { return at(v).w & 15u; }
+  FORCE_INLINE static bool is_open(V v) { return v & OPEN; }
+  FORCE_INLINE bool is_const(V v, u32 name) const { return tag(v) == V_CONST && at(v).a == name; }
   FORCE_INLINE bool is_const0(V v, u32 name) const {   // without universe levels
-    return tag(v) == V_CONST && N[v].a == name && N[v].b == 0;
+    return tag(v) == V_CONST && at(v).a == name && at(v).b == 0;
   }
   FORCE_INLINE bool is_pi(V v) const { u32 t = tag(v); return t == V_PI || t == V_PILAM; }
-  FORCE_INLINE V head(V v) const { return tag(v) == V_APP ? N[v].a : v; }
-  FORCE_INLINE u32 nargs(V v) const { return tag(v) == V_APP ? N[v].c : 0; }
-  FORCE_INLINE V arg(V v, u32 i) const { return A[N[v].b + i]; }
-  FORCE_INLINE const u32* lvls(V c) const { return LP.d + N[c].b; }   // [n, l1..ln]
+  FORCE_INLINE V head(V v) const { return tag(v) == V_APP ? at(v).a : v; }
+  FORCE_INLINE u32 nargs(V v) const { return tag(v) == V_APP ? at(v).w >> VSUB_SHIFT : 0; }
+  // What follows the first word: an application's arguments, last first, or
+  // what a closure keeps.
+  FORCE_INLINE const V* rest(V v) const { return (const V*)(mem + (size_t)v * 8 + 28); }
+  FORCE_INLINE V arg(V v, u32 i) const { return rest(v)[(at(v).w >> VSUB_SHIFT) - 1 - i]; }
+  FORCE_INLINE const u32* lvls(V c) const { return LP.d + at(c).b; }   // [n, l1..ln]
   FORCE_INLINE const Decl* decl_of(V c) const {
-    u32 di = N[c].c;
+    u32 di = at(c).decl;
     return di ? &G.decls[di - 1] : nullptr;
   }
-
-  V intern(u32 w, u32 a, u32 b, u32 c);
-  V mk_sort(Lv l) { return intern(V_SORT, l, 0, 0); }
-  V mk_const(u32 name, u32 list);
-  V mk_app(V h, const V* as, u32 n);       // as may point into the pool
-  V mk_app1(V h, V a) { return mk_app(h, &a, 1); }
-  V mk_binder(u32 t, V dom, u32 body, Env env) {
-    return intern(t | ((N[dom].w | env_open(env)) & VF_OPEN), dom, body, env);
+  // What is known of a closed value must not mention a local: it would
+  // outlive it.
+  FORCE_INLINE V keep(V of, V known) const {
+    if (UNLIKELY(known & ~of & OPEN)) fast_fail("a closed value led to an open one");
+    return known;
   }
-  V mk_proj(u32 sname, u32 idx, V s) { return intern(V_PROJ | (N[s].w & VF_OPEN), sname, idx, s); }
-  V mk_let(V t, V v, V b) { return intern(V_LET | ((N[t].w | N[v].w | N[b].w) & VF_OPEN), t, v, b); }
-  V mk_local(u32 k, V ty) { return intern(V_LOCAL | VF_OPEN, k, ty, 0); }
-  V mk_nat(u64 v) { return intern(V_NAT, (u32)v, (u32)(v >> 32), 0); }
+
+  // The value with this first word and k words of 8 bytes at p. `open` has the
+  // bit OPEN if a part is open.
+  V intern(u32 w, const u32* p, u32 k, u32 open);
+  V intern1(u32 w, u32 a, u32 b, u32 open) {
+    alignas(8) u32 p[2] = {a, b};
+    return intern(w, p, 1, open);
+  }
+  V add_value(Tier& T, u32 slot, u32 hbits, u32 w, const u32* p, u32 k);
+  u32 words(V v);
+  void grow_tab(Tier& T);
+  void clear_tier(Tier& T);
+  V mk_sort(Lv l) { return intern1(V_SORT, l, 0, 0); }
+  V mk_const(u32 name, u32 list);
+  V mk_app(V h, const V* as, u32 n);       // as: the arguments, last first
+  V mk_app_fwd(V h, const V* as, u32 n);   // first first
+  V mk_app1(V h, V a) { return mk_app(h, &a, 1); }
+  V mk_app2(V h, V a, V b) {
+    V as[2] = {b, a};
+    return mk_app(h, as, 2);
+  }
+  V mk_closure(u32 t, u32 row, const V* top, u64 cx);
+  V mk_proj(u32 sname, u32 idx, V s) {
+    if (UNLIKELY(idx > VSUB_MAX)) fast_fail("projection index too large");
+    return intern1(V_PROJ | (idx << VSUB_SHIFT), sname, s, s);
+  }
+  u32 field(V v) const { return at(v).w >> VSUB_SHIFT; }
+  V mk_local(u32 k, V ty) { return intern1(V_LOCAL, k, ty, OPEN); }
+  V mk_nat(u64 v) { return intern1(V_NAT, (u32)v, (u32)(v >> 32), 0); }
   V mk_nat_bn(const BN* b);                // b must outlive the session
   V mk_lit(u32 t, const Str* s);
-  bool nat_small(V v) const { return !(N[v].w & VF_BIG); }
-  u64 nat_u64(V v) const { return (u64)N[v].a | ((u64)N[v].b << 32); }
+  bool nat_small(V v) const { return !(at(v).w & VF_BIG); }
+  u64 nat_u64(V v) const { return (u64)at(v).a | ((u64)at(v).b << 32); }
   const BN* nat_bn(V v);                   // as a big number, in the arena when small
-  const Str* lit(V v) const { return strs[N[v].a]; }
+  const Str* lit(V v) const { return strs[at(v).a]; }
   V wk(u32 which, u32 name) {
     if (UNLIKELY(!wkv[which])) wkv[which] = mk_const(name, 0);
     return wkv[which];
@@ -232,24 +309,92 @@ struct FK {
 
   u32 mk_levels(const Lv* ls, u32 n);
   u32 mk_sub(const u32* pnames, u32 n, u32 list);
+  u32 sub_of(V c);                         // a constant's levels for its declaration's parameters
   Lv lvl(u32 gid, u32 sub);
   u32 lvl_list(const u32* gl, u32 sub);
 
-  FORCE_INLINE u32 env_open(Env e) const { return (E[e].depth >> 31) << 4; }   // VF_OPEN or 0
-  Env push(Env e, V v);
-  V lookup(Env e, u32 i);
-  Env trim(Env e, u32 body_row);
-  FORCE_INLINE Env root_for(u32 row_w, Env e) { return (row_w & F_LPARAM) ? subs[E[e].sub].root : subs[0].root; }
-  FORCE_INLINE static bool reads0(u32 row) { return node_sup(G.nodes[row].w) & 1u; }
+  // ---- frames. With one goes cx: the universe substitution, and above bit 32
+  // how many cells the frame has.
+  static const u64 CELL = (u64)1 << 32;
+  FORCE_INLINE void need_cells(u64 k) const {
+    if (UNLIKELY(k > (u64)(fsp - fbase))) fast_fail("too many variables");
+  }
+  // The frame `top` with room for `more` cells in front, in place if nothing
+  // is in the way. Who calls takes the cells back by setting fsp to what it was.
+  V* grow_frame(const V* top, u64 cx, u32 more);
+  // The frame of a closure, likewise.
+  V* open_frame(V v, u32 more, u64* cx);
 
-  V eval(u32 row, Env env);
-  V eval_miss(u32 row, Env env);
+  // ---- which variables a row reads. Bit i: variable i; bit 63: also some
+  // from the 63rd on, which far_reads lists.
+  FORCE_INLINE static bool reads0(u32 row) { return node_sup(G.nodes[row].w) & 1u; }
+  // The row's own word shows that it has no loose variable. One that has none
+  // may not show it, if there are 23 binders or more in it.
+  FORCE_INLINE static bool closed_row(u32 row) { return G.nodes[row].w < (1u << SUP_SHIFT); }
+  FORCE_INLINE u64 reads(u32 row) {
+    u32 m = node_sup(G.nodes[row].w);
+    return LIKELY(!(m & SUP_OVF)) ? m : wide_reads(row)->m;
+  }
+  // For the type, value or rule of a declaration, which the file does not
+  // promise to be closed.
+  FORCE_INLINE void need_closed(u32 row) {
+    if (UNLIKELY(!closed_row(row)) && reads(row) != 0) fast_fail("loose bound variable");
+  }
+  const RdSlot* wide_reads(u32 row);
+  const u32* far_reads(u32 row) {
+    const u32 at = wide_reads(row)->far;
+    return fars.d + at;
+  }
+
+  // ---- evaluation (fast_eval.cpp)
+  FORCE_INLINE V eval(u32 row, const V* top, u64 cx) {
+    const Node& n = G.nodes[row];
+    const u32 w = n.w;
+    if ((w & 15u) == T_BVAR) {
+      DCHECK(n.a < (cx >> 32) && top[n.a] > PH);
+      return top[n.a];
+    }
+    if (w < (1u << SUP_SHIFT)) return eval_closed(row, (w & F_LPARAM) ? (u32)cx : 0);
+    return eval_open(row, top, cx);
+  }
+  FORCE_INLINE static u32 slot0(u32 row, u32 sub, u32 bits) {
+    return (u32)((((u64)row << 32 | sub) * 0x9E3779B97F4A7C15ull) >> (64 - bits));
+  }
+  FORCE_INLINE V eval_closed(u32 row, u32 sub) {
+    const C0& s = c0[slot0(row, sub, c0_bits)];
+    if (LIKELY(s.row == row && s.sub == sub)) {
+      st.hits++;
+      return s.val;
+    }
+    return eval_closed_miss(row, sub);
+  }
+  V eval_closed_miss(u32 row, u32 sub);
+  V eval_open(u32 row, const V* top, u64 cx);
+  V eval_miss(u32 row, const V* top, u64 cx);
+  V eval_app(u32 row, const V* top, u64 cx);
+  V eval_app_long(u32 row, const V* top, u64 cx);
+  V eval_let(u32 row, const V* top, u64 cx);
+  // The type, value or rule of a declaration.
+  V eval_decl(u32 row, u32 sub) {
+    need_closed(row);
+    return eval(row, nullptr, sub);
+  }
+  // Pass n arguments, last first, to the functions that a declaration's row is,
+  // one inside the other, for as many as there are; *used says how many.
+  V eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used);
+
+  enum Kind { VALUE, TYPE, TYPE_CHECKED };
+  template <Kind K> V cached(u32 row, const V* top, u64 cx);
+  template <Kind K> V cached_more(u32 row, const V* top, u64 cx);
+  template <Kind K> V miss(u32 row, const V* top, u64 cx);
+
+  FORCE_INLINE V dom(V b) { return LIKELY(at(b).dom) ? at(b).dom : dom_miss(b); }
+  V dom_miss(V b);
+  FORCE_INLINE u32 body_row(V b) const { return G.nodes[at(b).a].b; }
+  FORCE_INLINE bool body_reads0(V b) const { return reads0(body_row(b)); }
   // What a binder value gives for x: a function's body, a function type's
   // codomain, or for the type of a function the type of its body.
-  V inst(V binder, V x);
-  // Bind the arguments src[off..off+n) to the functions that `row` is,
-  // one inside the other, for as many as there are; *used says how many.
-  V apply_row(u32 row, Env env, const Vec<u32>& src, u32 off, u32 n, u32* used);
+  V inst(V b, V x);
 
   // ---- reduction (fast_whnf.cpp)
   const Decl* find(u32 name) {
@@ -292,28 +437,55 @@ struct FK {
   V byte_array_lit_data(V v);
 
   // ---- typing (fast_tc.cpp)
-  FORCE_INLINE V infer(V v, bool checked) {
-    u32 m = M[v].ty;
-    if (LIKELY(m && (!checked || (m & TY_CHECKED)))) return m & ~TY_CHECKED;
-    return infer_miss(v, checked);
+  // The type of a value that is known to be well typed.
+  FORCE_INLINE V type_of(V v) {
+    u32 m = at(v).ty;
+    return LIKELY(m) ? m & ID_MASK : type_of_miss(v);
   }
-  V infer_miss(V v, bool checked);
-  V infer_app(V v, bool checked);
-  V infer_proj(V v, bool checked);
+  V type_of_miss(V v);
+  V type_of_app(V v);
   V infer_lit(V v);
   V const_type(V c);
-  bool pi_reads(V pi) const { return reads0(N[pi].b); }
+  // The type of a row at the values of its variables. CHK: check it as well,
+  // and all rows it is made of; else it is known to be well typed.
+  template <bool CHK> FORCE_INLINE V type_row(u32 row, const V* top, u64 cx) {
+    const Node& n = G.nodes[row];
+    if ((n.w & 15u) == T_BVAR) {
+      DCHECK(n.a < (cx >> 32) && top[n.a] > PH);
+      return type_of(top[n.a]);
+    }
+    if (n.w < (1u << SUP_SHIFT)) return type_closed<CHK>(row, (n.w & F_LPARAM) ? (u32)cx : 0);
+    return type_open<CHK>(row, top, cx);
+  }
+  template <bool CHK> V type_closed(u32 row, u32 sub);
+  template <bool CHK> V type_open(u32 row, const V* top, u64 cx);
+  template <bool CHK> V type_miss(u32 row, const V* top, u64 cx);
+  template <bool CHK> V type_app(u32 row, const V* top, u64 cx);
+  template <bool CHK> V type_lam(u32 row, const V* top, u64 cx);
+  template <bool CHK> V type_pi(u32 row, const V* top, u64 cx);
+  template <bool CHK> V type_let(u32 row, const V* top, u64 cx);
+  template <class F> V proj_type(V stype, u32 sname, u32 idx, F&& structure);
+  V proj_type_slow(V type, u32 sname, u32 idx, V s, bool prop_type);
+  // Check a row against the type it is to have; for a function, binder by binder.
+  void check_row(u32 row, const V* top, u64 cx, V type);
+  void check_fun(u32 row, const V* top, u64 cx, V type);
+  V check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need);
+  void check_dom(u32 row, const V* top, u64 cx, V val, V expected);
+  void check_let(u32 row, const V* top, u64 cx);
   V ensure_sort(V t);
   V ensure_pi(V t);
   bool is_prop(V type);                    // the type is a proposition
   V open_local(V dom);
-  void close_local();
+  void close_locals(u32 left);
 
   // ---- conversion (fast_tc.cpp)
   bool def_eq(V a, V b);
   bool def_eq_core(V a, V b);
   int quick(V a, V b);
+  bool known_eq(V a, V b);
+  void put_eq(V a, V b);
   bool def_eq_binding(V a, V b);
+  bool same_reads(u32 row, const V* s, u64 scx, const V* t, u64 tcx);
   bool def_eq_levels(u32 list1, u32 list2);
   bool def_eq_args(V a, V b);
   // The same function with as many arguments on both sides (its universe
@@ -348,3 +520,115 @@ struct FK {
   }
   bool is_nat_succ(V v, V* pred);
 };
+
+#define FK_CHECK_STACK() \
+  do { if (UNLIKELY((const char*)__builtin_frame_address(0) < stack_limit)) stack_exhausted(); } while (0)
+
+template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx);
+template <> V FK::miss<FK::TYPE>(u32 row, const V* top, u64 cx);
+template <> V FK::miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx);
+extern template V FK::type_closed<false>(u32 row, u32 sub);
+extern template V FK::type_open<false>(u32 row, const V* top, u64 cx);
+
+// The values at the set bits of m, in order; returns how many.
+static FORCE_INLINE u32 gather(u64 m, const V* top, u32* p) {
+  u32 k = 0;
+  for (; m; m &= m - 1) p[k++] = top[__builtin_ctzll(m)];
+  return k;
+}
+
+// What a row that is no function and reads variables is worth in this frame.
+template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
+  const u32 w = G.nodes[row].w;
+  const u32 m = node_sup(w);
+  if (UNLIKELY(m & SUP_OVF)) return cached_more<K>(row, top, cx);
+  // Up to six values, two to a word.
+  u64 q0, q1 = 0, q2 = 0;
+  u32 r = m;
+#define NEXT_VALUE() ((u64)top[__builtin_ctz(r)])
+#define DROP() (r &= r - 1)
+  const u64 lv = (w & F_LPARAM) ? (u32)cx : 0;
+  u32 left = 0;        // set when there are more than fit
+  q0 = NEXT_VALUE();
+  DROP();
+  if (r) {
+    q0 |= NEXT_VALUE() << 32;
+    DROP();
+    if (r) {
+      q1 = NEXT_VALUE();
+      DROP();
+      if (r) {
+        q1 |= NEXT_VALUE() << 32;
+        DROP();
+        if (r) {
+          q2 = NEXT_VALUE();
+          DROP();
+          left = r;
+        }
+      }
+    }
+  }
+#undef NEXT_VALUE
+#undef DROP
+  if (UNLIKELY(left)) return cached_more<K>(row, top, cx);
+  // At most five values: the sixth place is the substitution's.
+  q2 |= lv << 32;
+  const u32 key = K == VALUE ? row : row | TYPE_ROW;
+  const u64 h = (q0 ^ ((u64)key * 0xD6E8FEB86659FD93ull)) * 0x9E3779B97F4A7C15ull + q1 * 0xC2B2AE3D27D4EB4Full +
+                q2 * 0x165667B19E3779F9ull;
+  C6* s = &c6[h >> (64 - c6_bits)];
+  if (s->row == key && s->q[0] == q0 && s->q[1] == q1 && s->q[2] == q2) {
+    if (K != TYPE_CHECKED || !(s->val & UNCHECKED)) {
+      st.hits++;
+      return s->val & ID_MASK;
+    }
+  }
+  V v = miss<K>(row, top, cx);
+  s->q[0] = q0;
+  s->q[1] = q1;
+  s->q[2] = q2;
+  s->row = key;
+  s->val = K == TYPE ? v | UNCHECKED : v;
+  return v;
+}
+
+// The same for rows that read more: up to thirteen values in one table, beyond
+// that a record in the store that holds what is known.
+template <FK::Kind K> NOINLINE V FK::cached_more(u32 row, const V* top, u64 cx) {
+  const u32 w = G.nodes[row].w;
+  const u64 m = reads(row);
+  if (LIKELY(!(m >> 63) && __builtin_popcountll(m) <= 13)) {
+    alignas(8) u32 p[14] = {0};
+    gather(m, top, p);
+    if (w & F_LPARAM) p[13] = (u32)cx;
+    u64 q[7];
+    memcpy(q, p, sizeof q);
+    const u32 key = K == VALUE ? row : row | TYPE_ROW;
+    const u64 h = (q[0] ^ ((u64)key * 0xD6E8FEB86659FD93ull)) * 0x9E3779B97F4A7C15ull +
+                  q[1] * 0xC2B2AE3D27D4EB4Full + q[2] * 0x165667B19E3779F9ull + q[3] * 0x85EBCA77C2B2AE63ull +
+                  q[4] * 0x27D4EB2F165667C5ull + q[5] * 0xFF51AFD7ED558CCDull + q[6] * 0xC4CEB9FE1A85EC53ull;
+    C14* s = &c14[h >> (64 - c14_bits)];
+    if (s->row == key && memcmp(s->q, q, sizeof q) == 0) {
+      if (K != TYPE_CHECKED || !(s->val & UNCHECKED)) {
+        st.hits++;
+        return s->val & ID_MASK;
+      }
+    }
+    V v = miss<K>(row, top, cx);
+    memcpy(s->q, q, sizeof q);
+    s->row = key;
+    s->val = K == TYPE ? v | UNCHECKED : v;
+    return v;
+  }
+  const V r = mk_closure(V_RUN, row, top, cx);
+  // Here UNCHECKED marks the type as elsewhere in these caches.
+  const u32 had = K == VALUE ? at(r).core : at(r).ty;
+  if (had && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
+    st.hits++;
+    return had & ID_MASK;
+  }
+  V v = keep(r, miss<K>(row, top, cx));
+  if (K == VALUE) at(r).core = v;
+  else at(r).ty = K == TYPE ? v | UNCHECKED : v;
+  return v;
+}

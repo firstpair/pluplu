@@ -1,14 +1,18 @@
-// The fast kernel's typing and conversion on values. The algorithm is Lean's
-// (kernel/type_checker.cpp), rule for rule as the reference kernel has it;
-// what differs is what a term is.
+// The fast kernel's typing and conversion. The rules are Lean's
+// (kernel/type_checker.cpp), as the reference kernel has them; what differs is
+// how terms are held.
 //
+//  - Rows are checked where they stand, with a frame that gives each loose
+//    variable its value: a local for an opened binder, its value for a let.
+//    What comes out is the row's type, a value.
 //  - The type of a function `fun x : A => b` is not built. It is the value
-//    PILAM(A, b): asked for its codomain at x, it infers the type of b at x.
-//    So no term is ever abstracted over a variable.
-//  - `let x := v; b` is b with v in x's place, kept together with v and its
-//    type so that they can be checked.
-//  - A checked value is marked. The mark and every other fact kept about a
-//    value depend on the value alone, so they last as long as the value.
+//    V_PILAM: asked for its codomain at x, it types b at x. So no term is ever
+//    abstracted over a variable.
+//  - A function that is to have a given type is taken through its binders side
+//    by side with that type, and neither is made a value on the way.
+//  - A value is its row with the values of the variables put in, so where the
+//    value has been checked the row need not be. The exception are rows with a
+//    let, whose type and value the value of the row no longer shows.
 #include "fast.h"
 #include "ref.h"
 
@@ -25,9 +29,10 @@ static const u64 WHNF_SLACK = 4096, WHNF_WAIT = 8192;
 static FORCE_INLINE u64 pair_key(u32 a, u32 b) {
   return a < b ? ((u64)a << 32) | b : ((u64)b << 32) | a;
 }
+static FORCE_INLINE u32 row_tag(u32 row) { return G.nodes[row].w & 15u; }
 
 // ---------------------------------------------------------------------------
-// Inference.
+// Types of values that are known to be well typed.
 
 V FK::ensure_sort(V t) {
   if (tag(t) == V_SORT) return t;
@@ -44,32 +49,27 @@ V FK::ensure_pi(V t) {
 }
 
 bool FK::is_prop(V type) {
-  V s = ensure_sort(infer(type, false));
-  return L.normalizes_to_zero(N[s].a);
+  V s = ensure_sort(type_of(type));
+  return L.normalizes_to_zero(at(s).a);
 }
 
-V FK::open_local(V dom) {
+V FK::open_local(V d) {
   bool found;
-  u32* c = lcount.slot(dom, &found);
+  u32* c = lcount.slot(d, &found);
   if (!found) *c = 0;
   u32 k = (*c)++;
-  open_ty.push(dom);
-  return mk_local(k, dom);
+  open_ty.push(d);
+  return mk_local(k, d);
 }
 
-void FK::close_local() {
-  V dom = open_ty.pop();
-  u32* c = lcount.find(dom);
-  (*c)--;
+void FK::close_locals(u32 left) {
+  while (open_ty.n > left) (*lcount.find(open_ty.pop()))--;
 }
 
 V FK::const_type(V c) {
   const Decl* d = decl_of(c);
   if (!d) fast_fail("unknown constant");
-  u32 list = N[c].b;
-  if (d->nlp != LP[list]) fast_fail("incorrect number of universe levels");
-  u32 sub = mk_sub(d->lps, d->nlp, list);
-  return eval(d->type, subs[sub].root);
+  return eval_decl(d->type, sub_of(c));
 }
 
 // A literal has a type only in a prelude that gives it one (prelude.h).
@@ -78,7 +78,7 @@ V FK::infer_lit(V v) {
   if (t == V_NAT) {
     if (!P.nat_ok) fast_fail("number literal, but Nat is not Lean's Nat");
     get(WK.Nat);
-    if (!nat_small(v) && nat_size_in_bytes(bigs[N[v].a]) > NAT_MAX_SIZE) fast_fail("numeral too large");
+    if (!nat_small(v) && nat_size_in_bytes(bigs[at(v).a]) > NAT_MAX_SIZE) fast_fail("numeral too large");
     return WKV(Nat);
   }
   if (t == V_STR) {
@@ -98,82 +98,55 @@ V FK::infer_lit(V v) {
   return WKV(ByteArray);
 }
 
-V FK::infer_app(V v, bool checked) {
-  V h = N[v].a;
-  u32 n = N[v].c;
-  V T = infer(h, checked);
-  u32 i = 0;
-  while (i < n) {
-    if (!is_pi(T)) T = ensure_pi(T);
-    if (checked) {
-      // Open consecutive Pi binders directly in the export. Every argument
-      // still gets checked against its domain at the preceding arguments.
-      V dom = N[T].a;
-      u32 row = N[T].b;
-      Env env = N[T].c;
-      for (;;) {
-        V a = arg(v, i);
-        V at = infer(a, true);
-        if (at != dom) {
-          bool ok;
-          if (tag(a) == V_APP && N[a].c == 2 && is_const(N[a].a, WK.eagerReduce)) {
-            bool saved = eager_reduce;
-            eager_reduce = true;
-            ok = def_eq(at, dom);
-            eager_reduce = saved;
-          } else {
-            ok = def_eq(at, dom);
-          }
-          if (!ok) fast_fail("application type mismatch");
-        }
-        i++;
-        if (tag(T) == V_PILAM) {
-          T = inst(T, a);
-          break;
-        }
-        env = push(env, reads0(row) ? a : PH);
-        const Node& x = G.nodes[row];
-        if (i == n || node_tag(x.w) != T_PI) {
-          T = eval(row, env);
-          break;
-        }
-        dom = eval(x.a, env);
-        row = x.b;
-      }
-    } else {
-      // Through the binders as the file wrote them: only the type that is
-      // left after the last argument is made a value.
-      bool lam = tag(T) == V_PILAM;
-      u32 want = lam ? (u32)T_LAM : (u32)T_PI;
-      u32 row = N[T].b;
-      Env env = N[T].c;
-      for (;;) {
-        env = push(env, reads0(row) ? arg(v, i) : PH);
-        i++;
-        if (i == n) break;
-        const Node& x = G.nodes[row];
-        if ((x.w & 15u) != want) break;
-        row = x.b;
-      }
-      V r = eval(row, env);
-      T = lam ? infer(r, false) : r;
+// The type left after the arguments. Through the binders as the file wrote
+// them: only what is left at the end is made a value.
+V FK::type_of_app(V v) {
+  const V h = at(v).a;
+  u32 i = nargs(v);           // arguments still to come
+  const V* as = rest(v);      // last first: the next is as[i - 1]
+  V* const save = fsp;
+  V T = type_of(h);
+  while (i) {
+    T = ensure_pi(T);
+    if (V c = at(T).cod) {
+      T = c;
+      i--;
+      continue;
     }
+    const bool lam = tag(T) == V_PILAM;
+    const u32 want = lam ? (u32)T_LAM : (u32)T_PI;
+    const u32 row0 = at(T).a;
+    u32 row = row0, k = 0;
+    do {
+      row = G.nodes[row].b;
+      k++;
+    } while (k < i && row_tag(row) == want);
+    i -= k;
+    const V* top;
+    u64 cx;
+    if (closed_row(row0)) {
+      top = as + i;           // the arguments lie as the frame does
+      cx = k * CELL | at(T).w >> VSUB_SHIFT;
+    } else {
+      V* t = open_frame(T, k, &cx) - k;
+      for (u32 j = 0; j < k; j++) t[j] = as[i + j];
+      top = t;
+      cx += k * CELL;
+    }
+    T = lam ? type_row<false>(row, top, cx) : eval(row, top, cx);
+    fsp = save;
   }
   return T;
 }
 
-V FK::infer_proj(V v, bool checked) {
-  u32 sname = N[v].a;
-  u32 idx = N[v].b;
-  V s = N[v].c;
-  V type = whnf(infer(s, checked));
-  if (idx == 0xFFFFFFFFu) fast_fail("invalid projection");
+// The type of field idx of a structure, given the structure's type.
+template <class F> V FK::proj_type(V stype, u32 sname, u32 idx, F&& structure) {
+  V type = whnf(stype);
+  if (idx > VSUB_MAX) fast_fail("invalid projection");
   V I = head(type);
-  u32 na = nargs(type);
-  if (tag(I) != V_CONST) fast_fail("invalid projection");
-  u32 I_name = N[I].a;
-  if (I_name != sname) fast_fail("invalid projection");
-  const Decl* I_info = get(I_name);
+  const u32 na = nargs(type);
+  if (!is_const(I, sname)) fast_fail("invalid projection");
+  const Decl* I_info = get(sname);
   if (I_info->kind != DK_INDUCT) fast_fail("invalid projection");
   const u32* ctors = I_info->ext + 1 + I_info->ext[0];
   if (format >= 32) {
@@ -184,94 +157,450 @@ V FK::infer_proj(V v, bool checked) {
     if (ctors[0] != 1 || (u64)na != (u64)I_info->n1 + I_info->n2) fast_fail("invalid projection");
   }
   if (ctors[0] != 1) fast_fail("invalid projection");
+  const bool prop_type = format < 32 && is_prop(type);
   const Decl* c_info = get(ctors[1]);
-  u32 list = N[I].b;
-  if (c_info->nlp != LP[list]) fast_fail("universe level count mismatch");
-  u32 sub = mk_sub(c_info->lps, c_info->nlp, list);
-  V r = eval(c_info->type, subs[sub].root);
+  if (c_info->nlp != LP[at(I).b]) fast_fail("universe level count mismatch");
+  need_closed(c_info->type);
+  const u32 np = I_info->n1, total = np + idx;
+  u32 row = c_info->type, k = 0;
+  while (k < total && row_tag(row) == T_PI) {
+    row = G.nodes[row].b;
+    k++;
+  }
+  if (prop_type || k < total || row_tag(row) != T_PI) return proj_type_slow(type, sname, idx, structure(), prop_type);
+  // As written: the parameters, then the fields before this one, of which
+  // only those that its type mentions are made.
+  const u32 d = G.nodes[row].a;
+  V* const save = fsp;
+  need_cells(total);
+  V* t = fsp - total;
+  u32 need = 0;
+  if (idx) {
+    u64 m = reads(d);
+    need = m >> 63 || (m & (idx < 63 ? (1ull << idx) - 1 : ~0ull)) ? 1 : 0;
+  }
+  fsp = t;
+  const V s = need ? structure() : 0;
+  for (u32 j = 0; j < idx; j++) t[j] = s ? mk_proj(sname, idx - 1 - j, s) : PH;
+  const V* params = rest(type) + (na - np);
+  for (u32 j = 0; j < np; j++) t[idx + j] = params[j];
+  V r = eval(d, t, (u64)total << 32 | mk_sub(c_info->lps, c_info->nlp, at(I).b));
+  fsp = save;
+  return r;
+}
+
+// The same step by step, with whatever reduction the constructor's type needs.
+NOINLINE V FK::proj_type_slow(V type, u32 sname, u32 idx, V s, bool prop_type) {
+  V I = head(type);
+  const Decl* I_info = get(sname);
+  const Decl* c_info = get(I_info->ext[1 + I_info->ext[0] + 1]);
+  V r = eval_decl(c_info->type, mk_sub(c_info->lps, c_info->nlp, at(I).b));
   for (u32 i = 0; i < I_info->n1; i++) {
     r = whnf(r);
     if (tag(r) != V_PI) fast_fail("invalid projection");
     r = inst(r, arg(type, i));
   }
-  bool is_prop_type = false;
-  if (format < 32) is_prop_type = is_prop(type);
   for (u32 i = 0; i < idx; i++) {
     r = whnf(r);
     if (tag(r) != V_PI) fast_fail("invalid projection");
-    if (pi_reads(r)) {
-      if (is_prop_type && !is_prop(N[r].a)) fast_fail("invalid projection");
-      r = inst(r, mk_proj(I_name, i, s));
+    if (body_reads0(r)) {
+      if (prop_type && !is_prop(dom(r))) fast_fail("invalid projection");
+      r = inst(r, mk_proj(sname, i, s));
     } else {
       r = inst(r, PH);
     }
   }
   r = whnf(r);
   if (tag(r) != V_PI) fast_fail("invalid projection");
-  r = N[r].a;
-  if (is_prop_type && !is_prop(r)) fast_fail("invalid projection");
+  r = dom(r);
+  if (prop_type && !is_prop(r)) fast_fail("invalid projection");
   return r;
 }
 
-V FK::infer_miss(V v, bool checked) {
-  CHECK_STACK();
+V FK::type_of_miss(V v) {
+  FK_CHECK_STACK();
   tick();
-  const VNode n = N[v];
+  const u32 w = at(v).w;
   V r;
-  switch (n.w & 15u) {
-    case V_SORT: r = mk_sort(L.succ(n.a)); break;
+  switch (w & 15u) {
+    case V_SORT: r = mk_sort(L.succ(at(v).a)); break;
     case V_CONST: r = const_type(v); break;
-    case V_LOCAL: r = n.b; break;
+    case V_LOCAL: r = at(v).b; break;
     case V_NAT: case V_STR: case V_BYTES: r = infer_lit(v); break;
-    case V_APP: r = infer_app(v, checked); break;
-    case V_PROJ: r = infer_proj(v, checked); break;
-    case V_LAM: {
-      V body_ty = 0;
-      if (checked) {
-        ensure_sort(infer(n.a, true));
-        if (reads0(n.b)) {
-          V x = open_local(n.a);
-          body_ty = infer(inst(v, x), true);
-          close_local();
-        } else {
-          body_ty = infer(inst(v, PH), true);
-        }
-      }
-      r = intern(V_PILAM | (n.w & VF_OPEN), n.a, n.b, n.c);
-      // Substitution for the local leaves a closed type unchanged. The
-      // body itself can still depend on the argument and was checked above.
-      if (body_ty && !is_open(body_ty)) M[r].closed_codomain() = body_ty;
+    case V_APP: r = type_of_app(v); break;
+    case V_PROJ: r = proj_type(type_of(at(v).b), at(v).a, field(v), [&] { return at(v).b; }); break;
+    case V_LAM: r = intern((w & ~15u) | V_PILAM, &at(v).a, words(v), v); break;
+    case V_PI: {
+      V* const save = fsp;
+      u64 cx;
+      V* t = open_frame(v, 0, &cx);
+      r = type_pi<false>(at(v).a, t, cx);
+      fsp = save;
       break;
     }
-    case V_PI: case V_PILAM: {
-      bool chk = checked && (n.w & 15u) == V_PI;
-      V s1 = ensure_sort(infer(n.a, chk));
-      Lv l1 = N[s1].a;
-      V s2;
-      if (reads0(n.b)) {
-        V x = open_local(n.a);
-        s2 = ensure_sort(infer(inst(v, x), chk));
-        close_local();
-      } else {
-        s2 = ensure_sort(infer(inst(v, PH), chk));
-      }
-      r = mk_sort(L.mk_imax(l1, N[s2].a));
-      break;
-    }
-    case V_LET: {
-      if (checked) {
-        ensure_sort(infer(n.a, true));
-        V vt = infer(n.b, true);
-        if (vt != n.a && !def_eq(vt, n.a)) fast_fail("let value type mismatch");
-      }
-      r = infer(n.c, checked);
+    case V_PILAM: {
+      const u32 open0 = open_ty.n;
+      V s1 = ensure_sort(type_of(dom(v)));
+      V x = body_reads0(v) ? open_local(dom(v)) : PH;
+      V s2 = ensure_sort(type_of(inst(v, x)));
+      close_locals(open0);
+      r = mk_sort(L.mk_imax(at(s1).a, at(s2).a));
       break;
     }
     default: fast_fail("no type");
   }
-  u32 old = M[v].ty;
-  M[v].ty = r | (checked ? TY_CHECKED : (old & TY_CHECKED));
+  if (!at(v).ty) at(v).ty = keep(v, r);
   return r;
+}
+
+// ---------------------------------------------------------------------------
+// Types of rows.
+
+template <bool CHK> V FK::type_closed(u32 row, u32 sub) {
+  C0& s = t0[slot0(row, sub, c0_bits)];
+  if (LIKELY(s.row == row && s.sub == sub) && (!CHK || !(s.val & UNCHECKED))) {
+    st.hits++;
+    return s.val & ID_MASK;
+  }
+  V r = type_miss<CHK>(row, nullptr, sub);
+  s.row = row;
+  s.sub = sub;
+  s.val = CHK ? r : r | UNCHECKED;
+  return r;
+}
+
+template <> V FK::miss<FK::TYPE>(u32 row, const V* top, u64 cx) { return type_miss<false>(row, top, cx); }
+template <> V FK::miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx) { return type_miss<true>(row, top, cx); }
+
+template <bool CHK> V FK::type_open(u32 row, const V* top, u64 cx) {
+  if (row_tag(row) == T_LAM) return type_lam<CHK>(row, top, cx);
+  return cached<CHK ? TYPE_CHECKED : TYPE>(row, top, cx);
+}
+
+template <bool CHK> V FK::type_miss(u32 row, const V* top, u64 cx) {
+  FK_CHECK_STACK();
+  tick();
+  if (CHK) st.checks++;
+  else st.types++;
+  const Node& n = G.nodes[row];
+  switch (n.w & 15u) {
+    case T_APP: return type_app<CHK>(row, top, cx);
+    case T_SORT: return mk_sort(L.succ(lvl(n.a, (u32)cx)));
+    case T_CONST: case T_NAT: case T_STR: case T_BYTES: return type_of(eval(row, top, cx));
+    case T_LAM: return type_lam<CHK>(row, top, cx);
+    case T_PI: return type_pi<CHK>(row, top, cx);
+    case T_LET: return type_let<CHK>(row, top, cx);
+    case T_PROJ:
+      return proj_type(type_row<CHK>(n.c, top, cx), n.a, n.b, [&] { return eval(n.c, top, cx); });
+    case T_MDATA: return type_row<CHK>(n.a, top, cx);
+    default: fast_fail("unexpected row");
+  }
+}
+
+template V FK::type_closed<false>(u32 row, u32 sub);
+template V FK::type_open<false>(u32 row, const V* top, u64 cx);
+
+static const u32 ARGS_INLINE = 24;
+
+template <bool CHK> V FK::type_app(u32 row, const V* top, u64 cx) {
+  V* const save = fsp;
+  // The rows of the arguments, last first.
+  u32 small[ARGS_INLINE];
+  u32* ar = small;
+  u32 n = 0, fn = row;
+  while (row_tag(fn) == T_APP) {
+    if (LIKELY(n < ARGS_INLINE)) small[n] = G.nodes[fn].b;
+    n++;
+    fn = G.nodes[fn].a;
+  }
+  if (UNLIKELY(n > ARGS_INLINE)) {
+    need_cells(n);
+    fsp -= n;
+    ar = fsp;
+    u32 k = 0;
+    for (u32 r = row; k < n; r = G.nodes[r].a) ar[k++] = G.nodes[r].b;
+  }
+  V* const mine = fsp;
+
+  V T = type_row<CHK>(fn, top, cx);
+  u32 i = n;                  // the next argument is ar[i - 1]
+  while (i) {
+    T = ensure_pi(T);
+    const bool lam = tag(T) == V_PILAM;
+    const u32 want = lam ? (u32)T_LAM : (u32)T_PI;
+    u32 row_t = at(T).a;
+    u64 tcx;
+    if (CHK) {
+      // Open consecutive binders in the export. Every argument is checked
+      // against its domain at the arguments before it.
+      const V cod = at(T).cod;
+      V* t = open_frame(T, i, &tcx);
+      do {
+        const Node& b = G.nodes[row_t];
+        const V x = check_arg(ar[i - 1], top, cx, b.a, t, tcx, reads0(b.b));
+        *--t = x;
+        tcx += CELL;
+        i--;
+        row_t = b.b;
+      } while (!cod && i && row_tag(row_t) == want);
+      if (cod) T = cod;       // the same for every argument
+      else T = lam ? type_row<false>(row_t, t, tcx) : eval(row_t, t, tcx);
+    } else {
+      if (V cod = at(T).cod) {
+        T = cod;
+        i--;
+        continue;
+      }
+      // Only what the type that is left mentions gets a value.
+      u32 k = 0;
+      do {
+        row_t = G.nodes[row_t].b;
+        k++;
+      } while (k < i && row_tag(row_t) == want);
+      V* t = open_frame(T, k, &tcx) - k;
+      i -= k;
+      u64 m = reads(row_t);
+      const bool far = m >> 63;
+      if (k < 63) m &= (1ull << k) - 1;
+#ifdef PLU_DEBUG
+      for (u32 j = 0; j < k; j++) t[j] = PH;
+#endif
+      for (m &= ~(1ull << 63); m; m &= m - 1) {
+        const u32 j = (u32)__builtin_ctzll(m);
+        t[j] = eval(ar[i + j], top, cx);
+      }
+      if (UNLIKELY(far && k > 63))
+        for (u32 j = 63; j < k; j++) t[j] = eval(ar[i + j], top, cx);
+      tcx += k * CELL;
+      T = lam ? type_row<false>(row_t, t, tcx) : eval(row_t, t, tcx);
+    }
+    fsp = mine;
+  }
+  fsp = save;
+  return T;
+}
+
+static bool is_eager_reduce(u32 row) {
+  // eagerReduce applied to its type and value
+  if (row_tag(row) != T_APP) return false;
+  row = G.nodes[row].a;
+  if (row_tag(row) != T_APP) return false;
+  row = G.nodes[row].a;
+  return row_tag(row) == T_CONST && G.nodes[row].a == WK.eagerReduce;
+}
+
+// Check an argument against its binder's domain. Returns its value, or the
+// placeholder if no later type mentions it.
+V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need) {
+  const u32 w = G.nodes[row].w;
+  V x = PH, A;
+  switch (w & 15u) {
+    case T_BVAR:
+      x = top[G.nodes[row].a];
+      A = type_of(x);
+      break;
+    case T_LAM:
+      check_fun(row, top, cx, eval(dom_row, dtop, dcx));
+      return need ? eval(row, top, cx) : PH;
+    default:
+      if (need) {
+        x = eval(row, top, cx);
+        const u32 ty = at(x).ty;
+        if ((ty & TY_CHECKED) && !(w & F_LET)) {
+          st.hits++;
+          A = ty & ID_MASK;
+          break;
+        }
+        A = type_row<true>(row, top, cx);
+        if (!(w & F_LET) && !(A & ~x & OPEN)) at(x).ty = A | TY_CHECKED;
+      } else {
+        A = type_row<true>(row, top, cx);
+      }
+  }
+  const V D = eval(dom_row, dtop, dcx);
+  if (A == D) return x;
+  bool ok;
+  if (UNLIKELY(is_eager_reduce(row))) {
+    const bool saved = eager_reduce;
+    eager_reduce = true;
+    ok = def_eq(A, D);
+    eager_reduce = saved;
+  } else {
+    ok = def_eq(A, D);
+  }
+  if (!ok) fast_fail("application type mismatch");
+  return x;
+}
+
+// A binder's type: it must be a type. If its value is known to be one, and
+// shows all of the row, there is nothing to do.
+void FK::check_dom(u32 row, const V* top, u64 cx, V val, V expected) {
+  if (val == expected && !(G.nodes[row].w & F_LET)) return;
+  ensure_sort(type_row<true>(row, top, cx));
+}
+
+template <bool CHK> V FK::type_lam(u32 row, const V* top, u64 cx) {
+  const V p = mk_closure(V_PILAM, row, top, cx);
+  if (!CHK || at(p).done) return p;
+  FK_CHECK_STACK();
+  tick();
+  V* const save = fsp;
+  const u32 open0 = open_ty.n;
+  u32 depth = 0;
+  for (u32 r = row; row_tag(r) == T_LAM; r = G.nodes[r].b) depth++;
+  V* t = grow_frame(top, cx, depth);
+  do {
+    const Node& b = G.nodes[row];
+    ensure_sort(type_row<true>(b.a, t, cx));
+    const V x = reads0(b.b) ? open_local(eval(b.a, t, cx)) : PH;
+    *--t = x;
+    cx += CELL;
+    row = b.b;
+  } while (row_tag(row) == T_LAM);
+  const V B = type_row<true>(row, t, cx);
+  close_locals(open0);
+  fsp = save;
+  // Putting an argument in the local's place leaves a closed type as it is.
+  if (depth == 1 && !is_open(B)) at(p).cod = B;
+  at(p).done = 1;
+  return p;
+}
+
+template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
+  FK_CHECK_STACK();
+  V* const save = fsp;
+  const u32 open0 = open_ty.n, base = stk.n;
+  u32 depth = 0;
+  for (u32 r = row; row_tag(r) == T_PI; r = G.nodes[r].b) depth++;
+  V* t = grow_frame(top, cx, depth);
+  V* const t0_ = t;
+  const u64 cx0 = cx;
+  const u32 row0 = row;
+  do {
+    const Node& b = G.nodes[row];
+    if (CHK) stk.push(at(ensure_sort(type_row<true>(b.a, t, cx))).a);
+    const V x = reads0(b.b) ? open_local(eval(b.a, t, cx)) : PH;
+    *--t = x;
+    cx += CELL;
+    row = b.b;
+  } while (row_tag(row) == T_PI);
+  Lv l = at(ensure_sort(type_row<CHK>(row, t, cx))).a;
+  if (CHK) {
+    while (stk.n > base) l = L.mk_imax(stk.pop(), l);
+  } else if (l != L.zero) {
+    // Into a proposition, the domains' universes do not matter; else from the
+    // innermost out. The frame of an outer binder is the end of the inner's.
+    for (u32 r = row0, k = 0; k < depth; k++) {
+      stk.push(G.nodes[r].a);
+      r = G.nodes[r].b;
+    }
+    for (u32 k = depth; k-- > 0;) {
+      const u32 d = stk.pop();
+      l = L.mk_imax(at(ensure_sort(type_row<false>(d, t0_ - k, cx0 + k * CELL))).a, l);
+    }
+  }
+  close_locals(open0);
+  fsp = save;
+  return mk_sort(l);
+}
+
+void FK::check_let(u32 row, const V* top, u64 cx) {
+  const Node& n = G.nodes[row];
+  ensure_sort(type_row<true>(n.a, top, cx));
+  const V D = eval(n.a, top, cx);
+  if (row_tag(n.b) == T_LAM) {
+    check_fun(n.b, top, cx, D);
+    return;
+  }
+  const V A = type_row<true>(n.b, top, cx);
+  if (A != D && !def_eq(A, D)) fast_fail("let value type mismatch");
+}
+
+template <bool CHK> V FK::type_let(u32 row, const V* top, u64 cx) {
+  V* const save = fsp;
+  u32 depth = 0;
+  for (u32 r = row; row_tag(r) == T_LET; r = G.nodes[r].c) depth++;
+  V* t = grow_frame(top, cx, depth);
+  do {
+    const Node& n = G.nodes[row];
+    if (CHK) check_let(row, t, cx);
+    const V x = reads0(n.c) ? eval(n.b, t, cx) : PH;
+    *--t = x;
+    cx += CELL;
+    row = n.c;
+  } while (row_tag(row) == T_LET);
+  const V r = type_row<CHK>(row, t, cx);
+  fsp = save;
+  return r;
+}
+
+void FK::check_row(u32 row, const V* top, u64 cx, V type) {
+  const u32 t = row_tag(row);
+  if (t == T_LAM) {
+    check_fun(row, top, cx, type);
+    return;
+  }
+  if (t == T_LET) {
+    V* const save = fsp;
+    u32 depth = 0;
+    for (u32 r = row; row_tag(r) == T_LET; r = G.nodes[r].c) depth++;
+    V* f = grow_frame(top, cx, depth);
+    do {
+      const Node& n = G.nodes[row];
+      check_let(row, f, cx);
+      const V x = reads0(n.c) ? eval(n.b, f, cx) : PH;
+      *--f = x;
+      cx += CELL;
+      row = n.c;
+    } while (row_tag(row) == T_LET);
+    check_row(row, f, cx, type);
+    fsp = save;
+    return;
+  }
+  const V A = type_row<true>(row, top, cx);
+  if (A != type && !def_eq(A, type)) fast_fail("type mismatch");
+}
+
+void FK::check_fun(u32 row, const V* top, u64 cx, V type) {
+  FK_CHECK_STACK();
+  tick();
+  const V p = mk_closure(V_PILAM, row, top, cx);
+  if (!at(p).done) {
+    const V W = is_pi(type) ? type : whnf(type);
+    if (tag(W) == V_PI) {
+      // Both through their binders, each with its own frame.
+      V* const save = fsp;
+      const u32 open0 = open_ty.n;
+      u32 depth = 0;
+      u32 tr = at(W).a;
+      for (u32 r = row, q = tr; row_tag(r) == T_LAM && row_tag(q) == T_PI; r = G.nodes[r].b, q = G.nodes[q].b) depth++;
+      V* f = grow_frame(top, cx, depth);
+      u64 tcx;
+      V* t = open_frame(W, depth, &tcx);
+      for (u32 k = 0; k < depth; k++) {
+        const Node& b = G.nodes[row];
+        const Node& e = G.nodes[tr];
+        const V D = eval(e.a, t, tcx), A = eval(b.a, f, cx);
+        check_dom(b.a, f, cx, A, D);
+        if (A != D && !def_eq(A, D)) fast_fail("function type mismatch");
+        const V x = reads0(b.b) || reads0(e.b) ? open_local(A) : PH;
+        *--f = x;
+        *--t = x;
+        cx += CELL;
+        tcx += CELL;
+        row = b.b;
+        tr = e.b;
+      }
+      check_row(row, f, cx, eval(tr, t, tcx));
+      close_locals(open0);
+      fsp = save;
+      at(p).done = 1;
+      put_eq(p, type);
+      return;
+    }
+    type_lam<true>(row, top, cx);
+  }
+  if (!def_eq(p, type)) fast_fail("function type mismatch");
 }
 
 // ---------------------------------------------------------------------------
@@ -281,25 +610,77 @@ bool FK::def_eq(V a, V b) {
   if (a == b) return true;
   if (spent()) return false;
   bool r = def_eq_core(a, b);
-  if (r) eq_yes.put(pair_key(a, b), 1);
+  if (r) put_eq(a, b);
   return r;
 }
 
+bool FK::known_eq(V a, V b) {
+  GenMap& m = eq_yes[((a | b) & OPEN) != 0];
+  return m.count && m.has(pair_key(a, b));
+}
+void FK::put_eq(V a, V b) { eq_yes[((a | b) & OPEN) != 0].put(pair_key(a, b), 1); }
+
+// Does the row find the same in both frames?
+bool FK::same_reads(u32 row, const V* s, u64 scx, const V* t, u64 tcx) {
+  if ((G.nodes[row].w & F_LPARAM) && (u32)scx != (u32)tcx) return false;
+  u64 m = reads(row);
+  if (m >> 63) return false;
+  for (; m; m &= m - 1) {
+    const u32 i = (u32)__builtin_ctzll(m);
+    if (s[i] != t[i]) return false;
+  }
+  return true;
+}
+
+// Two functions or two function types: domain by domain, then what is inside
+// at the same locals.
 bool FK::def_eq_binding(V a, V b) {
-  CHECK_STACK();
-  V d1 = N[a].a, d2 = N[b].a;
-  if (d1 != d2 && !def_eq(d1, d2)) return false;
-  if (pi_reads(a) || pi_reads(b)) {
-    V x = open_local(d2);
-    V ba = inst(a, x);
-    V bb = inst(b, x);
-    bool r = def_eq(ba, bb);
-    close_local();
+  FK_CHECK_STACK();
+  const V da = dom(a), db = dom(b);
+  if (da != db && !def_eq(da, db)) return false;
+  const u32 open0 = open_ty.n;
+  if (tag(a) == V_PILAM || tag(b) == V_PILAM) {
+    const V x = body_reads0(a) || body_reads0(b) ? open_local(db) : PH;
+    const V ba = inst(a, x), bb = inst(b, x);
+    const bool r = def_eq(ba, bb);
+    close_locals(open0);
     return r;
   }
-  V ba = inst(a, PH);
-  V bb = inst(b, PH);
-  return def_eq(ba, bb);
+  const u32 want = tag(a) == V_LAM ? (u32)T_LAM : (u32)T_PI;
+  u32 ra = at(a).a, rb = at(b).a, depth = 0;
+  for (u32 x = ra, y = rb; row_tag(x) == want && row_tag(y) == want; x = G.nodes[x].b, y = G.nodes[y].b) depth++;
+  V* const save = fsp;
+  u64 ca, cb;
+  V* ta = open_frame(a, depth, &ca);
+  V* tb = open_frame(b, depth, &cb);
+  bool r = false;
+  V d = db;
+  for (u32 k = 1;; k++) {
+    const Node& x = G.nodes[ra];
+    const Node& y = G.nodes[rb];
+    const V l = reads0(x.b) || reads0(y.b) ? open_local(d) : PH;
+    *--ta = l;
+    *--tb = l;
+    ca += CELL;
+    cb += CELL;
+    ra = x.b;
+    rb = y.b;
+    if (ra == rb && same_reads(ra, ta, ca, tb, cb)) {
+      r = true;
+      break;
+    }
+    if (k == depth) {
+      const V ba = eval(ra, ta, ca), bb = eval(rb, tb, cb);
+      r = def_eq(ba, bb);
+      break;
+    }
+    const V dx = eval(G.nodes[ra].a, ta, ca);
+    d = eval(G.nodes[rb].a, tb, cb);
+    if (dx != d && !def_eq(dx, d)) break;
+  }
+  close_locals(open0);
+  fsp = save;
+  return r;
 }
 
 bool FK::def_eq_levels(u32 l1, u32 l2) {
@@ -316,14 +697,14 @@ static FORCE_INLINE bool is_lit_tag(u32 t) { return t == V_NAT || t == V_STR || 
 
 int FK::quick(V a, V b) {
   if (a == b) return Q_TRUE;
-  if (eq_yes.count && eq_yes.has(pair_key(a, b))) return Q_TRUE;
+  if (known_eq(a, b)) return Q_TRUE;
   u32 ta = tag(a), tb = tag(b);
   if (ta == V_PILAM) ta = V_PI;
   if (tb == V_PILAM) tb = V_PI;
   if (ta == tb) {
     switch (ta) {
       case V_LAM: case V_PI: return def_eq_binding(a, b) ? Q_TRUE : Q_FALSE;
-      case V_SORT: return L.is_equiv(N[a].a, N[b].a) ? Q_TRUE : Q_FALSE;
+      case V_SORT: return L.is_equiv(at(a).a, at(b).a) ? Q_TRUE : Q_FALSE;
       case V_NAT: case V_STR: case V_BYTES: return Q_FALSE;   // equal literals have equal ids
       default: break;
     }
@@ -335,24 +716,26 @@ int FK::quick(V a, V b) {
 
 // Lean compares the last arguments first.
 bool FK::def_eq_args(V a, V b) {
-  u32 n = N[a].c;
-  if (n != N[b].c) return false;
-  for (u32 i = n; i-- > 0;) {
-    if (!def_eq(arg(a, i), arg(b, i))) return false;
+  const u32 n = nargs(a);
+  if (n != nargs(b)) return false;
+  const V* x = rest(a);
+  const V* y = rest(b);
+  for (u32 i = 0; i < n; i++) {
+    if (x[i] != y[i] && !def_eq(x[i], y[i])) return false;
   }
   return true;
 }
 
 bool FK::same_call(V a, V b) const {
-  if (tag(a) != V_APP || tag(b) != V_APP || N[a].c != N[b].c) return false;
-  const VNode& f = N[N[a].a];
-  const VNode& g = N[N[b].a];
-  u32 tf = f.w & 15u;
-  if (N[a].a == N[b].a) return tf != V_LAM && tf != V_LET;
-  if (tf != (g.w & 15u)) return false;
+  if (tag(a) != V_APP || at(a).w != at(b).w) return false;
+  const Val& f = at(at(a).a);
+  const Val& g = at(at(b).a);
+  const u32 tf = f.w & 15u;
+  if (at(a).a == at(b).a) return tf != V_LAM;
+  if (f.w != g.w) return false;
   if (tf == V_CONST) return f.a == g.a;
   // f.i a and g.i b: worth a look if f and g are the same call in turn.
-  if (tf == V_PROJ) return f.a == g.a && f.b == g.b && same_call(f.c, g.c);
+  if (tf == V_PROJ) return f.a == g.a && same_call(f.b, g.b);
   return false;
 }
 
@@ -369,19 +752,19 @@ bool FK::may_reduce(V h) const {
 
 bool FK::def_eq_heads(V f, V g) {
   if (f == g) return true;
-  return tag(f) == V_CONST ? def_eq_levels(N[f].b, N[g].b) : def_eq(f, g);
+  return tag(f) == V_CONST ? def_eq_levels(at(f).b, at(g).b) : def_eq(f, g);
 }
 
-bool FK::def_eq_call(V a, V b) { return def_eq_heads(N[a].a, N[b].a) && def_eq_args(a, b); }
+bool FK::def_eq_call(V a, V b) { return def_eq_heads(at(a).a, at(b).a) && def_eq_args(a, b); }
 
 // Two products of the same factors by instances that were found on different
 // ways: what costs is the instances, and they come back with every product.
 // So the pair of arguments that used the budget up is remembered with what it
 // had, and is not tried again on less.
 bool FK::guess_args(V a, V b) {
-  u32 n = N[a].c;
-  for (u32 i = n; i-- > 0;) {
-    V x = arg(a, i), y = arg(b, i);
+  const u32 n = nargs(a);
+  for (u32 i = 0; i < n; i++) {
+    const V x = rest(a)[i], y = rest(b)[i];
     if (x == y) continue;
     const u64 pk = pair_key(x, y);
     if (eq_out.count) {
@@ -415,6 +798,7 @@ template <class F> int FK::guess(u64 key, F&& f) {
   st.probes++;
   const u64 from = steps, hard0 = step_hard;
   const u32 stk0 = stk.n, open0 = open_ty.n;
+  V* const fsp0 = fsp;
   const bool eager0 = eager_reduce;
   if (budget < step_limit - steps) step_stop = steps + budget;
   if (budget + WHNF_SLACK < step_hard - steps) step_hard = steps + budget + WHNF_SLACK;
@@ -428,7 +812,8 @@ template <class F> int FK::guess(u64 key, F&& f) {
     // complete. Only the work in progress is dropped.
     r = -1;
     stk.n = stk0;
-    while (open_ty.n > open0) close_local();
+    fsp = fsp0;
+    close_locals(open0);
     eager_reduce = eager0;
     st.thrown++;
   }
@@ -451,29 +836,27 @@ int FK::probe_call(V a, V b) {
   u64 pk = pair_key(a, b);
   if (eq_no.count && eq_no.has(pk)) return 0;
   // Where nothing can reduce there is no other way, so nothing to save.
-  int r = probing || !may_reduce(N[a].a)
+  int r = probing || !may_reduce(at(a).a)
               ? def_eq_call(a, b)
-              : guess(pk, [&] { return def_eq_heads(N[a].a, N[b].a) && guess_args(a, b); });
+              : guess(pk, [&] { return def_eq_heads(at(a).a, at(b).a) && guess_args(a, b); });
   if (r == 0 && !spent()) eq_no.put(pk, 1);
   return r;
 }
 
 bool FK::def_eq_app(V a, V b) {
-  if (tag(a) != V_APP || tag(b) != V_APP) return false;
-  u32 n = N[a].c;
-  if (n != N[b].c) return false;
+  if (tag(a) != V_APP || at(a).w != at(b).w) return false;
   if (eq_no.count && eq_no.has(pair_key(a, b))) return false;
-  if (!def_eq(N[a].a, N[b].a)) return false;
-  for (u32 i = 0; i < n; i++) {
-    if (!def_eq(arg(a, i), arg(b, i))) return false;
+  if (!def_eq(at(a).a, at(b).a)) return false;
+  for (u32 i = nargs(a); i-- > 0;) {
+    if (!def_eq(rest(a)[i], rest(b)[i])) return false;
   }
   return true;
 }
 
 int FK::proof_irrel(V a, V b) {
-  V ta = infer(a, false);
+  V ta = type_of(a);
   if (!is_prop(ta)) return Q_UNDEF;
-  V tb = infer(b, false);
+  V tb = type_of(b);
   return def_eq(ta, tb) ? Q_TRUE : Q_FALSE;
 }
 
@@ -517,10 +900,10 @@ int FK::step_on_budget(V v, V* out) {
   V u;
   unfold(v, &u);
   switch (tag(u)) {
-    case V_APP: case V_PROJ: case V_LET: break;
+    case V_APP: case V_PROJ: break;
     default: *out = u; return 1;
   }
-  if (V m = M[u].corec) {
+  if (V m = at(u).corec) {
     *out = m;
     return 1;
   }
@@ -530,6 +913,7 @@ int FK::step_on_budget(V v, V* out) {
   }
   const u64 hard0 = step_hard;
   const u32 stk0 = stk.n, open0 = open_ty.n;
+  V* const fsp0 = fsp;
   const bool eager0 = eager_reduce;
   if (WHNF_WAIT < step_hard - steps) step_hard = steps + WHNF_WAIT;
   int r = 1;
@@ -538,7 +922,8 @@ int FK::step_on_budget(V v, V* out) {
   } catch (ProbeOut&) {
     r = -1;
     stk.n = stk0;
-    while (open_ty.n > open0) close_local();
+    fsp = fsp0;
+    close_locals(open0);
     eager_reduce = eager0;
     st.waited++;
   }
@@ -618,13 +1003,13 @@ bool FK::is_nat_succ(V v, V* pred) {
     } else {
       Arena::Mark mark = arena.mark();
       u32 before = bigs.n;
-      *pred = mk_nat_bn(bn_pred(arena, bigs[N[v].a]));
+      *pred = mk_nat_bn(bn_pred(arena, bigs[at(v).a]));
       if (bigs.n == before) arena.release_to(mark);
       return true;
     }
   }
-  if (tag(v) == V_APP && N[v].c == 1 && is_const0(N[v].a, WK.Nat_succ)) {
-    *pred = A[N[v].b];
+  if (nargs(v) == 1 && is_const0(at(v).a, WK.Nat_succ)) {
+    *pred = rest(v)[0];
     return true;
   }
   return false;
@@ -727,47 +1112,46 @@ bool FK::try_eta_rec(V t, V s, int* res) {
   }
   u64 n_exps = major_idx + 1 - na;
   if (n_exps > MAX_FIELDS) fast_fail("too many arguments");
-  V s_type = whnf(infer(s, false));
-  u32 base = stk.n;
-  u32 opened = 0;
+  V s_type = whnf(type_of(s));
+  const u32 base = stk.n, open0 = open_ty.n;
   bool ok = true;
   for (u64 i = 0; i < n_exps; i++) {
     if (!is_pi(s_type)) {
       ok = false;
       break;
     }
-    V x = open_local(N[s_type].a);
-    opened++;
+    V x = open_local(dom(s_type));
     stk.push(x);
     s_type = whnf(inst(s_type, x));
   }
   bool applied = false;
   if (ok) {
-    V app = mk_app(s, stk.d + base, (u32)n_exps);
+    V app = mk_app_fwd(s, stk.d + base, (u32)n_exps);
     V r;
     if (ind_reduce(app, false, &r)) {
-      V tx = mk_app(t, stk.d + base, (u32)n_exps);
+      V tx = mk_app_fwd(t, stk.d + base, (u32)n_exps);
       *res = def_eq(tx, r) ? 1 : 0;
       applied = true;
     }
   }
   stk.n = base;
-  for (u32 i = 0; i < opened; i++) close_local();
+  close_locals(open0);
   return applied;
 }
 
 // (fun x : A => B) =?= s, by eta-expanding s
 bool FK::try_eta(V t, V s) {
   if (tag(t) == V_LAM && tag(s) != V_LAM) {
-    V s_type = whnf(infer(s, false));
+    V s_type = whnf(type_of(s));
     if (!is_pi(s_type)) return false;
-    V d1 = N[t].a, d2 = N[s_type].a;
+    V d1 = dom(t), d2 = dom(s_type);
     if (d1 != d2 && !def_eq(d1, d2)) return false;
+    const u32 open0 = open_ty.n;
     V x = open_local(d2);
     V bt = inst(t, x);
     V bs = mk_app1(s, x);
     bool r = def_eq(bt, bs);
-    close_local();
+    close_locals(open0);
     return r;
   }
   if (format >= 32) {
@@ -789,25 +1173,22 @@ bool FK::try_eta_struct(V t, V s) {
     const Decl* id = get(induct);
     if (!(id->kind == DK_INDUCT && (id->flags & IF_ETA))) return false;
   }
-  V t_type = infer(t, false);
-  V s_type = infer(s, false);
+  V t_type = type_of(t);
+  V s_type = type_of(s);
   if (!def_eq(t_type, s_type)) return false;
   u64 num_ctor_args = (u64)sf_info->n3 + sf_info->n4;
   u32 nparams = sf_info->n3;
-  u32 opened = 0;
+  const u32 open0 = open_ty.n;
   if (nargs(s) < num_ctor_args) {
     // s is a constructor application, so its type is already a telescope.
-    u32 base = stk.n;
+    const u32 base = stk.n;
     while (is_pi(s_type)) {
-      V x = open_local(N[s_type].a);
-      opened++;
+      V x = open_local(dom(s_type));
       stk.push(x);
       s_type = inst(s_type, x);
     }
-    if (stk.n > base) {
-      t = mk_app(t, stk.d + base, stk.n - base);
-      s = mk_app(s, stk.d + base, stk.n - base);
-    }
+    t = mk_app_fwd(t, stk.d + base, stk.n - base);
+    s = mk_app_fwd(s, stk.d + base, stk.n - base);
     stk.n = base;
   }
   bool r = true;
@@ -819,106 +1200,101 @@ bool FK::try_eta_struct(V t, V s) {
       break;
     }
   }
-  for (u32 i = 0; i < opened; i++) close_local();
+  close_locals(open0);
   return r;
 }
 
 // Lean 4.37: a string literal against `String.ofList l`
 int FK::try_string_lit(V t, V s) {
-  if (tag(t) == V_STR && tag(s) == V_APP && N[s].c == 1 && is_const0(N[s].a, WK.String_ofList))
+  if (tag(t) == V_STR && nargs(s) == 1 && is_const0(at(s).a, WK.String_ofList))
     return def_eq_core(whnf(string_lit_to_ctor(t)), s) ? Q_TRUE : Q_FALSE;
   return Q_UNDEF;
 }
 
 bool FK::is_unit_like(V t) {
-  if (u32* hit = unit_like.find(t)) return *hit != 0;
+  GenMap& known = unit_like[is_open(t)];
+  if (u32* hit = known.find(t)) return *hit != 0;
   bool r = is_unit_like_core(t);
-  unit_like.put(t, r ? 1 : 0);
+  known.put(t, r ? 1 : 0);
   return r;
 }
 
 // A type `A1 -> ... -> An -> I As` where I is a structure with eta whose
 // fields are all propositions or unit-like in turn.
 bool FK::is_unit_like_core(V t) {
-  CHECK_STACK();
-  u32 opened = 0;
+  FK_CHECK_STACK();
+  const u32 open0 = open_ty.n;
   bool result = false;
   V I = whnf(t);
   while (is_pi(I)) {
-    V x = open_local(N[I].a);
-    opened++;
+    V x = open_local(dom(I));
     I = whnf(inst(I, x));
   }
   do {
     V Ih = head(I);
     if (tag(Ih) != V_CONST) break;
-    const Decl* I_info = get(N[Ih].a);
+    const Decl* I_info = get(at(Ih).a);
     if (!(I_info->kind == DK_INDUCT && (I_info->flags & IF_ETA))) break;
     const u32* ctors = I_info->ext + 1 + I_info->ext[0];
     if (ctors[0] == 0) fast_fail("structure without a constructor");
     const Decl* ctor = get(ctors[1]);
     if (ctor->kind != DK_CTOR) fast_fail("constructor expected");
-    u32 list = N[Ih].b;
+    u32 list = at(Ih).b;
     if (LP[list] != ctor->nlp) fast_fail("universe level count mismatch");
-    u32 sub = mk_sub(ctor->lps, ctor->nlp, list);
+    need_closed(ctor->type);
     // The constructor's type at the type's arguments: its first binders, as written.
-    u32 na = nargs(I);
+    const u32 na = nargs(I);
     u32 row = ctor->type;
-    Env env = subs[sub].root;
     for (u32 i = 0; i < na; i++) {
-      const Node& x = G.nodes[row];
-      if ((x.w & 15u) != T_PI) fast_fail("constructor type lacks parameters");
-      u32 body = x.b;
-      env = push(env, reads0(body) ? arg(I, i) : PH);
-      row = body;
+      if (row_tag(row) != T_PI) fast_fail("constructor type lacks parameters");
+      row = G.nodes[row].b;
     }
-    V ctor_ty = eval(row, env);
+    V ctor_ty = eval(row, rest(I), (u64)na << 32 | mk_sub(ctor->lps, ctor->nlp, list));
     result = true;
     while (is_pi(ctor_ty)) {
-      V hd = N[ctor_ty].a;
+      V hd = dom(ctor_ty);
       if (!is_prop(hd) && !is_unit_like(hd)) {
         result = false;
         break;
       }
       V x = open_local(hd);
-      opened++;
       ctor_ty = whnf(inst(ctor_ty, x));
     }
   } while (false);
-  for (u32 i = 0; i < opened; i++) close_local();
+  close_locals(open0);
   return result;
 }
 
 bool FK::def_eq_unit_like(V t, V s) {
-  V t_type = whnf(infer(t, false));
+  V t_type = whnf(type_of(t));
   if (format < 32) {
     // Lean 4.37: a structure whose one constructor has no fields
     V I = head(t_type);
     if (tag(I) != V_CONST) return false;
-    const Decl* I_info = get(N[I].a);
+    const Decl* I_info = get(at(I).a);
     if (!(I_info->kind == DK_INDUCT && (I_info->flags & IF_ETA))) return false;
     const u32* ctors = I_info->ext + 1 + I_info->ext[0];
     if (ctors[0] == 0) fast_fail("structure without a constructor");
     const Decl* ctor = get(ctors[1]);
     if (ctor->kind != DK_CTOR) fast_fail("constructor expected");
     if (ctor->n4 != 0) return false;
-    return def_eq_core(t_type, infer(s, false));
+    return def_eq_core(t_type, type_of(s));
   }
   if (!is_unit_like(t_type)) return false;
-  return def_eq_core(t_type, infer(s, false));
+  return def_eq_core(t_type, type_of(s));
 }
 
 bool FK::def_eq_core(V t, V s) {
-  CHECK_STACK();
+  FK_CHECK_STACK();
   tick();
   if (spent()) return false;
   int r = quick(t, s);
   if (r != Q_UNDEF) return r == Q_TRUE;
 
   const bool same = same_call(t, s);
-  if (same && tag(N[t].a) == V_CONST) {
+  if (same && tag(at(t).a) == V_CONST) {
     // A type former never reduces and is no proof: its arguments decide.
-    const Decl* d = decl_of(N[t].a);
+    const Decl* d = decl_of(at(t).a);
     if (d && d->kind == DK_INDUCT) return def_eq_call(t, s);
   }
 
@@ -934,9 +1310,8 @@ bool FK::def_eq_core(V t, V s) {
   // and what reduces may be a loop of a million rounds.
   if (same) {
     if (probe_call(t, s) == 1) return true;
-  } else if (tag(t) == V_PROJ && tag(s) == V_PROJ && N[t].a == N[s].a && N[t].b == N[s].b &&
-             same_call(N[t].c, N[s].c)) {
-    if (probe_call(N[t].c, N[s].c) == 1) return true;
+  } else if (tag(t) == V_PROJ && at(t).w == at(s).w && at(t).a == at(s).a && same_call(at(t).b, at(s).b)) {
+    if (probe_call(at(t).b, at(s).b) == 1) return true;
   }
   if (spent()) return false;
 
@@ -952,14 +1327,12 @@ bool FK::def_eq_core(V t, V s) {
   r = lazy_delta(t_n, s_n);
   if (r != Q_UNDEF) return r == Q_TRUE;
 
-  if (tag(t_n) == V_CONST && tag(s_n) == V_CONST && N[t_n].a == N[s_n].a && def_eq_levels(N[t_n].b, N[s_n].b))
-    return true;
+  if (tag(t_n) == V_CONST && is_const(s_n, at(t_n).a) && def_eq_levels(at(t_n).b, at(s_n).b)) return true;
 
   if (t_n == s_n) return true;   // the same local
 
-  if (tag(t_n) == V_PROJ && tag(s_n) == V_PROJ && N[t_n].a == N[s_n].a && N[t_n].b == N[s_n].b &&
-      N[t_n].b != 0xFFFFFFFFu) {
-    if (lazy_delta_proj(N[t_n].c, N[s_n].c, N[t_n].a, N[t_n].b)) return true;
+  if (tag(t_n) == V_PROJ && at(t_n).w == at(s_n).w && at(t_n).a == at(s_n).a) {
+    if (lazy_delta_proj(at(t_n).b, at(s_n).b, at(t_n).a, field(t_n))) return true;
   }
 
   // Again, now with whnf under projections.
@@ -985,7 +1358,8 @@ bool FK::def_eq_core(V t, V s) {
 
 bool FK::check_decl(const Decl* d) {
   st.decls++;
-  if (N.n > value_limit) reset_session();
+  if (tier[0].used() > closed_limit || LP.n > (1u << 22) || subs.n > (1u << 20)) reset_session();
+  else if (tier[1].used() > open_limit) reset_open();
   steps = 0;
   step_stop = ~0ull;
   step_hard = step_limit;
@@ -996,6 +1370,7 @@ bool FK::check_decl(const Decl* d) {
   open_ty.clear();
   lcount.clear();
   stk.clear();
+  fsp = fend;
   eager_reduce = false;
   why = nullptr;
   try {
@@ -1003,16 +1378,33 @@ bool FK::check_decl(const Decl* d) {
     for (u32 i = 0; i < d->nlp; i++)
       for (u32 j = i + 1; j < d->nlp; j++)
         if (d->lps[i] == d->lps[j]) fast_fail("duplicate universe level parameter");
-    u32 list = mk_levels(canon.d, d->nlp);
-    u32 sub = mk_sub(d->lps, d->nlp, list);
-    Env root = subs[sub].root;
-    V T = eval(d->type, root);
-    ensure_sort(infer(T, true));
-    if (d->kind == DK_THM && !is_prop(T)) fast_fail("theorem type is not a proposition");
+    need_closed(d->type);
+    u64 cx = mk_sub(d->lps, d->nlp, mk_levels(canon.d, d->nlp));
+    V s = ensure_sort(type_row<true>(d->type, fsp, cx));
+    if (d->kind == DK_THM && !L.normalizes_to_zero(at(s).a)) fast_fail("theorem type is not a proposition");
     if (d->kind != DK_AXIOM) {
-      V v = eval(d->value, root);
-      V vt = infer(v, true);
-      if (!def_eq(vt, T)) fast_fail("the value's type does not match the declared type");
+      need_closed(d->value);
+      // The value's binders go with the type's. Where both are the same row
+      // it has just been checked, and one frame serves both.
+      u32 v = d->value, t = d->type;
+      while (row_tag(v) == T_LAM && row_tag(t) == T_PI) {
+        const Node& b = G.nodes[v];
+        const Node& e = G.nodes[t];
+        V A = eval(e.a, fsp, cx);
+        if (b.a != e.a) {
+          const V D = A;
+          A = eval(b.a, fsp, cx);
+          check_dom(b.a, fsp, cx, A, D);
+          if (A != D && !def_eq(A, D)) fast_fail("the value's type does not match the declared type");
+        }
+        const V x = reads0(b.b) || reads0(e.b) ? open_local(A) : PH;
+        need_cells(1);
+        *--fsp = x;
+        cx += CELL;
+        v = b.b;
+        t = e.b;
+      }
+      check_row(v, fsp, cx, eval(t, fsp, cx));
     }
     st.steps += steps;
     st.accepted++;
@@ -1029,6 +1421,6 @@ bool FK::check_decl(const Decl* d) {
   st.steps += steps;
   st.fallbacks++;
   // The reference kernel is next: do not hold much memory while it works.
-  if (N.n > 4 * (u64)value_limit) reset_session();
+  if ((u64)tier[0].used() + tier[1].used() > 4 * (u64)closed_limit) reset_session();
   return false;
 }

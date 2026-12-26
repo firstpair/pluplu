@@ -177,25 +177,25 @@ FORCE_INLINE u32 row_attrs(u32 tag, u32 a, u32 b, u32 c) {
       x = get_field(nodes[a].w);
       y = get_field(nodes[b].w);
       if (!(x & y & F_READY)) return 0;
-      return ((x | y) & (F_LPARAM | (~0u << SUP_SHIFT))) | F_READY;
+      return ((x | y) & (F_LPARAM | F_LET | (~0u << SUP_SHIFT))) | F_READY;
     case T_LAM: case T_PI:
       x = get_field(nodes[a].w);
       y = get_field(nodes[b].w);
       if (!(x & y & F_READY)) return 0;
-      return ((x | y) & F_LPARAM) | F_READY | ((node_sup(x) | sup_under_binder(node_sup(y))) << SUP_SHIFT);
+      return ((x | y) & (F_LPARAM | F_LET)) | F_READY | ((node_sup(x) | sup_under_binder(node_sup(y))) << SUP_SHIFT);
     case T_LET:
       x = get_field(nodes[a].w);
       y = get_field(nodes[b].w);
       z = get_field(nodes[c].w);
       if (!(x & y & z & F_READY)) return 0;
-      return ((x | y | z) & F_LPARAM) | F_READY |
+      return ((x | y | z) & F_LPARAM) | F_LET | F_READY |
              ((node_sup(x) | node_sup(y) | sup_under_binder(node_sup(z))) << SUP_SHIFT);
     case T_PROJ:
       x = get_field(nodes[c].w);
-      return x & F_READY ? x & (F_READY | F_LPARAM | (~0u << SUP_SHIFT)) : 0;
+      return x & F_READY ? x & (F_READY | F_LPARAM | F_LET | (~0u << SUP_SHIFT)) : 0;
     case T_MDATA:
       x = get_field(nodes[a].w);
-      return x & F_READY ? x & (F_READY | F_LPARAM | (~0u << SUP_SHIFT)) : 0;
+      return x & F_READY ? x & (F_READY | F_LPARAM | F_LET | (~0u << SUP_SHIFT)) : 0;
     default: return F_READY;   // literals
   }
 }

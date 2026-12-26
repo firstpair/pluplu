@@ -49,6 +49,7 @@ void* xrealloc(void* p, size_t n);
 // Reserve zeroed address space; pages are committed on first touch.
 void* reserve_pages(size_t bytes);
 void release_pages(void* p, size_t bytes);
+void renew_pages(void* p, size_t bytes);   // give the memory back; what was there is lost
 double now_seconds();
 
 // ---------------------------------------------------------------------------

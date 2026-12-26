@@ -1,5 +1,5 @@
-// The fast kernel's store: interned values, environments, universe levels,
-// and evaluation of the export's rows into values.
+// The fast kernel's store: interned values, universe levels, frames, and
+// evaluation of the export's rows into values.
 #include "fast.h"
 #include "ref.h"
 
@@ -13,8 +13,11 @@ void FK::out_of_steps() {
 void FastStats::print() const {
   auto M = [](u64 x) { return (double)x * 1e-6; };
   fprintf(stderr,
-          "  %llu sessions, %.2fM values, %.2fM environments, %.2fM evals + %.2fM cached, %.2fM steps\n",
-          (unsigned long long)resets, M(values), M(envs), M(evals), M(eval_hits), M(steps));
+          "  %llu sessions, %llu of open values; %.2fM values (%.2fM open, %.0f bytes each); %.2fM steps\n",
+          (unsigned long long)resets, (unsigned long long)open_resets, M(values), M(opens),
+          values ? (double)units * 8 / (double)values : 0.0, M(steps));
+  fprintf(stderr, "  %.2fM evaluated, %.2fM typed, %.2fM checked, %.2fM found again\n", M(evals), M(types), M(checks),
+          M(hits));
   fprintf(stderr, "  %.2fM guesses at equal arguments, %.2fM ran out after %.2fM steps; %llu thrown, %llu steps put off\n",
           M(probes), M(probes_out), M(probe_lost), (unsigned long long)thrown, (unsigned long long)waited);
 }
@@ -65,175 +68,237 @@ static FORCE_INLINE u32 hfin(u64 h) {
   h *= 0xD6E8FEB86659FD93ull;
   return (u32)(h >> 32);
 }
-static FORCE_INLINE u32 h4(u32 w, u32 a, u32 b, u32 c) {
-  return hfin(hstep(hstep(0x243F6A8885A308D3ull, ((u64)w << 32) | a), ((u64)b << 32) | c));
-}
 
 // ---------------------------------------------------------------------------
 // Values.
 
-static const u32 KEY_BITS = 15u | VF_BIG;
-static const u32 LVC_SIZE = 1u << 14;
+static const u32 LVC_BITS = 14, LVC_SIZE = 1u << LVC_BITS;
 
-V FK::intern(u32 w, u32 a, u32 b, u32 c) {
-  u32 h = h4(w & KEY_BITS, a, b, c);
-  u32 i = h & vt.mask;
-  for (;;) {
-    HTab::Slot s = vt.t[i];
-    if (!s.id) break;
-    if (s.h == h) {
-      const VNode& n = N[s.id];
-      if (n.a == a && n.b == b && n.c == c && ((n.w ^ w) & KEY_BITS) == 0) return s.id;
+static FORCE_INLINE u64 mum(u64 a, u64 b) {
+  u128 r = (u128)a * b;
+  return (u64)r ^ (u64)(r >> 64);
+}
+
+// p: k words of 8 bytes
+static FORCE_INLINE u64 hash_words(u32 w, const u32* p, u32 k) {
+  u64 h = mum(load64(p) ^ 0x243F6A8885A308D3ull, (k > 1 ? load64(p + 2) : 0) ^ ((u64)w << 32) ^ 0x13198A2E03707344ull);
+  for (u32 i = 2; i < k; i += 2)
+    h = mum(load64(p + 2 * i) ^ h, (i + 1 < k ? load64(p + 2 * i + 2) : 0) ^ 0xA4093822299F31D0ull);
+  return h;
+}
+
+// How many words of 8 bytes follow the head of a value's record.
+u32 FK::words(V v) {
+  const Val& n = at(v);
+  switch (n.w & 15u) {
+    case V_APP: return ((n.w >> VSUB_SHIFT) + 2) / 2;
+    case V_LAM: case V_PI: case V_PILAM: case V_RUN: {
+      u64 m = reads(n.a);
+      u32 k = (u32)__builtin_popcountll(m & ~(1ull << 63));
+      if (m >> 63) k += far_reads(n.a)[0];
+      return (k + 2) / 2;
     }
-    i = (i + 1) & vt.mask;
+    default: return 1;
   }
-  if (UNLIKELY(N.n >= value_cap)) fast_fail("too many values");
-  V id = N.n;
-  N.push(VNode{w, a, b, c});
-  M.push(VMemo{0, 0, 0, 0, 0});
-  vt.t[i] = HTab::Slot{h, id};
-  vt.added();
+}
+
+static void tab_init(Tier& T, u32 bits) {
+  T.tab = (u32*)xmalloc(((size_t)1 << bits) * 4);
+  memset((void*)T.tab, 0, ((size_t)1 << bits) * 4);
+  T.shift = 64 - bits;
+  T.mask = (u32)(((u64)1 << bits) - 1);
+  T.count = 0;
+  T.grow_at = (u32)(((u64)1 << bits) * 5 / 8);
+}
+
+void FK::grow_tab(Tier& T) {
+  u32 bits = 64 - T.shift;
+  if (bits >= 30) fast_fail("table too large");
+  u32* old = T.tab;
+  const u32 cap = T.mask, count = T.count;
+  tab_init(T, bits + 1);
+  T.count = count;
+  for (u64 j = 0; j <= cap; j++) {
+    if (!old[j]) continue;
+    const V v = old[j] & ID_MASK;
+    u32 i = (u32)(hash_words(at(v).w, &at(v).a, words(v)) >> T.shift);
+    while (T.tab[i]) i = (i + 1) & T.mask;
+    T.tab[i] = old[j];
+  }
+  free(old);
+}
+
+void FK::clear_tier(Tier& T) {
+  // One declaration may have made it large: give the memory back.
+  if (T.used() > (1u << 23)) renew_pages(mem + (size_t)T.first * 8, (size_t)T.used() * 8);
+  T.n = T.first;
+  if (64 - T.shift > T.base_bits + 2) {
+    free(T.tab);
+    tab_init(T, T.base_bits);
+    return;
+  }
+  memset((void*)T.tab, 0, ((size_t)T.mask + 1) * 4);
+  T.count = 0;
+}
+
+NOINLINE V FK::add_value(Tier& T, u32 slot, u32 hbits, u32 w, const u32* p, u32 k) {
+  if (UNLIKELY(T.n + 3 + k > T.lim)) fast_fail("too many values");
+  const V id = T.n;
+  T.n = id + 3 + k;
+  char* r = mem + (size_t)id * 8;
+  const u64 w0 = w, none = 0;
+  memcpy(r, &w0, 8);
+  memcpy(r + 8, &none, 8);
+  memcpy(r + 16, &none, 8);
+  for (u32 i = 0; i < k; i++) {
+    u64 x = load64(p + 2 * i);
+    memcpy(r + 24 + 8 * (size_t)i, &x, 8);
+  }
+  T.tab[slot] = id | hbits;
+  if (UNLIKELY(++T.count > T.grow_at)) grow_tab(T);
   return id;
+}
+
+V FK::intern(u32 w, const u32* p, u32 k, u32 open) {
+  Tier& T = tier[(open & OPEN) != 0];
+  const u64 h = hash_words(w, p, k);
+  const u32 hbits = (u32)h << ID_BITS;
+  u32 i = (u32)(h >> T.shift);
+  for (;;) {
+    const u32 s = T.tab[i];
+    if (!s) break;
+    if (((s ^ hbits) >> ID_BITS) == 0) {
+      const V id = s & ID_MASK;
+      const char* r = mem + (size_t)id * 8;
+      if (load32(r) == w) {
+        u32 j = 0;
+        while (j < k && load64(r + 24 + 8 * (size_t)j) == load64(p + 2 * j)) j++;
+        if (j == k) return id;
+      }
+    }
+    i = (i + 1) & T.mask;
+  }
+  return add_value(T, i, hbits, w, p, k);
 }
 
 // A constant carries its declaration, looked up when the value is made.
 V FK::mk_const(u32 name, u32 list) {
-  u32 h = h4(V_CONST, name, list, 0);
-  u32 i = h & vt.mask;
-  for (;;) {
-    HTab::Slot s = vt.t[i];
-    if (!s.id) break;
-    if (s.h == h) {
-      const VNode& n = N[s.id];
-      if ((n.w & 15u) == V_CONST && n.a == name && n.b == list) return s.id;
-    }
-    i = (i + 1) & vt.mask;
+  V v = intern1(V_CONST, name, list, 0);
+  if (UNLIKELY(!at(v).decl)) {
+    if (const Decl* d = find(name)) at(v).decl = (u32)(d - G.decls) + 1;
   }
-  if (UNLIKELY(N.n >= value_cap)) fast_fail("too many values");
-  const Decl* d = find(name);
-  V id = N.n;
-  N.push(VNode{V_CONST, name, list, d ? (u32)(d - G.decls) + 1 : 0});
-  M.push(VMemo{0, 0, 0, 0, 0});
-  vt.t[i] = HTab::Slot{h, id};
-  vt.added();
-  return id;
+  return v;
 }
 
-V FK::mk_app(V hd, const V* as, u32 n) {
-  if (n == 0) return hd;
+static const u32 APP_INLINE = 22;   // arguments that a local array takes
+
+V FK::mk_app(V h, const V* as, u32 n) {
+  if (n == 0) return h;
   // An application never heads an application: the runs are joined.
-  u32 hn = 0, hoff = 0;
-  if (tag(hd) == V_APP) {
-    hn = N[hd].c;
-    hoff = N[hd].b;
-    hd = N[hd].a;
+  u32 hn = 0;
+  const V* hs = nullptr;
+  if (tag(h) == V_APP) {
+    hn = nargs(h);
+    hs = rest(h);
+    h = at(h).a;
   }
-  u64 hh = hstep(0x13198A2E03707344ull, hd);
-  for (u32 i = 0; i < hn; i++) hh = hstep(hh, A[hoff + i]);
-  for (u32 i = 0; i < n; i++) hh = hstep(hh, as[i]);
-  u32 h = hfin(hh);
-  u32 total = hn + n;
-  u32 i = h & vt.mask;
-  for (;;) {
-    HTab::Slot s = vt.t[i];
-    if (!s.id) break;
-    if (s.h == h) {
-      const VNode& x = N[s.id];
-      if ((x.w & 15u) == V_APP && x.a == hd && x.c == total) {
-        const u32* xs = A.d + x.b;
-        bool same = true;
-        for (u32 k = 0; k < hn; k++) {
-          if (xs[k] != A[hoff + k]) { same = false; break; }
-        }
-        if (same) {
-          for (u32 k = 0; k < n; k++) {
-            if (xs[hn + k] != as[k]) { same = false; break; }
-          }
-          if (same) return s.id;
-        }
-      }
-    }
-    i = (i + 1) & vt.mask;
+  const u64 total = (u64)hn + n;
+  alignas(8) u32 small[APP_INLINE + 2];
+  u32* p = small;
+  V* const save = fsp;
+  if (UNLIKELY(total > APP_INLINE)) {
+    if (total > VSUB_MAX) fast_fail("too many arguments");
+    need_cells(total + 3);
+    fsp -= total + 3;
+    p = (u32*)(((uintptr_t)fsp + 7) & ~(uintptr_t)7);
   }
-  if (UNLIKELY(N.n >= value_cap)) fast_fail("too many values");
-  // The arguments given may be in the pool, which may move as it grows.
-  bool in_pool = as >= A.d && as < A.d + A.n;
-  size_t aoff = in_pool ? (size_t)(as - A.d) : 0;
-  if (UNLIKELY((u64)A.n + total > 0xFFFFFFF0ull)) fast_fail("too many arguments");
-  A.reserve((size_t)A.n + total);
-  if (in_pool) as = A.d + aoff;
-  u32 start = A.n;
-  u32 open = N[hd].w;
-  for (u32 k = 0; k < hn; k++) {
-    V x = A[hoff + k];
-    A.d[start + k] = x;
-    open |= N[x].w;
+  u32 o = h, k = 0;
+  p[k++] = h;
+  for (u32 i = 0; i < n; i++) o |= p[k++] = as[i];
+  for (u32 i = 0; i < hn; i++) o |= p[k++] = hs[i];
+  p[k] = 0;
+  V r = intern(V_APP | (u32)total << VSUB_SHIFT, p, (k + 1) / 2, o);
+  fsp = save;
+  return r;
+}
+
+V FK::mk_app_fwd(V h, const V* as, u32 n) {
+  need_cells(n);
+  V* const save = fsp;
+  fsp -= n;
+  for (u32 i = 0; i < n; i++) fsp[n - 1 - i] = as[i];
+  V r = mk_app(h, fsp, n);
+  fsp = save;
+  return r;
+}
+
+// What the row reads of the frame, behind the row itself.
+V FK::mk_closure(u32 t, u32 row, const V* top, u64 cx) {
+  const u32 w = G.nodes[row].w;
+  const u32 head_word = t | ((w & F_LPARAM) ? (u32)cx << VSUB_SHIFT : 0);
+  const u64 m = reads(row);
+  alignas(8) u32 small[66];
+  if (LIKELY(!(m >> 63))) {
+    small[0] = row;
+    u32 k = 1 + gather(m, top, small + 1);
+    small[k] = 0;
+    u32 o = 0;
+    for (u32 i = 1; i < k; i++) o |= small[i];
+    return intern(head_word, small, (k + 1) / 2, o);
   }
-  for (u32 k = 0; k < n; k++) {
-    V x = as[k];
-    A.d[start + hn + k] = x;
-    open |= N[x].w;
-  }
-  A.n = start + total;
-  V id = N.n;
-  N.push(VNode{V_APP | (open & VF_OPEN), hd, start, total});
-  M.push(VMemo{0, 0, 0, 0, 0});
-  vt.t[i] = HTab::Slot{h, id};
-  vt.added();
-  return id;
+  const u32* far = far_reads(row);
+  need_cells((u64)far[0] + 68);
+  V* const save = fsp;
+  fsp -= far[0] + 68;
+  u32* p = (u32*)(((uintptr_t)fsp + 7) & ~(uintptr_t)7);
+  p[0] = row;
+  u32 k = 1 + gather(m & ~(1ull << 63), top, p + 1);
+  for (u32 i = 1; i <= far[0]; i++) p[k++] = top[far[i]];
+  p[k] = 0;
+  u32 o = 0;
+  for (u32 i = 1; i < k; i++) o |= p[i];
+  V r = intern(head_word, p, (k + 1) / 2, o);
+  fsp = save;
+  return r;
 }
 
 V FK::mk_nat_bn(const BN* b) {
   if (bn_fits_u64(b)) return mk_nat(bn_low(b));
   u32 h = hfin(hstep(0xA4093822299F31D0ull, bn_hash(b)));
-  u32 i = h & vt.mask;
+  u32 i = h & bigt.mask;
   for (;;) {
-    HTab::Slot s = vt.t[i];
+    HTab::Slot s = bigt.t[i];
     if (!s.id) break;
-    if (s.h == h) {
-      const VNode& x = N[s.id];
-      if ((x.w & KEY_BITS) == (V_NAT | VF_BIG) && bn_eq(bigs[x.a], b)) return s.id;
-    }
-    i = (i + 1) & vt.mask;
+    if (s.h == h && bn_eq(bigs[s.id - 1], b)) return intern1(V_NAT | VF_BIG, s.id - 1, 0, 0);
+    i = (i + 1) & bigt.mask;
   }
-  if (UNLIKELY(N.n >= value_cap)) fast_fail("too many values");
-  V id = N.n;
-  N.push(VNode{V_NAT | VF_BIG, bigs.n, 0, 0});
-  M.push(VMemo{0, 0, 0, 0, 0});
   bigs.push(b);
-  vt.t[i] = HTab::Slot{h, id};
-  vt.added();
-  return id;
+  bigt.t[i] = HTab::Slot{h, bigs.n};
+  bigt.added();
+  return intern1(V_NAT | VF_BIG, bigs.n - 1, 0, 0);
 }
 
 V FK::mk_lit(u32 t, const Str* s) {
-  u32 h = hfin(hstep(0x082EFA98EC4E6C89ull + t, hash_bytes(s->s, s->len, 7)));
-  u32 i = h & vt.mask;
+  u32 h = hfin(hstep(0x082EFA98EC4E6C89ull, hash_bytes(s->s, s->len, 7)));
+  u32 i = h & strt.mask;
   for (;;) {
-    HTab::Slot sl = vt.t[i];
+    HTab::Slot sl = strt.t[i];
     if (!sl.id) break;
     if (sl.h == h) {
-      const VNode& x = N[sl.id];
-      if ((x.w & 15u) == t) {
-        const Str* o = strs[x.a];
-        if (o == s || (o->len == s->len && memcmp(o->s, s->s, s->len) == 0)) return sl.id;
-      }
+      const Str* o = strs[sl.id - 1];
+      if (o == s || (o->len == s->len && memcmp(o->s, s->s, s->len) == 0)) return intern1(t, sl.id - 1, 0, 0);
     }
-    i = (i + 1) & vt.mask;
+    i = (i + 1) & strt.mask;
   }
-  if (UNLIKELY(N.n >= value_cap)) fast_fail("too many values");
-  V id = N.n;
-  N.push(VNode{t, strs.n, 0, 0});
-  M.push(VMemo{0, 0, 0, 0, 0});
   strs.push(s);
-  vt.t[i] = HTab::Slot{h, id};
-  vt.added();
-  return id;
+  strt.t[i] = HTab::Slot{h, strs.n};
+  strt.added();
+  return intern1(t, strs.n - 1, 0, 0);
 }
 
 const BN* FK::nat_bn(V v) {
   if (nat_small(v)) return bn_from_u64(arena, nat_u64(v));
-  return bigs[N[v].a];
+  return bigs[at(v).a];
 }
 
 // ---------------------------------------------------------------------------
@@ -289,9 +354,8 @@ u32 FK::mk_sub(const u32* pnames, u32 n, u32 list) {
     i = (i + 1) & subt.mask;
   }
   u32 id = subs.n;
-  Env root = E.n;
-  E.push(EnvRow{0, 0, id, 0});
-  subs.push(Sub{pnames, n, list, root});
+  if (UNLIKELY(id > VSUB_MAX)) fast_fail("too many universe substitutions");
+  subs.push(Sub{pnames, n, list});
   subt.t[i] = HTab::Slot{h, id};
   subt.added();
   return id;
@@ -327,278 +391,401 @@ u32 FK::lvl_list(const u32* gl, u32 sub) {
   return mk_levels(out, n);
 }
 
+u32 FK::sub_of(V c) {
+  if (u32 s = at(c).sub) return s - 1;
+  const Decl* d = decl_of(c);
+  if (!d) fast_fail("unknown constant");
+  if (d->nlp != LP[at(c).b]) fast_fail("incorrect number of universe levels");
+  u32 s = mk_sub(d->lps, d->nlp, at(c).b);
+  at(c).sub = s + 1;
+  return s;
+}
+
 // ---------------------------------------------------------------------------
-// Environments: rows (value, parent), interned. A root row stands for a
-// universe substitution and holds no value.
+// Which variables a row reads, for those that read one from the 23rd on. Kept
+// for good, whatever values come and go: it depends on the file alone.
 
-static const u32 ENV_OPEN = 1u << 31;
-
-Env FK::push(Env e, V v) {
-  u32 h = hfin(hstep(hstep(0xC0AC29B7C97C50DDull, e), v));
-  u32 i = h & et.mask;
-  for (;;) {
-    HTab::Slot s = et.t[i];
-    if (!s.id) break;
-    if (s.h == h) {
-      const EnvRow& r = E[s.id];
-      if (r.parent == e && r.val == v) return s.id;
-    }
-    i = (i + 1) & et.mask;
+const FK::RdSlot* FK::wide_reads(u32 row) {
+  u32 i = (row * 0x9E3779B1u) >> 7 & rd_mask;
+  while (rds[i].row != NONE) {
+    if (rds[i].row == row) return &rds[i];
+    i = (i + 1) & rd_mask;
   }
-  if (UNLIKELY(E.n >= 0x7FFFFFF0u)) fast_fail("too many environments");
-  const EnvRow p = E[e];
-  u32 depth = (p.depth & ~ENV_OPEN) + 1;
-  u32 open = (p.depth & ENV_OPEN) | ((N[v].w & VF_OPEN) ? ENV_OPEN : 0);
-  Env id = E.n;
-  E.push(EnvRow{v, e, p.sub, depth | open});
-  et.t[i] = HTab::Slot{h, id};
-  et.added();
-  return id;
+  FK_CHECK_STACK();
+  // The variables that a part reads, seen from outside `under` binders (0 or 1).
+  u64 m = 0;
+  Vec<u32> far, part, both;
+  auto add = [&](u32 r, u32 under) {
+    u64 x = node_sup(G.nodes[r].w);
+    part.clear();
+    if (x & SUP_OVF) {
+      const RdSlot s = *wide_reads(r);
+      x = s.m & ~(1ull << 63);
+      if (s.m >> 63) part.append(fars.d + s.far + 1, fars[s.far]);
+    }
+    if (under) {
+      x >>= 1;
+      u32 k = 0;
+      for (u32 j = 0; j < part.n; j++) {
+        if (part[j] == 63) x |= 1ull << 62;
+        else part[k++] = part[j] - 1;
+      }
+      part.n = k;
+    }
+    m |= x;
+    if (!part.n) return;
+    both.clear();
+    u32 a = 0, b = 0;
+    while (a < far.n || b < part.n) {
+      u32 v = b >= part.n || (a < far.n && far[a] <= part[b]) ? far[a] : part[b];
+      if (a < far.n && far[a] == v) a++;
+      if (b < part.n && part[b] == v) b++;
+      both.push(v);
+    }
+    far.clear();
+    far.append(both.d, both.n);
+  };
+  const Node n = G.nodes[row];
+  switch (node_tag(n.w)) {
+    case T_BVAR:
+      if (n.a < 63) m = 1ull << n.a;
+      else far.push(n.a);
+      break;
+    case T_APP: add(n.a, 0); add(n.b, 0); break;
+    case T_LAM: case T_PI: add(n.a, 0); add(n.b, 1); break;
+    case T_LET: add(n.a, 0); add(n.b, 0); add(n.c, 1); break;
+    case T_PROJ: add(n.c, 0); break;
+    case T_MDATA: add(n.a, 0); break;
+    default: break;
+  }
+  RdSlot s{m, row, 0};
+  if (far.n) {
+    s.m |= 1ull << 63;
+    s.far = fars.n;
+    fars.push(far.n);
+    fars.append(far.d, far.n);
+  }
+  if ((u64)(rd_count + 1) * 2 > rd_mask) {
+    RdSlot* old = rds;
+    const u32 cap = rd_mask + 1;
+    rd_mask = cap * 2 - 1;
+    rds = (RdSlot*)xmalloc((size_t)cap * 2 * sizeof(RdSlot));
+    memset((void*)rds, 0xFF, (size_t)cap * 2 * sizeof(RdSlot));
+    for (u32 j = 0; j < cap; j++) {
+      if (old[j].row == NONE) continue;
+      u32 k = (old[j].row * 0x9E3779B1u) >> 7 & rd_mask;
+      while (rds[k].row != NONE) k = (k + 1) & rd_mask;
+      rds[k] = old[j];
+    }
+    free(old);
+  }
+  i = (row * 0x9E3779B1u) >> 7 & rd_mask;
+  while (rds[i].row != NONE) i = (i + 1) & rd_mask;
+  rds[i] = s;
+  rd_count++;
+  return &rds[i];
 }
 
-V FK::lookup(Env e, u32 i) {
-  for (; i; i--) {
-    e = E[e].parent;
-    if (UNLIKELY(!e)) fast_fail("loose bound variable");
+// ---------------------------------------------------------------------------
+// Frames.
+
+V* FK::grow_frame(const V* top, u64 cx, u32 more) {
+  if (top == fsp) {
+    need_cells(more);
+    fsp -= more;
+    return (V*)top;
   }
-  const EnvRow& r = E[e];
-  if (UNLIKELY(!r.parent)) fast_fail("loose bound variable");
-  if (UNLIKELY(r.val == PH)) fast_fail("a slot that should not be read was read");
-  return r.val;
+  const u32 n = (u32)(cx >> 32);
+  need_cells((u64)n + more);
+  V* t = fsp - n;
+  for (u32 i = 0; i < n; i++) t[i] = top[i];
+  fsp = t - more;
+  return t;
 }
 
-// The environment of a closure over `body`: only the slots the body reads,
-// the placeholder in the others, so that equal closures are one value.
-Env FK::trim(Env e, u32 body) {
-  u32 w = G.nodes[body].w;
-  u32 m = node_sup(w);
-  u32 om = (m >> 1) & ((1u << (SUP_BITS - 1)) - 1);   // slots 0..21 of e
-  bool ovf = (m & SUP_OVF) != 0;
-  Env base_root = root_for(w, e);
-  if (!ovf && om == 0) return base_root;
-  V vals[SUP_BITS];
-  u32 want = ovf ? SUP_BITS - 1 : 32 - (u32)__builtin_clz(om);
-  u32 k = 0;
-  Env cur = e;
-  bool all_kept = true;
-  while (k < want) {
-    const EnvRow& r = E[cur];
-    if (!r.parent) break;
-    if ((om >> k) & 1u) {
-      vals[k] = r.val;
-    } else {
-      vals[k] = PH;
-      if (r.val != PH) all_kept = false;
-    }
-    cur = r.parent;
-    k++;
+V* FK::open_frame(V v, u32 more, u64* cx) {
+  const Val& n = at(v);
+  const u32 row = n.a;
+  const V* c = rest(v);
+  u64 m = reads(row);
+  u32 width;
+  const u32* far = nullptr;
+  if (LIKELY(!(m >> 63))) {
+    width = m ? 64 - (u32)__builtin_clzll(m) : 0;
+  } else {
+    m &= ~(1ull << 63);
+    far = far_reads(row);
+    width = far[far[0]] + 1;
   }
-  if (!ovf && k < want) fast_fail("loose bound variable");
-  Env r = (ovf && E[cur].parent) ? cur : base_root;
-  if (r == cur && all_kept) return e;
-  for (u32 i = k; i-- > 0;) r = push(r, vals[i]);
-  return r;
+  need_cells((u64)width + more);
+  V* t = fsp - width;
+#ifdef PLU_DEBUG
+  for (u32 i = 0; i < width; i++) t[i] = PH;
+#endif
+  for (; m; m &= m - 1) t[__builtin_ctzll(m)] = *c++;
+  if (UNLIKELY(far != nullptr))
+    for (u32 i = 1; i <= far[0]; i++) t[far[i]] = *c++;
+  fsp = t - more;
+  *cx = (u64)width << 32 | n.w >> VSUB_SHIFT;
+  return t;
 }
 
 // ---------------------------------------------------------------------------
 // Evaluation. Nothing is reduced: an application becomes an application
-// value whatever its head, a function a closure, a constant itself.
+// value whatever its head, a function a closure, a constant itself. The one
+// exception is a let, whose variable is its value.
 
-V FK::eval(u32 row, Env env) {
-  const Node& n = G.nodes[row];
-  u32 w = n.w;
-  if ((w & 15u) == T_BVAR) return lookup(env, n.a);
-  u32 sup = node_sup(w);
-  Env key = env;
-  if (sup == 0) {
-    // A closed row has one value per universe substitution, or one in all.
-    key = root_for(w, env);
-    env = key;
-  } else if (!(sup & 1u)) {
-    // The innermost binders it does not read do not tell its values apart.
-    u32 m = sup;
-    do {
-      Env p = E[key].parent;
-      if (!p) { key = root_for(w, env); break; }
-      key = p;
-      m >>= 1;
-    } while (!(m & 1u));
-  }
-  u32 hi = hfin(hstep(hstep(0x3F84D5B5B5470917ull, row), key)) & evmask;
-  {
-    const EvSlot& s = evc[hi];
-    if (s.row == row && s.env == key) {
-      st.eval_hits++;
-      return s.val;
-    }
-  }
-  V v = eval_miss(row, env);
-  EvSlot& s = evc[hi];
+NOINLINE V FK::eval_closed_miss(u32 row, u32 sub) {
+  V v = eval_miss(row, nullptr, sub);
+  C0& s = c0[slot0(row, sub, c0_bits)];
   s.row = row;
-  s.env = key;
+  s.sub = sub;
   s.val = v;
   return v;
 }
 
-V FK::eval_miss(u32 row, Env env) {
-  CHECK_STACK();
+V FK::eval_open(u32 row, const V* top, u64 cx) {
+  const u32 t = G.nodes[row].w & 15u;
+  if (t == T_LAM || t == T_PI) return mk_closure(t == T_LAM ? V_LAM : V_PI, row, top, cx);
+  return cached<VALUE>(row, top, cx);
+}
+
+template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx) { return eval_miss(row, top, cx); }
+
+V FK::eval_miss(u32 row, const V* top, u64 cx) {
+  FK_CHECK_STACK();
   st.evals++;
   steps++;
-  const Node n = G.nodes[row];
+  const Node& n = G.nodes[row];
   switch (n.w & 15u) {
-    case T_SORT: return mk_sort(lvl(n.a, E[env].sub));
-    case T_CONST: return mk_const(n.a, lvl_list(const_levels(n), E[env].sub));
-    case T_APP: {
-      u32 base = stk.n;
-      u32 cur = row;
-      for (;;) {
-        const Node& x = G.nodes[cur];
-        if ((x.w & 15u) != T_APP) break;
-        stk.push(x.b);
-        cur = x.a;
-      }
-      u32 na = stk.n - base;
-      // The rows were collected last argument first.
-      for (u32 i = 0, j = na - 1; i < j; i++, j--) {
-        u32 t = stk[base + i];
-        stk[base + i] = stk[base + j];
-        stk[base + j] = t;
-      }
-      V h = eval(cur, env);
-      for (u32 i = 0; i < na; i++) {
-        V a = eval(stk[base + i], env);
-        stk[base + i] = a;
-      }
-      V v = mk_app(h, stk.d + base, na);
-      stk.n = base;
-      return v;
-    }
-    case T_LAM: case T_PI: {
-      V dom = eval(n.a, env);
-      Env ce = trim(env, n.b);
-      return mk_binder((n.w & 15u) == T_LAM ? V_LAM : V_PI, dom, n.b, ce);
-    }
-    case T_LET: {
-      V ty = eval(n.a, env);
-      V val = eval(n.b, env);
-      V body = eval(n.c, push(env, (node_sup(G.nodes[n.c].w) & 1u) ? val : PH));
-      return mk_let(ty, val, body);
-    }
-    case T_PROJ: {
-      V s = eval(n.c, env);
-      return mk_proj(n.a, n.b, s);
-    }
+    case T_APP: return eval_app(row, top, cx);
+    case T_SORT: return mk_sort(lvl(n.a, (u32)cx));
+    case T_CONST: return mk_const(n.a, lvl_list(const_levels(n), (u32)cx));
+    case T_LAM: return mk_closure(V_LAM, row, top, cx);
+    case T_PI: return mk_closure(V_PI, row, top, cx);
+    case T_LET: return eval_let(row, top, cx);
+    case T_PROJ: return mk_proj(n.a, n.b, eval(n.c, top, cx));
     case T_NAT:
       if (n.w & F_X) return mk_nat_bn((const BN*)node_ptr(n));
       return mk_nat(node_u64(n));
     case T_STR: return mk_lit(V_STR, (const Str*)node_ptr(n));
     case T_BYTES: return mk_lit(V_BYTES, (const Str*)node_ptr(n));
-    case T_MDATA: return eval(n.a, env);
+    case T_MDATA: return eval(n.a, top, cx);
     default: fast_fail("unexpected row");
   }
 }
 
-V FK::inst(V binder, V x) {
-  const VNode n = N[binder];
-  if ((n.w & 15u) == V_PILAM) {
-    if (V ty = M[binder].closed_codomain()) return ty;
-  }
-  V body = eval(n.b, push(n.c, reads0(n.b) ? x : PH));
-  if ((n.w & 15u) == V_PILAM) return infer(body, false);
-  return body;
+V FK::eval_app(u32 row, const V* top, u64 cx) {
+  alignas(8) u32 p[APP_INLINE + 2];
+  u32 n = 0, o = 0;
+  const Node* x = &G.nodes[row];
+  u32 fn;
+  do {
+    if (UNLIKELY(n == APP_INLINE)) return eval_app_long(row, top, cx);
+    const V a = eval(x->b, top, cx);
+    p[++n] = a;
+    o |= a;
+    fn = x->a;
+    x = &G.nodes[fn];
+  } while ((x->w & 15u) == T_APP);
+  const V h = eval(fn, top, cx);
+  if (UNLIKELY(tag(h) == V_APP)) return mk_app(h, p + 1, n);
+  p[0] = h;
+  p[n + 1] = 0;
+  return intern(V_APP | n << VSUB_SHIFT, p, (n + 2) / 2, o | h);
 }
 
-V FK::apply_row(u32 row, Env env, const Vec<u32>& src, u32 off, u32 n, u32* used) {
-  u32 i = 0;
-  while (i < n) {
-    const Node& x = G.nodes[row];
-    if ((x.w & 15u) != T_LAM) break;
-    u32 body = x.b;
-    env = push(env, reads0(body) ? src[off + i] : PH);
-    row = body;
-    i++;
+NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
+  u32 n = 0, fn = row;
+  while (node_tag(G.nodes[fn].w) == T_APP) {
+    n++;
+    fn = G.nodes[fn].a;
   }
-  *used = i;
-  return eval(row, env);
+  need_cells(n);
+  V* const save = fsp;
+  V* as = fsp - n;
+  fsp = as;
+  u32 i = 0;
+  for (u32 r = row; r != fn; r = G.nodes[r].a) as[i++] = eval(G.nodes[r].b, top, cx);
+  V v = mk_app(eval(fn, top, cx), as, n);
+  fsp = save;
+  return v;
+}
+
+V FK::eval_let(u32 row, const V* top, u64 cx) {
+  u32 depth = 0;
+  for (u32 r = row; node_tag(G.nodes[r].w) == T_LET; r = G.nodes[r].c) depth++;
+  V* const save = fsp;
+  V* t = grow_frame(top, cx, depth);
+  do {
+    const Node& n = G.nodes[row];
+    const V x = reads0(n.c) ? eval(n.b, t, cx) : PH;
+    *--t = x;
+    cx += CELL;
+    row = n.c;
+  } while (node_tag(G.nodes[row].w) == T_LET);
+  V v = eval(row, t, cx);
+  fsp = save;
+  return v;
+}
+
+V FK::eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used) {
+  need_closed(row);
+  u32 k = 0;
+  while (k < n && node_tag(G.nodes[row].w) == T_LAM) {
+    row = G.nodes[row].b;
+    k++;
+  }
+  *used = k;
+  // The arguments lie as a frame does.
+  return eval(row, as + (n - k), (u64)k << 32 | sub);
+}
+
+V FK::dom_miss(V b) {
+  V* const save = fsp;
+  u64 cx;
+  V* t = open_frame(b, 0, &cx);
+  V d = eval(G.nodes[at(b).a].a, t, cx);
+  fsp = save;
+  at(b).dom = keep(b, d);
+  return d;
+}
+
+V FK::inst(V b, V x) {
+  if (V c = at(b).cod) return c;
+  const u32 body = body_row(b);
+  const bool r0 = reads0(body);
+  V* const save = fsp;
+  u64 cx;
+  V* t = open_frame(b, 1, &cx);
+  *--t = r0 ? x : PH;
+  cx += CELL;
+  V r = tag(b) == V_PILAM ? type_row<false>(body, t, cx) : eval(body, t, cx);
+  fsp = save;
+  if (!r0) at(b).cod = keep(b, r);
+  return r;
 }
 
 // ---------------------------------------------------------------------------
 // Sessions.
 
 void FK::init() {
+  stack_limit = g_stack_limit;
   names.arena = &arena;
   L.init(&names);
-  vt.init(1u << 20);
-  et.init(1u << 19);
+  mem = (char*)reserve_pages(((size_t)1 << ID_BITS) * 8);
+  tier[0].first = 8;            // below: "none" and the placeholder
+  tier[0].lim = OPEN;
+  tier[1].first = OPEN;
+  tier[1].lim = 1u << ID_BITS;
+  tier[0].base_bits = 17;
+  tier[1].base_bits = 17;
+  for (Tier& T : tier) {
+    tab_init(T, T.base_bits);
+    T.n = T.first;
+  }
+  at(PH).w = V_PH;
+  const size_t cells = (size_t)1 << 26;
+  fbase = (V*)reserve_pages(cells * sizeof(V));
+  fend = fbase + cells;
+  fsp = fend;
   lt.init(1u << 12);
   subt.init(1u << 12);
+  bigt.init(1u << 8);
+  strt.init(1u << 8);
+  rd_mask = (1u << 12) - 1;
+  rds = (RdSlot*)xmalloc(((size_t)rd_mask + 1) * sizeof(RdSlot));
+  memset((void*)rds, 0xFF, ((size_t)rd_mask + 1) * sizeof(RdSlot));
   if (const char* s = getenv("PLU_PB")) {   // tuning: START,SHORT,EARN16
     unsigned long long x, y, z;
     if (sscanf(s, "%llu,%llu,%llu", &x, &y, &z) == 3) probe.START = x, probe.SHORT = y, probe.EARN16 = z;
   }
-  // testing: a small cache forgets more, which must not change any answer
-  u32 evbits = 16;
-  if (const char* s = getenv("PLU_EVC")) evbits = (u32)strtoul(s, nullptr, 10);
-  if (evbits > 24) evbits = 24;
-  evmask = (1u << evbits) - 1;
-  evc = (EvSlot*)xmalloc(((size_t)evmask + 1) * sizeof(EvSlot));
+  // testing: small caches forget more, which must not change any answer
+  if (const char* s = getenv("PLU_EVC")) {
+    unsigned x, y, z;
+    int k = sscanf(s, "%u,%u,%u", &x, &y, &z);
+    if (k == 1) y = z = x;
+    if (k == 1 || k == 3) {
+      c0_bits = x < 1 ? 1 : x > 24 ? 24 : x;
+      c6_bits = y < 1 ? 1 : y > 24 ? 24 : y;
+      c14_bits = z < 1 ? 1 : z > 24 ? 24 : z;
+    }
+  }
+  c0 = (C0*)xmalloc(sizeof(C0) << c0_bits);
+  t0 = (C0*)xmalloc(sizeof(C0) << c0_bits);
+  c6 = (C6*)reserve_pages(sizeof(C6) << c6_bits);
+  c14 = (C14*)reserve_pages(sizeof(C14) << c14_bits);
   lvc = (LvSlot*)xmalloc((size_t)LVC_SIZE * sizeof(LvSlot));
-  value_limit = 1u << 19;
-  if (const char* s = getenv("PLU_VALUES")) value_limit = (u32)strtoul(s, nullptr, 10);
-  value_cap = 1u << 24;
-  if (const char* s = getenv("PLU_VALUE_CAP")) value_cap = (u32)strtoul(s, nullptr, 10);
+  closed_limit = 3u << 20;      // 24 MB
+  open_limit = 3u << 18;        // 6 MB
+  if (const char* s = getenv("PLU_VALUES")) {   // in units of 8 bytes: closed,open
+    unsigned x, y;
+    int k = sscanf(s, "%u,%u", &x, &y);
+    if (k >= 1) closed_limit = x;
+    if (k >= 1) open_limit = k == 2 ? y : x;
+  }
+  if (const char* s = getenv("PLU_VALUE_CAP")) {
+    u32 cap = (u32)strtoul(s, nullptr, 10);
+    if (cap < OPEN - 8) {
+      tier[0].lim = tier[0].first + cap;
+      tier[1].lim = tier[1].first + cap;
+    }
+  }
   step_limit = ~0ull;
   if (const char* s = getenv("PLU_STEPS")) step_limit = strtoull(s, nullptr, 10);
   reset_session();
 }
 
+// Drop the values that mention a local, and all that names one.
+void FK::reset_open() {
+  Tier& T = tier[1];
+  st.open_resets++;
+  st.values += T.count;
+  st.opens += T.count;
+  st.units += T.used();
+  clear_tier(T);
+  memset((void*)c6, 0xFF, sizeof(C6) << c6_bits);
+  memset((void*)c14, 0xFF, sizeof(C14) << c14_bits);
+  eq_yes[1].clear();
+  unit_like[1].clear();
+  eq_no.clear();
+  eq_out.clear();
+  open_ty.clear();
+  lcount.clear();
+}
+
 void FK::reset_session() {
   st.resets++;
-  st.values += N.n;
-  st.envs += E.n;
+  reset_open();
+  st.values += tier[0].count;
+  st.units += tier[0].used();
+  clear_tier(tier[0]);
   arena.reset();
   names.reset();
   L.reset();
-  if (N.cap > 4 * (value_limit + 1024)) {
-    // One declaration made the store large: give the memory back.
-    N.release();
-    M.release();
-    A.release();
-    E.release();
-  }
-  N.clear();
-  M.clear();
-  A.clear();
-  vt.clear();
-  E.clear();
-  et.clear();
   LP.clear();
   lt.clear();
   subs.clear();
   subt.clear();
   bigs.clear();
   strs.clear();
-  eq_yes.clear();
-  eq_no.clear();
-  eq_out.clear();
-  unit_like.clear();
+  bigt.clear();
+  strt.clear();
+  eq_yes[0].clear();
+  unit_like[0].clear();
   c_major.clear();
-  open_ty.clear();
-  lcount.clear();
   stk.clear();
+  memset((void*)c0, 0xFF, sizeof(C0) << c0_bits);
+  memset((void*)t0, 0xFF, sizeof(C0) << c0_bits);
   memset((void*)lvc, 0, (size_t)LVC_SIZE * sizeof(LvSlot));
-  for (u32 i = 0; i <= evmask; i++) evc[i].row = NONE;
   for (u32 i = 0; i < WKI_COUNT; i++) wkv[i] = 0;
-  // value 0 is "none", value 1 the placeholder
-  N.push(VNode{V_NONE, 0, 0, 0});
-  M.push(VMemo{0, 0, 0, 0, 0});
-  N.push(VNode{V_PH, 0, 0, 0});
-  M.push(VMemo{0, 0, 0, 0, 0});
-  A.push(0);
+  if (rd_count > (1u << 18)) {
+    memset((void*)rds, 0xFF, ((size_t)rd_mask + 1) * sizeof(RdSlot));
+    rd_count = 0;
+    fars.clear();
+  }
   LP.push(0);                       // the empty level list at offset 0
-  E.push(EnvRow{0, 0, 0, 0});       // row 0 is "none"
-  E.push(EnvRow{0, 0, 0, 0});       // the root without universe parameters
-  subs.push(Sub{nullptr, 0, 0, 1});
+  subs.push(Sub{nullptr, 0, 0});
   // The parameters every declaration's own are renamed to: names of the
   // worker's own that no file can spell.
   canon.clear();

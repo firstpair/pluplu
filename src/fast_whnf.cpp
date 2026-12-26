@@ -22,7 +22,7 @@ V FK::nat_lit_to_ctor(V v) {
     if (x == 0) return WKV(Nat_zero);
     return mk_app1(WKV(Nat_succ), mk_nat(x - 1));
   }
-  return mk_app1(WKV(Nat_succ), mk_nat_bn(bn_pred(arena, bigs[N[v].a])));
+  return mk_app1(WKV(Nat_succ), mk_nat_bn(bn_pred(arena, bigs[at(v).a])));
 }
 
 // Lean 4.37: `String.ofList [Char.ofNat c₁, ..]` for the code points of the literal.
@@ -45,8 +45,7 @@ V FK::string_lit_to_ctor(V v) {
     if (n == 2) c = ((c & 0x1F) << 6) | (p[j + 1] & 0x3F);
     else if (n == 3) c = ((c & 0x0F) << 12) | ((p[j + 1] & 0x3F) << 6) | (p[j + 2] & 0x3F);
     else if (n >= 4) c = ((c & 0x07) << 18) | ((p[j + 1] & 0x3F) << 12) | ((p[j + 2] & 0x3F) << 6) | (p[j + 3] & 0x3F);
-    V two[2] = {mk_app1(of_nat, mk_nat(c)), r};
-    r = mk_app(cons, two, 2);
+    r = mk_app2(cons, mk_app1(of_nat, mk_nat(c)), r);
     i = j;
   }
   return mk_app1(WKV(String_ofList), r);
@@ -63,11 +62,9 @@ V FK::byte_array_lit_data(V v) {
   u32 i = b->len;
   while (i > 0) {
     i--;
-    V two[2] = {mk_app1(of_nat, mk_nat(b->s[i])), r};
-    r = mk_app(cons, two, 2);
+    r = mk_app2(cons, mk_app1(of_nat, mk_nat(b->s[i])), r);
   }
-  V two[2] = {uint8, r};
-  return mk_app(mk_const(WK.Array_mk, l0), two, 2);
+  return mk_app2(mk_const(WK.Array_mk, l0), uint8, r);
 }
 
 // ---------------------------------------------------------------------------
@@ -97,18 +94,17 @@ u32 FK::major_induct(const Decl* rec) {
 }
 
 V FK::to_ctor_when_K(const Decl* induct, u32 nparams, V e) {
-  V ty = infer(e, false);
-  V app_type = whnf(ty);
+  V app_type = whnf(type_of(e));
   V I = head(app_type);
-  if (tag(I) != V_CONST || N[I].a != induct->name) return e;
+  if (!is_const(I, induct->name)) return e;
   // mk_nullary_cnstr
   const u32* ctors = induct->ext + 1 + induct->ext[0];
   if (ctors[0] == 0) return e;
   u32 na = nargs(app_type);
   if (na < nparams) return e;
-  V c = mk_const(ctors[1], N[I].b);
-  V new_app = nparams ? mk_app(c, A.d + N[app_type].b, nparams) : c;
-  V new_type = infer(new_app, false);
+  V c = mk_const(ctors[1], at(I).b);
+  V new_app = mk_app(c, rest(app_type) + (na - nparams), nparams);
+  V new_type = type_of(new_app);
   if (!def_eq(app_type, new_type)) {
     // "Not equal" for want of budget must not end up in what is known of e.
     if (spent()) throw ProbeOut{};
@@ -126,8 +122,7 @@ V FK::to_ctor_when_structure(const Decl* induct, const Decl* rec, V e) {
       if (c && c->kind == DK_CTOR) return e;
     }
   }
-  V ty = infer(e, false);
-  V e_type = whnf(ty);
+  V e_type = whnf(type_of(e));
   V I = head(e_type);
   if (!is_const(I, induct->name)) return e;
   if (format < 32) {
@@ -142,22 +137,19 @@ V FK::to_ctor_when_structure(const Decl* induct, const Decl* rec, V e) {
   if (ctors[0] == 0) return e;
   const Decl* ctor = get(ctors[1]);
   if (ctor->kind != DK_CTOR) fast_fail("constructor expected");
-  u32 np = ctor->n3;
-  if (nargs(e_type) < np) fast_fail("structure type lacks parameters");
+  const u32 np = ctor->n3, na = nargs(e_type);
+  if (na < np) fast_fail("structure type lacks parameters");
   if (ctor->n4 > MAX_FIELDS) fast_fail("too many fields");
-  u32 I_name = N[I].a;
-  u32 I_list = N[I].b;
-  u32 base = stk.n;
-  for (u32 i = 0; i < np; i++) stk.push(arg(e_type, i));
-  for (u32 i = 0; i < ctor->n4; i++) stk.push(mk_proj(I_name, i, e));
-  V c = mk_const(ctors[1], I_list);
-  V r = stk.n > base ? mk_app(c, stk.d + base, stk.n - base) : c;
+  const u32 base = stk.n;
+  for (u32 i = ctor->n4; i-- > 0;) stk.push(mk_proj(induct->name, i, e));
+  for (u32 i = na - np; i < na; i++) stk.push(rest(e_type)[i]);
+  V r = mk_app(mk_const(ctors[1], at(I).b), stk.d + base, stk.n - base);
   stk.n = base;
   return r;
 }
 
 bool FK::ind_reduce(V v, bool cheap_proj, V* out) {
-  V rec_fn = N[v].a;
+  V rec_fn = at(v).a;
   const Decl* rec = decl_of(rec_fn);
   if (!rec || rec->kind != DK_REC) return false;
   const u32* rules = rec->ext + 1 + rec->ext[0];
@@ -168,13 +160,13 @@ bool FK::ind_reduce(V v, bool cheap_proj, V* out) {
   const Decl* induct = find(induct_name);
   if (!induct || induct->kind != DK_INDUCT) return false;
   if (format >= 32 && !(induct->flags & IF_LARGE_ELIM)) return false;
-  u32 na = N[v].c;
+  u32 na = nargs(v);
   u64 major_idx64 = (u64)rec->n1 + rec->n3 + rec->n4 + rec->n2;
   if (major_idx64 >= na) return false;
   u32 major_idx = (u32)major_idx64;
   V major = arg(v, major_idx);
   if (rec->flags & RF_K) major = to_ctor_when_K(induct, rec->n1, major);
-  if (!is_prop(infer(major, false))) major = whnf(major);
+  if (!is_prop(type_of(major))) major = whnf(major);
   if (tag(major) == V_NAT && P.nat_ok) {
     major = nat_lit_to_ctor(major);
   } else if (tag(major) == V_STR && format < 32) {
@@ -186,7 +178,7 @@ bool FK::ind_reduce(V v, bool cheap_proj, V* out) {
   V mfn = head(major);
   if (tag(mfn) != V_CONST) return false;
   const u32* rule = nullptr;
-  u32 mname = N[mfn].a;
+  u32 mname = at(mfn).a;
   for (u32 i = 0; i < nrules; i++) {
     if (rules[1 + 3 * i] == mname) {
       rule = rules + 1 + 3 * i;
@@ -196,45 +188,45 @@ bool FK::ind_reduce(V v, bool cheap_proj, V* out) {
   if (!rule) return false;
   u32 nmajor = nargs(major);
   u32 nfields = rule[1];
-  if (nfields > nmajor || LP[N[rec_fn].b] != rec->nlp) return false;
-  // the rule's arguments: params, motives, minors, then the constructor's fields
-  u32 nfixed = rec->n1 + rec->n3 + rec->n4;
-  u32 base = stk.n;
-  for (u32 i = 0; i < nfixed; i++) stk.push(arg(v, i));
-  for (u32 i = 0; i < nfields; i++) stk.push(arg(major, nmajor - nfields + i));
-  u32 nrhs = stk.n - base;
-  u32 sub = mk_sub(rec->lps, rec->nlp, N[rec_fn].b);
+  if (nfields > nmajor || LP[at(rec_fn).b] != rec->nlp) return false;
+  // The rule's arguments: params, motives, minors, then the constructor's
+  // fields. A frame has the last first.
+  const u32 nfixed = rec->n1 + rec->n3 + rec->n4, nrhs = nfixed + nfields;
+  need_cells(nrhs);
+  V* const save = fsp;
+  V* t = fsp - nrhs;
+  const V* fields = rest(major);
+  const V* fixed = rest(v) + (na - nfixed);
+  for (u32 i = 0; i < nfields; i++) t[i] = fields[i];
+  for (u32 i = 0; i < nfixed; i++) t[nfields + i] = fixed[i];
+  fsp = t;
   u32 used = 0;
-  V rhs = apply_row(rule[2], subs[sub].root, stk, base, nrhs, &used);
-  stk.n = base;
+  V rhs = eval_call(rule[2], sub_of(rec_fn), t, nrhs, &used);
+  fsp = save;
   if (used != nrhs) fast_fail("recursor rule is not a function of its arguments");
-  if (na > major_idx + 1) rhs = mk_app(rhs, A.d + N[v].b + major_idx + 1, na - major_idx - 1);
-  *out = rhs;
+  *out = mk_app(rhs, rest(v), na - major_idx - 1);
   return true;
 }
 
 bool FK::quot_reduce(V v, V* out) {
-  V fn = N[v].a;
+  V fn = at(v).a;
   u32 mk_pos, arg_pos;
-  if (N[fn].a == WK.Quot_lift) {
+  if (at(fn).a == WK.Quot_lift) {
     mk_pos = 5;
     arg_pos = 3;
-  } else if (N[fn].a == WK.Quot_ind) {
+  } else if (at(fn).a == WK.Quot_ind) {
     mk_pos = 4;
     arg_pos = 3;
   } else {
     return false;
   }
-  u32 na = N[v].c;
+  u32 na = nargs(v);
   if (na <= mk_pos) return false;
   V mk = whnf(arg(v, mk_pos));
   V mk_fn = head(mk);
-  if (tag(mk_fn) != V_CONST || N[mk_fn].a != WK.Quot_mk || nargs(mk) != 3) return false;
-  V f = arg(v, arg_pos);
-  V r = mk_app1(f, arg(mk, 2));
-  u32 elim_arity = mk_pos + 1;
-  if (na > elim_arity) r = mk_app(r, A.d + N[v].b + elim_arity, na - elim_arity);
-  *out = r;
+  if (!is_const(mk_fn, WK.Quot_mk) || nargs(mk) != 3) return false;
+  V r = mk_app1(arg(v, arg_pos), arg(mk, 2));
+  *out = mk_app(r, rest(v), na - (mk_pos + 1));
   return true;
 }
 
@@ -289,85 +281,75 @@ bool FK::reduce_proj_core(V c, u32 sname, u32 idx, V* out) {
 
 // v is an application whose head is a function value.
 V FK::beta(V v) {
-  const VNode n = N[v];
-  const VNode f = N[n.a];
-  Env env = push(f.c, reads0(f.b) ? A[n.b] : PH);
-  u32 used = 0;
-  V r = apply_row(f.b, env, A, n.b + 1, n.c - 1, &used);
-  used++;
-  if (used < n.c) r = mk_app(r, A.d + N[v].b + used, n.c - used);
-  return r;
+  const V f = at(v).a;
+  const u32 n = nargs(v);
+  const V* as = rest(v);
+  u32 row = at(f).a, k = 0;
+  do {
+    row = G.nodes[row].b;
+    k++;
+  } while (k < n && node_tag(G.nodes[row].w) == T_LAM);
+  V r;
+  if (closed_row(at(f).a)) {
+    r = eval(row, as + (n - k), (u64)k << 32 | at(f).w >> VSUB_SHIFT);
+  } else {
+    V* const save = fsp;
+    u64 cx;
+    V* t = open_frame(f, k, &cx) - k;
+    for (u32 i = 0; i < k; i++) t[i] = as[n - k + i];
+    r = eval(row, t, cx + k * CELL);
+    fsp = save;
+  }
+  return mk_app(r, as, n - k);
 }
 
 V FK::whnf_core(V v, bool cheap_proj) {
   switch (tag(v)) {
-    case V_APP: case V_PROJ: case V_LET: break;
+    case V_APP: case V_PROJ: break;
     default: return v;
   }
-  u32 m = cheap_proj ? M[v].corec : M[v].core;
+  u32 m = cheap_proj ? at(v).corec : at(v).core;
   if (m) return m;
   return whnf_core_miss(v, cheap_proj);
 }
 
 V FK::whnf_core_miss(V v0, bool cheap_proj) {
-  CHECK_STACK();
+  FK_CHECK_STACK();
   V v = v0;
   for (;;) {
     tick();
-    const VNode n = N[v];
+    const V h0 = at(v).a;
     V next;
-    switch (n.w & 15u) {
-      case V_LET:
-        next = n.c;   // zeta: the value is already in the body
-        break;
-      case V_PROJ: {
-        if (n.b == 0xFFFFFFFFu) goto done;
-        V c = cheap_proj ? whnf_core(n.c, true) : whnf(n.c);
-        if (!reduce_proj_core(c, n.a, n.b, &next)) goto done;
+    if (tag(v) == V_PROJ) {
+      const V s = at(v).b;
+      V c = cheap_proj ? whnf_core(s, true) : whnf(s);
+      if (!reduce_proj_core(c, h0, field(v), &next)) break;
+    } else {
+      const u32 ht = tag(h0);
+      if (ht == V_LAM) {
+        next = beta(v);
+      } else if (ht == V_CONST) {
+        // iota and quotient steps
+        if (!reduce_rec(v, cheap_proj, &next)) break;
+      } else if (ht == V_PROJ) {
+        V h = whnf_core(h0, cheap_proj);
+        if (h == h0) break;
+        next = mk_app(h, rest(v), nargs(v));
+      } else {
         break;
       }
-      case V_APP: {
-        V h0 = n.a;
-        u32 ht = tag(h0);
-        if (ht == V_LAM) {
-          next = beta(v);
-          break;
-        }
-        if (ht == V_CONST) {
-          // iota and quotient steps
-          if (!reduce_rec(v, cheap_proj, &next)) goto done;
-          break;
-        }
-        if (ht == V_PROJ || ht == V_LET) {
-          V h = whnf_core(h0, cheap_proj);
-          if (h == h0) goto done;
-          next = mk_app(h, A.d + N[v].b, n.c);
-          break;
-        }
-        goto done;
-      }
-      default: goto done;
     }
     v = next;
-    switch (tag(v)) {
-      case V_APP: case V_PROJ: case V_LET: {
-        u32 m = cheap_proj ? M[v].corec : M[v].core;
-        if (m) {
-          v = m;
-          goto done;
-        }
-        break;
-      }
-      default: goto done;
+    const u32 t = tag(v);
+    if (t != V_APP && t != V_PROJ) break;
+    if (u32 m = cheap_proj ? at(v).corec : at(v).core) {
+      v = m;
+      break;
     }
   }
-done:
-  if (cheap_proj) {
-    M[v0].corec = v;
-  } else {
-    M[v0].core = v;
-    // What reduces fully reduces cheaply to the same: nothing was left to try.
-  }
+  keep(v0, v);
+  if (cheap_proj) at(v0).corec = v;
+  else at(v0).core = v;
   return v;
 }
 
@@ -378,12 +360,15 @@ const Decl* FK::is_delta(V v) {
   V h = head(v);
   if (tag(h) != V_CONST) return nullptr;
   const Decl* d = decl_of(h);
-  if (d && d->kind == DK_DEF && LP[N[h].b] == d->nlp) return d;
+  if (d && d->kind == DK_DEF && LP[at(h).b] == d->nlp) return d;
   return nullptr;
 }
 
 bool FK::unfold(V v, V* out) {
-  u32 m = M[v].unf;
+  // Nothing else unfolds, and in the type of a function the place below says
+  // that the function has been checked.
+  if (tag(v) != V_APP && tag(v) != V_CONST) return false;
+  u32 m = at(v).unf;
   if (m) {
     if (m == 1) return false;
     *out = m;
@@ -391,21 +376,19 @@ bool FK::unfold(V v, V* out) {
   }
   const Decl* d = is_delta(v);
   if (!d) {
-    M[v].unf = 1;
+    at(v).unf = 1;
     return false;
   }
-  const VNode n = N[v];
   V r;
-  if ((n.w & 15u) == V_CONST) {
-    u32 sub = mk_sub(d->lps, d->nlp, n.b);
-    r = eval(d->value, subs[sub].root);
+  if (tag(v) == V_CONST) {
+    r = eval_decl(d->value, sub_of(v));
   } else {
-    u32 sub = mk_sub(d->lps, d->nlp, N[n.a].b);
+    const u32 n = nargs(v);
     u32 used = 0;
-    r = apply_row(d->value, subs[sub].root, A, n.b, n.c, &used);
-    if (used < n.c) r = mk_app(r, A.d + N[v].b + used, n.c - used);
+    r = eval_call(d->value, sub_of(at(v).a), rest(v), n, &used);
+    r = mk_app(r, rest(v), n - used);
   }
-  M[v].unf = r;
+  at(v).unf = keep(v, r);
   *out = r;
   return true;
 }
@@ -424,30 +407,30 @@ static u32 nat_op_of(u32 fname) {
 }
 
 bool FK::is_nat_op(V v) const {
-  if (tag(v) != V_APP || N[v].c != 2) return false;
-  V f = N[v].a;
-  if (tag(f) != V_CONST || N[f].b != 0 || !P.nat_ok) return false;
-  u32 op = nat_op_of(N[f].a);
+  if (nargs(v) != 2) return false;
+  V f = at(v).a;
+  if (tag(f) != V_CONST || at(f).b != 0 || !P.nat_ok) return false;
+  u32 op = nat_op_of(at(f).a);
   return op && P.op(op - 1);
 }
 
 bool FK::reduce_nat(V v, V* out) {
   if (!P.nat_ok) return false;
   if (tag(v) != V_APP) return false;
-  const VNode n = N[v];
-  V f = n.a;
-  if (tag(f) != V_CONST || N[f].b != 0) return false;
-  u32 fname = N[f].a;
-  if (n.c == 1) {
+  const u32 n = nargs(v);
+  V f = at(v).a;
+  if (tag(f) != V_CONST || at(f).b != 0) return false;
+  u32 fname = at(f).a;
+  if (n == 1) {
     if (fname == WK.ByteArray_size) {
       if (!P.ba_size) return false;
-      V a = whnf(A[n.b]);
+      V a = whnf(arg(v, 0));
       if (tag(a) != V_BYTES) return false;
       *out = mk_nat(lit(a)->len);
       return true;
     }
     if (fname == WK.Nat_succ) {
-      V a = whnf(A[n.b]);
+      V a = whnf(arg(v, 0));
       if (!is_nat_lit_ext(a)) return false;
       if (tag(a) != V_NAT) {
         *out = mk_nat(1);
@@ -464,7 +447,7 @@ bool FK::reduce_nat(V v, V* out) {
     }
     return false;
   }
-  if (n.c != 2) return false;
+  if (n != 2) return false;
   enum { ADD, SUB, MUL, POW, GCD, MOD, DIV, BEQ, BLE, LAND, LOR, XOR, SHL, SHR, GET } op;
   if (fname == WK.Nat_add) op = ADD;
   else if (fname == WK.Nat_sub) op = SUB;
@@ -485,10 +468,10 @@ bool FK::reduce_nat(V v, V* out) {
   // Only the operations this export's prelude has been seen to define as Lean does.
   if (op == GET ? !P.ba_get : !P.op((u32)op)) return false;
 
-  V arg1 = whnf(A[n.b]);
+  V arg1 = whnf(arg(v, 0));
   if (op == GET) {
     if (tag(arg1) != V_BYTES) return false;
-    V arg2 = whnf(A[N[v].b + 1]);
+    V arg2 = whnf(arg(v, 1));
     if (!is_nat_lit_ext(arg2)) return false;
     const Str* ba = lit(arg1);
     u64 x = 0;
@@ -497,7 +480,7 @@ bool FK::reduce_nat(V v, V* out) {
     return true;
   }
   if (!is_nat_lit_ext(arg1)) return false;
-  V arg2 = whnf(A[N[v].b + 1]);
+  V arg2 = whnf(arg(v, 1));
   if (!is_nat_lit_ext(arg2)) return false;
 
   // Both below 2^64: most of what a proof ever computes.
@@ -604,16 +587,16 @@ bool FK::reduce_nat(V v, V* out) {
 
 V FK::whnf(V v) {
   switch (tag(v)) {
-    case V_APP: case V_PROJ: case V_LET: case V_CONST: break;
+    case V_APP: case V_PROJ: case V_CONST: break;
     default: return v;
   }
-  u32 m = M[v].whnf;
+  u32 m = at(v).whnf;
   if (m) return m;
   return whnf_miss(v);
 }
 
 V FK::whnf_miss(V v) {
-  CHECK_STACK();
+  FK_CHECK_STACK();
   V t = v;
   V r;
   for (;;) {
@@ -627,8 +610,8 @@ V FK::whnf_miss(V v) {
     }
     t = next;
     switch (tag(t)) {
-      case V_APP: case V_PROJ: case V_LET: case V_CONST: {
-        u32 m = M[t].whnf;
+      case V_APP: case V_PROJ: case V_CONST: {
+        u32 m = at(t).whnf;
         if (m) {
           r = m;
           goto done;
@@ -641,6 +624,6 @@ V FK::whnf_miss(V v) {
     }
   }
 done:
-  M[v].whnf = r;
+  at(v).whnf = keep(v, r);
   return r;
 }

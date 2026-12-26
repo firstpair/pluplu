@@ -55,6 +55,18 @@ void release_pages(void* p, size_t bytes) {
   if (p) munmap(p, bytes ? bytes : 1);
 }
 
+void renew_pages(void* p, size_t bytes) {
+  // Whole pages inside the range only.
+  uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+  uintptr_t lo = ((uintptr_t)p + page - 1) & ~(page - 1), hi = ((uintptr_t)p + bytes) & ~(page - 1);
+  if (hi <= lo) return;
+  int flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
+#ifdef MAP_NORESERVE
+  flags |= MAP_NORESERVE;
+#endif
+  if (mmap((void*)lo, hi - lo, PROT_READ | PROT_WRITE, flags, -1, 0) == MAP_FAILED) decline("cannot renew pages");
+}
+
 double now_seconds() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
