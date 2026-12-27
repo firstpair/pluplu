@@ -123,6 +123,24 @@ def export(case, wrong):
         else:
             expected = case != "elem miss"
             rhs = true if expected != wrong else false
+    elif case.startswith("wrap"):
+        # fun i h => f i (h + 1), repeated. Only the innermost
+        # function determines whether the second argument can be dropped.
+        h, i, f = (expr(bvar=j) for j in range(3))
+        ty = binder(nat, binder(nat, nat, "forallE"), "forallE")
+        step = call("Nat.add", h, lit(1))
+        wrapper = binder(nat, binder(nat, apply(f, h if case == "wrap swap" else i, step)))
+        wrap = binder(ty, wrapper)
+        fn = binder(nat, binder(nat, h if case == "wrap read" else i))
+        for _ in range(12):
+            fn = apply(wrap, fn)
+        if case == "wrap partial":
+            half = apply(fn, lit(3))
+            lhs = apply(binder(binder(nat, nat, "forallE"), apply(h, lit(7))), half)
+        else:
+            lhs = apply(fn, lit(3), lit(7))
+        expected = {"wrap read": 19, "wrap swap": 18}.get(case, 3)
+        rhs = lit((3 if expected != 3 else 19) if wrong else expected)
     elif case.startswith("iterate"):
         x, f = expr(bvar=0), expr(bvar=1)
         fn = binder(nat, nat, "forallE")
@@ -203,6 +221,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.ndjson"
         for case in ("iterate", "iterate nonlinear", "iterate dependent", "iterate once", "iterate overflow",
+                     "wrap ignore", "wrap read", "wrap swap", "wrap partial",
                      "concat empty", "concat nonempty", "concat opaque",
                      "lists", "elem hit", "elem miss", "elem nil", "elem reversed", "elem tail",
                      "replace List.length", "replace List.set", "replace List.concat", "replace List.get"):

@@ -318,10 +318,52 @@ bool FK::reduce_proj_core(V c, u32 sname, u32 idx, V* out) {
 // ---------------------------------------------------------------------------
 // Weak head normal form without unfolding.
 
+// A fold can wrap its predicate in a new function at every step:
+//   fun i h => g i (proof i h)
+// When g ignores its second argument the two calls compute the same
+// value. The functions themselves may even have different domains.
+// Follow only captured functions, recording the result for every link.
+static NOINLINE V dropping_second(FK& k, V f) {
+  const u32 base = k.stk.n;
+  V target = PH;
+  while (!k.at(f).pass) {
+    const Row& inner = G.nodes[k.body_row(f)];
+    if (node_tag(inner.w) != T_LAM) break;
+    if (!FK::reads0(inner.b)) { target = f; break; }
+    const Row& body = G.nodes[inner.b];
+    if (node_tag(body.w) != T_APP) break;
+    const Row& call = G.nodes[body.a];
+    if (node_tag(call.w) != T_APP) break;
+    const Row& arg = G.nodes[call.b];
+    const Row& fn = G.nodes[call.a];
+    if (node_tag(arg.w) != T_BVAR || arg.a != 1 || node_tag(fn.w) != T_BVAR || fn.a < 2 || fn.a >= 65) break;
+    const u64 bit = 1ull << (fn.a - 2);
+    const u64 mask = k.reads(k.at(f).a);
+    if (!(mask & bit)) break;
+    V g = k.rest(f)[vec::count(mask & (bit - 1))];
+    if (k.tag(g) != V_LAM) break;
+    k.tick();
+    k.stk.push(f);
+    f = g;
+  }
+  if (k.at(f).pass) target = k.at(f).pass;
+  else k.at(f).pass = target;
+  while (k.stk.n > base) {
+    V link = k.stk.pop();
+    k.at(link).pass = k.keep(link, target);
+  }
+  return target;
+}
+
 // The body with the arguments in place, for as many as f takes.
 V FK::apply(V f, const V* as, u32 n) {
   tick();
   left_out++;
+  if (n >= 2) {
+    V g = at(f).pass;
+    if (!g) g = dropping_second(*this, f);
+    if (g != PH) f = g;
+  }
   u32 row = at(f).a, k = 0;
   do {
     row = G.nodes[row].b;

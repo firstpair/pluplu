@@ -97,6 +97,7 @@ struct Val {
   union {
     u32 corec;  // the same as core, structures of projections reduced without unfolding
     u32 sub;    // V_CONST: the substitution its levels are for the declaration, + 1
+    u32 pass;   // V_LAM: target of a call that drops its second argument, PH if none
   };
   union {
     u32 whnf;
