@@ -168,8 +168,26 @@ void Arena::release_to(Mark m) {
   }
 }
 
+// Long inputs go by 64 bytes, in four sums that do not wait for each other:
+// numbers can have a million bits, and are hashed whenever one is made.
+static FORCE_INLINE u64 mul_fold(u64 a, u64 b) {
+  const u128 r = (u128)a * b;
+  return (u64)r ^ (u64)(r >> 64);
+}
 u64 hash_bytes(const u8* p, size_t n, u64 seed) {
   u64 h = seed ^ (n * 0x9e3779b97f4a7c15ull);
+  if (n >= 64) {
+    u64 a = h, b = h, c = h, d = h;
+    do {
+      a = mul_fold(a ^ load64(p), load64(p + 8) ^ 0xa0761d6478bd642full);
+      b = mul_fold(b ^ load64(p + 16), load64(p + 24) ^ 0xe7037ed1a0b428dbull);
+      c = mul_fold(c ^ load64(p + 32), load64(p + 40) ^ 0x8ebc6af09c88c6e3ull);
+      d = mul_fold(d ^ load64(p + 48), load64(p + 56) ^ 0x589965cc75374cc3ull);
+      p += 64;
+      n -= 64;
+    } while (n >= 64);
+    h = hash2(hash2(a, b), hash2(c, d));
+  }
   while (n >= 8) {
     h = mix64(h ^ load64(p)) * 0x9fb21c651e98df25ull;
     p += 8;

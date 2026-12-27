@@ -145,8 +145,33 @@ static void kara(u64* r, const u64* a, const u64* b, size_t n, u64* s) {
   }
 }
 
+static size_t nonzero_limbs(const u64* a, size_t n) {
+  size_t k = 0;
+  for (size_t i = 0; i < n; i++) k += a[i] != 0;
+  return k;
+}
+// The product by the limbs of a that are not 0: powers of two, and numbers that
+// are tables of bits of which a column was cut out, have few of these.
+static void mul_sparse(u64* r, const u64* a, size_t an, const u64* b, size_t bn) {
+  memset(r, 0, (an + bn) * 8);
+  for (size_t i = 0; i < an; i++) {
+    if (!a[i]) continue;
+    const u64 c = addmul_1(r + i, b, bn, a[i]);
+    if (c) add_1(r + i + bn, r + i + bn, an - i, c);
+  }
+}
+
 // r[0..an+bn) = a * b, an >= bn >= 1, r disjoint from the inputs.
 static void mul_any(u64* r, const u64* a, size_t an, const u64* b, size_t bn) {
+  if (an >= 8) {
+    // What the other ways take, in products of two limbs: three quarters of it
+    // with each step of Karatsuba's.
+    size_t each = bn;
+    for (size_t x = bn; x >= KARATSUBA; x /= 2) each -= each / 4;
+    const size_t all = an * each;
+    if ((nonzero_limbs(a, an) * (bn + 6) + an) * 5 < all * 4) { mul_sparse(r, a, an, b, bn); return; }
+    if ((nonzero_limbs(b, bn) * (an + 6) + bn) * 5 < all * 4) { mul_sparse(r, b, bn, a, an); return; }
+  }
   if (bn < KARATSUBA) { mul_base(r, a, an, b, bn); return; }
   u64* s = (u64*)xmalloc((kara_scratch(bn) + 2 * bn) * 8);
   u64* t = s + kara_scratch(bn);          // 2 bn limbs for one partial product

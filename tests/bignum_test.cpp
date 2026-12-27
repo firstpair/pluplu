@@ -43,5 +43,5 @@ int main(int argc, char** argv) {
     if (A.total > (size_t)1 << 28) A.reset();
   }
   printf("%ld cases, %ld mismatches\n", n, bad);
-  return bad ? 1 : 0;
+  return bad || !n ? 1 : 0;
 }

@@ -1,10 +1,13 @@
 import random, sys
 random.seed(int(sys.argv[1]) if len(sys.argv) > 1 else 1)
+if hasattr(sys, "set_int_max_str_digits"): sys.set_int_max_str_digits(0)
 def rnd(bits):
-    k = random.choice([0, 1, 2, 3])
+    k = random.choice([0, 1, 2, 3, 4, 5])
     if k == 0: return random.getrandbits(bits)
     if k == 1: return (1 << bits) - random.getrandbits(max(1, bits // 3)) - 1 if bits else 0
     if k == 2: return (random.getrandbits(max(1, bits // 2)) << (bits // 2))
+    if k == 4: return 1 << bits   # hardly any limbs that are not 0, and a column of a table of bits
+    if k == 5: return sum(random.getrandbits(1) << i for i in range(random.randrange(100), bits, random.choice([130, 781, 1999])))
     v = 0
     for _ in range(max(1, bits // 64)):
         v = (v << 64) | random.choice([0, 1, 2**64 - 1, 2**63, random.getrandbits(64)])
