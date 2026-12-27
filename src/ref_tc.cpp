@@ -1080,7 +1080,7 @@ bool RK::reduce_list(E e, E* out) {
   E ctor = S.get_app_fn(xs);
   if (S.tag(ctor) != T_CONST || S.const_lvls(ctor)[0] != 1) return false;
   if (S.is_const(ctor, WK.List_nil) && S.get_app_num_args(xs) == 1) {
-    if (name == P.list_set || name == P.list_get_fin) return false;
+    if (name != P.list_length && name != P.list_concat) return false;
     if (name == P.list_length) *out = S.mk_nat_u64(0);
     else {
       Lv u = S.const_lvls(f)[1];
@@ -1103,7 +1103,7 @@ bool RK::reduce_list(E e, E* out) {
     } else i = whnf(S.app_arg(S.app_fn(e)));
     if (!is_nat_lit_ext(i) || (S.is_nat_lit(i) && !S.nat_is_small(i))) return false;
     u64 n = S.is_nat_lit(i) ? S.nat_small(i) : 0;
-    if (name == P.list_get_fin) {
+    if (name == P.list_get_fin || name == P.list_get_d) {
       while (n) {
         tick();
         xs = whnf(S.app_arg(xs));

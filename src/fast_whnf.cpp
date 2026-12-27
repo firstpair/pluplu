@@ -705,7 +705,7 @@ bool FK::reduce_list(V v, V* out) {
     i = whnf(i);
     if (tag(i) != V_NAT || !nat_small(i)) return false;
     u64 n = nat_u64(i);
-    if (name == P.list_get_fin) {
+    if (name == P.list_get_fin || name == P.list_get_d) {
       while (n) {
         tick();
         xs = whnf(arg(xs, 2));
