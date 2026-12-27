@@ -1,0 +1,340 @@
+// Words by the eight: collecting the values that a mask selects, spreading them
+// again, and comparing and hashing what was collected. With AVX2 and AES on
+// x86-64, with NEON on arm64 where the compiler has its header, and in plain
+// C++ elsewhere. All three give the same results but for the hash.
+//
+// Who passes values to be collected or spread sees to it that eight words more
+// than there are may be read.
+#pragma once
+#include "base.h"
+
+#if defined(__AVX2__) && defined(__AES__) && defined(__SSE4_2__)
+#define VEC_AVX2 1
+#include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_AES) && defined(__ARM_FEATURE_CRC32)
+#if __has_include(<arm_neon.h>)
+#define VEC_NEON 1
+#include <arm_acle.h>
+#include <arm_neon.h>
+#endif
+#endif
+
+namespace vec {
+
+// For a mask of eight: which word comes k-th (0x80: none), and as which of the
+// collected ones word i comes.
+struct Order { u8 v[256][8]; };
+constexpr Order make_collect() {
+  Order t{};
+  for (u32 m = 0; m < 256; m++) {
+    u32 k = 0;
+    for (u32 i = 0; i < 8; i++)
+      if ((m >> i) & 1u) t.v[m][k++] = (u8)i;
+    while (k < 8) t.v[m][k++] = 0x80;
+  }
+  return t;
+}
+constexpr Order make_spread() {
+  Order t{};
+  for (u32 m = 0; m < 256; m++) {
+    u32 k = 0;
+    for (u32 i = 0; i < 8; i++) {
+      t.v[m][i] = (u8)(k & 7u);
+      if ((m >> i) & 1u) k++;
+    }
+  }
+  return t;
+}
+alignas(64) inline constexpr Order COLLECT = make_collect();
+alignas(64) inline constexpr Order SPREAD = make_spread();
+
+// To put eight words behind k others: where each comes from when all move up by
+// k places, the last k to the front; and all bits set in the places from k on.
+struct Shift { u32 from[9][8], stay[9][8]; };
+constexpr Shift make_shift() {
+  Shift t{};
+  for (u32 k = 0; k <= 8; k++)
+    for (u32 i = 0; i < 8; i++) {
+      t.from[k][i] = (i - k) & 7u;
+      t.stay[k][i] = i >= k ? ~0u : 0u;
+    }
+  return t;
+}
+alignas(64) inline constexpr Shift SHIFT = make_shift();
+
+FORCE_INLINE u32 count(u64 m) { return (u32)__builtin_popcountll(m); }
+
+FORCE_INLINE u64 mum(u64 a, u64 b) {
+  u128 r = (u128)a * b;
+  return (u64)r ^ (u64)(r >> 64);
+}
+
+#if VEC_NEON
+// The same orders as the bytes that a table lookup wants.
+struct ByteOrder { u8 v[256][32]; };
+constexpr ByteOrder to_bytes(const Order& o) {
+  ByteOrder t{};
+  for (u32 m = 0; m < 256; m++)
+    for (u32 i = 0; i < 32; i++) {
+      const u8 k = o.v[m][i / 4];
+      t.v[m][i] = k & 0x80 ? 0xFF : (u8)(k * 4 + i % 4);
+    }
+  return t;
+}
+alignas(64) inline constexpr ByteOrder COLLECT_BYTES = to_bytes(COLLECT);
+alignas(64) inline constexpr ByteOrder SPREAD_BYTES = to_bytes(SPREAD);
+#endif
+
+// dst[0..8) = the words of src[0..8) that m selects, in order, then zeros.
+FORCE_INLINE void collect8(const u32* src, u32 m, u32* dst) {
+#if VEC_AVX2
+  const __m256i ix = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)COLLECT.v[m]));
+  const __m256i x = _mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i*)src), ix);
+  _mm256_storeu_si256((__m256i*)dst, _mm256_andnot_si256(_mm256_srai_epi32(ix, 31), x));
+#elif VEC_NEON
+  const uint8x16x2_t x = vld1q_u8_x2((const u8*)src);
+  const u8* o = COLLECT_BYTES.v[m];
+  vst1q_u8((u8*)dst, vqtbl2q_u8(x, vld1q_u8(o)));
+  vst1q_u8((u8*)dst + 16, vqtbl2q_u8(x, vld1q_u8(o + 16)));
+#else
+  u32 k = 0;
+  for (; m; m &= m - 1) dst[k++] = src[__builtin_ctz(m)];
+  while (k < 8) dst[k++] = 0;
+#endif
+}
+
+// The words of src that m selects go to dst, in order; their number is
+// returned. Up to eight words after them are overwritten.
+FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst) {
+#if VEC_AVX2 || VEC_NEON
+  if (!m) return 0;
+  const u32 z = (u32)__builtin_ctzll(m);
+  m >>= z;
+  src += z;
+  u32 k = 0;
+  for (;;) {
+    collect8(src, (u32)m & 255u, dst + k);
+    k += count(m & 255u);
+    m >>= 8;
+    if (LIKELY(!m)) return k;
+    src += 8;
+  }
+#else
+  u32 k = 0;
+  for (; m; m &= m - 1) dst[k++] = src[__builtin_ctzll(m)];
+  return k;
+#endif
+}
+
+// The way back: the first word of src goes where m has its first bit, and so
+// on. dst has room for the bits of m rounded up to a multiple of eight. What
+// goes to the other places means nothing. Returns how many words were taken.
+FORCE_INLINE u32 spread(u64 m, const u32* src, u32* dst) {
+  u32 k = 0;
+#if VEC_AVX2
+  for (; m; m >>= 8, dst += 8) {
+    const __m256i ix = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)SPREAD.v[m & 255u]));
+    _mm256_storeu_si256((__m256i*)dst,
+                        _mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i*)(src + k)), ix));
+    k += count(m & 255u);
+  }
+#elif VEC_NEON
+  for (; m; m >>= 8, dst += 8) {
+    const uint8x16x2_t x = vld1q_u8_x2((const u8*)(src + k));
+    const u8* o = SPREAD_BYTES.v[m & 255u];
+    vst1q_u8((u8*)dst, vqtbl2q_u8(x, vld1q_u8(o)));
+    vst1q_u8((u8*)dst + 16, vqtbl2q_u8(x, vld1q_u8(o + 16)));
+    k += count(m & 255u);
+  }
+#else
+  for (; m; m &= m - 1) dst[__builtin_ctzll(m)] = src[k++];
+#endif
+  return k;
+}
+
+// A hash of w and k words of 8 bytes: `first`, then those at p.
+FORCE_INLINE u32 hash_words(u32 w, u64 first, const u32* p, u32 k) {
+#if VEC_AVX2
+  u64 h = _mm_crc32_u64(w, first);
+  for (u32 i = 0; i + 1 < k; i++) h = _mm_crc32_u64(h, load64(p + 2 * i));
+  return (u32)h * 0x9E3779B1u;
+#elif VEC_NEON
+  u32 h = __crc32cd(w, first);
+  for (u32 i = 0; i + 1 < k; i++) h = __crc32cd(h, load64(p + 2 * i));
+  return h * 0x9E3779B1u;
+#else
+  u64 h = mum(first ^ 0x243F6A8885A308D3ull, (k > 1 ? load64(p) : 0) ^ ((u64)w << 32) ^ 0x13198A2E03707344ull);
+  for (u32 i = 1; i + 1 < k; i += 2)
+    h = mum(load64(p + 2 * i) ^ h, (i + 2 < k ? load64(p + 2 * i + 2) : 0) ^ 0xA4093822299F31D0ull);
+  return (u32)(h >> 32);
+#endif
+}
+
+// What a cache entry is found by: up to twelve values, then zeros, and two
+// words more. An entry has these fourteen words first and two of its own after
+// them, 64 bytes in all, and begins at a multiple of 64. A key is two halves
+// so that it can be handed on in registers.
+//
+// near: the values are within sixteen places of each other, which needs no
+// memory to put them together.
+FORCE_INLINE bool near(u64 m) { return !(m >> __builtin_ctzll(m) >> 16); }
+
+#if VEC_AVX2
+typedef __m256i Half;
+struct Key {
+  Half lo, hi;
+};
+FORCE_INLINE __m256i pick(const u32* src, u32 m) {
+  const __m256i ix = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)COLLECT.v[m]));
+  const __m256i x = _mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i*)src), ix);
+  return _mm256_andnot_si256(_mm256_srai_epi32(ix, 31), x);
+}
+FORCE_INLINE __m256i second(__m128i more, u32 x, u32 y) {
+  return _mm256_inserti128_si256(_mm256_castsi128_si256(more), _mm_cvtsi64_si128((long long)((u64)y << 32 | x)), 1);
+}
+FORCE_INLINE Key near_key(u64 m, const u32* src, u32 x, u32 y) {
+  const u32 z = (u32)__builtin_ctzll(m);
+  m >>= z;
+  src += z;
+  __m256i lo = pick(src, (u32)m & 255u);
+  __m128i more = _mm_setzero_si128();
+  if (m >> 8) {
+    const u32 k = count(m & 255u);
+    const __m256i up = _mm256_permutevar8x32_epi32(pick(src + 8, (u32)(m >> 8)),
+                                                   _mm256_load_si256((const __m256i*)SHIFT.from[k]));
+    const __m256i stay = _mm256_load_si256((const __m256i*)SHIFT.stay[k]);
+    lo = _mm256_or_si256(lo, _mm256_and_si256(up, stay));
+    more = _mm256_castsi256_si128(_mm256_andnot_si256(stay, up));
+  }
+  return Key{lo, second(more, x, y)};
+}
+FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
+  alignas(32) u32 b[24] = {0};
+  const u32 k = collect(m, src, b);
+  for (u32 i = k; i < 12; i++) b[i] = 0;
+  return Key{_mm256_load_si256((const __m256i*)b), second(_mm_load_si128((const __m128i*)(b + 8)), x, y)};
+}
+FORCE_INLINE u32 hash(const Key& k) {
+  __m128i h = _mm_xor_si128(_mm256_castsi256_si128(k.lo), _mm256_extracti128_si256(k.hi, 1));
+  h = _mm_aesenc_si128(h, _mm256_extracti128_si256(k.lo, 1));
+  h = _mm_aesenc_si128(h, _mm256_castsi256_si128(k.hi));
+  h = _mm_aesenc_si128(h, h);
+  h = _mm_aesenc_si128(h, h);
+  return (u32)_mm_cvtsi128_si32(h);
+}
+FORCE_INLINE bool is_key(const u32* e, const Key& k) {
+  const __m256i a = _mm256_xor_si256(_mm256_load_si256((const __m256i*)e), k.lo);
+  const __m256i b = _mm256_xor_si256(_mm256_load_si256((const __m256i*)(e + 8)), k.hi);
+  // Not the two words that are the entry's own.
+  return _mm256_testz_si256(_mm256_or_si256(a, b), _mm256_or_si256(a, _mm256_set_epi64x(0, -1, -1, -1))) != 0;
+}
+FORCE_INLINE void put_key(u32* e, const Key& k) {   // the entry's own words become 0
+  _mm256_store_si256((__m256i*)e, k.lo);
+  _mm256_store_si256((__m256i*)(e + 8), k.hi);
+}
+#elif VEC_NEON
+typedef uint8x16x2_t Half;
+struct Key {
+  Half lo, hi;
+};
+// The same as bytes, for a lookup in two vectors: 0xFF gives 0.
+struct ByteShift { u8 stay[9][32], over[9][16]; };
+constexpr ByteShift make_byte_shift() {
+  ByteShift t{};
+  for (u32 k = 0; k <= 8; k++) {
+    for (u32 i = 0; i < 32; i++) t.stay[k][i] = i >= 4 * k ? (u8)(i - 4 * k) : 0xFF;
+    for (u32 i = 0; i < 16; i++) t.over[k][i] = 32 + i - 4 * k < 32 ? (u8)(32 + i - 4 * k) : 0xFF;
+  }
+  return t;
+}
+alignas(64) inline constexpr ByteShift BYTE_SHIFT = make_byte_shift();
+FORCE_INLINE uint8x16x2_t pick(const u32* src, u32 m) {
+  const uint8x16x2_t v = vld1q_u8_x2((const u8*)src);
+  const u8* o = COLLECT_BYTES.v[m];
+  return uint8x16x2_t{{vqtbl2q_u8(v, vld1q_u8(o)), vqtbl2q_u8(v, vld1q_u8(o + 16))}};
+}
+FORCE_INLINE uint8x16_t last(u32 x, u32 y) {
+  return vreinterpretq_u8_u64(vcombine_u64(vcreate_u64((u64)y << 32 | x), vcreate_u64(0)));
+}
+FORCE_INLINE Key near_key(u64 m, const u32* src, u32 x, u32 y) {
+  const u32 z = (u32)__builtin_ctzll(m);
+  m >>= z;
+  src += z;
+  Key r;
+  r.lo = pick(src, (u32)m & 255u);
+  r.hi.val[0] = vdupq_n_u8(0);
+  if (m >> 8) {
+    const u32 k = count(m & 255u);
+    const uint8x16x2_t up = pick(src + 8, (u32)(m >> 8));
+    const u8* s = BYTE_SHIFT.stay[k];
+    r.lo.val[0] = vorrq_u8(r.lo.val[0], vqtbl2q_u8(up, vld1q_u8(s)));
+    r.lo.val[1] = vorrq_u8(r.lo.val[1], vqtbl2q_u8(up, vld1q_u8(s + 16)));
+    r.hi.val[0] = vqtbl2q_u8(up, vld1q_u8(BYTE_SHIFT.over[k]));
+  }
+  r.hi.val[1] = last(x, y);
+  return r;
+}
+FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
+  alignas(16) u32 b[24] = {0};
+  const u32 k = collect(m, src, b);
+  for (u32 i = k; i < 12; i++) b[i] = 0;
+  Key r;
+  r.lo = vld1q_u8_x2((const u8*)b);
+  r.hi.val[0] = vld1q_u8((const u8*)(b + 8));
+  r.hi.val[1] = last(x, y);
+  return r;
+}
+FORCE_INLINE u32 hash(const Key& k) {
+  const uint8x16_t none = vdupq_n_u8(0);
+  uint8x16_t h = vaesmcq_u8(vaeseq_u8(k.lo.val[0], k.hi.val[1]));
+  h = vaesmcq_u8(vaeseq_u8(h, k.lo.val[1]));
+  h = vaesmcq_u8(vaeseq_u8(h, k.hi.val[0]));
+  h = vaesmcq_u8(vaeseq_u8(h, none));
+  return vgetq_lane_u32(vreinterpretq_u32_u8(h), 0);
+}
+FORCE_INLINE bool is_key(const u32* e, const Key& k) {
+  const u8* p = (const u8*)e;
+  const uint8x16_t x = vorrq_u8(vorrq_u8(veorq_u8(vld1q_u8(p), k.lo.val[0]), veorq_u8(vld1q_u8(p + 16), k.lo.val[1])),
+                                veorq_u8(vld1q_u8(p + 32), k.hi.val[0]));
+  const uint64x2_t y = vreinterpretq_u64_u8(x);
+  // Not the two words that are the entry's own.
+  const u64 z = load64(p + 48) ^ vgetq_lane_u64(vreinterpretq_u64_u8(k.hi.val[1]), 0);
+  return (vgetq_lane_u64(y, 0) | vgetq_lane_u64(y, 1) | z) == 0;
+}
+FORCE_INLINE void put_key(u32* e, const Key& k) {   // the entry's own words become 0
+  vst1q_u8_x2((u8*)e, k.lo);
+  vst1q_u8_x2((u8*)(e + 8), k.hi);
+}
+#else
+struct Half {
+  u64 q[4];
+};
+struct Key {
+  Half lo, hi;
+};
+FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
+  u32 b[16] = {0};
+  collect(m, src, b);
+  b[12] = x;
+  b[13] = y;
+  Key k;
+  memcpy(&k, b, 64);
+  return k;
+}
+FORCE_INLINE Key near_key(u64 m, const u32* src, u32 x, u32 y) { return far_key(m, src, x, y); }
+FORCE_INLINE u32 hash(const Key& k) {
+  u64 h = mum(k.lo.q[0] ^ k.hi.q[2] ^ 0x243F6A8885A308D3ull, k.lo.q[1] ^ 0x13198A2E03707344ull);
+  h ^= mum(k.lo.q[2] ^ 0xA4093822299F31D0ull, k.lo.q[3] ^ 0x082EFA98EC4E6C89ull);
+  if (k.hi.q[0] | k.hi.q[1]) h ^= mum(k.hi.q[0] ^ 0x452821E638D01377ull, k.hi.q[1] ^ 0xBE5466CF34E90C6Cull);
+  return (u32)((h * 0x9E3779B97F4A7C15ull) >> 32);
+}
+FORCE_INLINE bool is_key(const u32* e, const Key& k) {
+  u64 d = 0;
+  for (u32 i = 0; i < 4; i++) d |= load64(e + 2 * i) ^ k.lo.q[i];
+  for (u32 i = 0; i < 3; i++) d |= load64(e + 8 + 2 * i) ^ k.hi.q[i];   // not the two words that are the entry's own
+  return d == 0;
+}
+FORCE_INLINE void put_key(u32* e, const Key& k) { memcpy(e, &k, 64); }   // the entry's own words become 0
+#endif
+
+}  // namespace vec

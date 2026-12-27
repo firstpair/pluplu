@@ -134,7 +134,7 @@ bool may_read(u32 row, u32 i) {
 }  // namespace
 
 static u64 read_const_info(const Decl* d) {
-  u64 r = CI_KNOWN;
+  u64 r = CI_KNOWN | (may_be_native(d->name) ? CI_NATIVE : 0);
   // The arguments that the body of a definition does not mention.
   u64 unread = 0;
   u32 arity = 0;

@@ -74,19 +74,6 @@ static FORCE_INLINE u32 hfin(u64 h) {
 
 static const u32 LVC_BITS = 14;
 
-static FORCE_INLINE u64 mum(u64 a, u64 b) {
-  u128 r = (u128)a * b;
-  return (u64)r ^ (u64)(r >> 64);
-}
-
-// p: k words of 8 bytes
-static FORCE_INLINE u64 hash_words(u32 w, const u32* p, u32 k) {
-  u64 h = mum(load64(p) ^ 0x243F6A8885A308D3ull, (k > 1 ? load64(p + 2) : 0) ^ ((u64)w << 32) ^ 0x13198A2E03707344ull);
-  for (u32 i = 2; i < k; i += 2)
-    h = mum(load64(p + 2 * i) ^ h, (i + 1 < k ? load64(p + 2 * i + 2) : 0) ^ 0xA4093822299F31D0ull);
-  return h;
-}
-
 // How many words of 8 bytes follow the head of a value's record.
 u32 FK::words(V v) {
   const Val& n = at(v);
@@ -106,14 +93,14 @@ u32 FK::words(V v) {
 static void tab_init(Tier& T, u32 bits) {
   T.tab = (u32*)xmalloc(((size_t)1 << bits) * 4);
   memset((void*)T.tab, 0, ((size_t)1 << bits) * 4);
-  T.shift = 64 - bits;
+  T.shift = 32 - bits;
   T.mask = (u32)(((u64)1 << bits) - 1);
   T.count = 0;
   T.grow_at = (u32)(((u64)1 << bits) * 5 / 8);
 }
 
 void FK::grow_tab(Tier& T) {
-  u32 bits = 64 - T.shift;
+  u32 bits = 32 - T.shift;
   if (bits >= 30) fast_fail("table too large");
   full_caches();
   u32* old = T.tab;
@@ -123,7 +110,7 @@ void FK::grow_tab(Tier& T) {
   for (u64 j = 0; j <= cap; j++) {
     if (!old[j]) continue;
     const V v = old[j] & ID_MASK;
-    u32 i = (u32)(hash_words(at(v).w, &at(v).a, words(v)) >> T.shift);
+    u32 i = vec::hash_words(at(v).w, load64(&at(v).a), &at(v).a + 2, words(v)) >> T.shift;
     while (T.tab[i]) i = (i + 1) & T.mask;
     T.tab[i] = old[j];
   }
@@ -134,7 +121,7 @@ void FK::clear_tier(Tier& T) {
   // One declaration may have made it large: give the memory back.
   if (T.used() > (1u << 23)) renew_pages(mem + (size_t)T.first * 8, (size_t)T.used() * 8);
   T.n = T.first;
-  if (64 - T.shift > T.base_bits + 1) {
+  if (32 - T.shift > T.base_bits + 1) {
     free(T.tab);
     tab_init(T, T.base_bits);
     return;
@@ -143,48 +130,59 @@ void FK::clear_tier(Tier& T) {
   T.count = 0;
 }
 
-NOINLINE V FK::add_value(Tier& T, u32 slot, u32 hbits, u32 w, const u32* p, u32 k) {
-  if (UNLIKELY(T.n + 3 + k > T.lim)) fast_fail("too many values");
+// Two words after the first are copied whether there are so many or not: the
+// next record overwrites them.
+NOINLINE V FK::add_value(Tier& T, u32 slot, u32 hbits, u32 w, u64 first, const u32* p, u32 k) {
+  if (UNLIKELY(T.n + 6 + k > T.lim)) fast_fail("too many values");
   const V id = T.n;
   T.n = id + 3 + k;
-  char* r = mem + (size_t)id * 8;
-  const u64 w0 = w, none = 0;
-  memcpy(r, &w0, 8);
-  memcpy(r + 8, &none, 8);
-  memcpy(r + 16, &none, 8);
-  for (u32 i = 0; i < k; i++) {
-    u64 x = load64(p + 2 * i);
-    memcpy(r + 24 + 8 * (size_t)i, &x, 8);
+  u64* r = (u64*)(mem + (size_t)id * 8);
+  r[0] = w;
+  r[1] = 0;
+  r[2] = 0;
+  r[3] = first;
+  if (k > 1) {
+    r[4] = load64(p);
+    r[5] = load64(p + 2);
+    for (u32 i = 3; i < k; i++) r[3 + i] = load64(p + 2 * i - 2);
   }
   T.tab[slot] = id | hbits;
   if (UNLIKELY(++T.count > T.grow_at)) grow_tab(T);
   return id;
 }
 
-V FK::intern(u32 w, const u32* p, u32 k, u32 open) {
-  Tier& T = tier[(open & OPEN) != 0];
-  const u64 h = hash_words(w, p, k);
-  const u32 hbits = (u32)h << ID_BITS;
-  u32 i = (u32)(h >> T.shift);
+V FK::intern(u32 w, u64 first, const u32* p, u32 k, u64 open) {
+  Tier& T = tier[(((u32)open | (u32)(open >> 32)) & OPEN) != 0];
+  const u32 h = vec::hash_words(w, first, p, k);
+  const u32 hbits = h << ID_BITS;
+  u32 i = h >> T.shift;
   for (;;) {
     const u32 s = T.tab[i];
     if (!s) break;
     if (((s ^ hbits) >> ID_BITS) == 0) {
       const V id = s & ID_MASK;
       const char* r = mem + (size_t)id * 8;
-      if (load32(r) == w) {
-        u32 j = 0;
-        while (j < k && load64(r + 24 + 8 * (size_t)j) == load64(p + 2 * j)) j++;
+      if (load32(r) == w && load64(r + 24) == first) {
+        u32 j = 1;
+        while (j < k && load64(r + 24 + 8 * (size_t)j) == load64(p + 2 * j - 2)) j++;
         if (j == k) return id;
       }
     }
     i = (i + 1) & T.mask;
   }
-  return add_value(T, i, hbits, w, p, k);
+  return add_value(T, i, hbits, w, first, p, k);
 }
 
 // Which native function a constant is, of those that this export's prelude has
 // been seen to define as Lean does.
+bool may_be_native(u32 name) {
+  const u32 fs[] = {WK.Nat_add, WK.Nat_sub, WK.Nat_mul, WK.Nat_pow, WK.Nat_gcd, WK.Nat_mod, WK.Nat_div,
+                    WK.Nat_beq, WK.Nat_ble, WK.Nat_land, WK.Nat_lor, WK.Nat_xor, WK.Nat_shiftLeft,
+                    WK.Nat_shiftRight, WK.Nat_succ, WK.ByteArray_size, WK.ByteArray_getAsNat};
+  for (u32 f : fs)
+    if (f == name) return true;
+  return false;
+}
 static u32 native_op(u32 name) {
   const u32 fs[] = {WK.Nat_add, WK.Nat_sub, WK.Nat_mul, WK.Nat_pow, WK.Nat_gcd, WK.Nat_mod, WK.Nat_div,
                     WK.Nat_beq, WK.Nat_ble, WK.Nat_land, WK.Nat_lor, WK.Nat_xor, WK.Nat_shiftLeft,
@@ -208,11 +206,12 @@ V FK::mk_const(u32 name, u32 list) {
     else if (d->kind == DK_REC || d->kind == DK_QUOT) f = VF_CORE;
     else if (d->kind == DK_INDUCT) f = VF_FORMER;
   }
-  if (list == 0)
+  const u64 ci = d ? const_info(d) : CI_KNOWN | CI_NATIVE;
+  if (UNLIKELY(ci & CI_NATIVE) && list == 0)
     if (u32 op = native_op(name)) f |= VF_NAT | op << VSUB_SHIFT;
-  const u64 ci = d ? const_info(d) : CI_KNOWN;
-  alignas(8) u32 p[4] = {name, list, (u32)ci, (u32)(ci >> 32)};
-  V v = intern(V_CONST | f, p, 2, 0);
+  u32 p[2 + SPARE];
+  memcpy(p, &ci, 8);
+  V v = intern(V_CONST | f, two(name, list), p, 2, 0);
   if (d) at(v).decl = (u32)(d - G.decls) + 1;
   return v;
 }
@@ -231,13 +230,24 @@ V FK::mk_app(V h, const V* as, u32 n) {
     h = at(h).a;
   }
   const u64 total = (u64)hn + n;
-  alignas(8) u32 small[APP_INLINE + 2];
+  const u32 word = V_APP | (at(h).w & VF_HEAD) | (u32)total << VSUB_SHIFT;
+  if (LIKELY(total == n && n <= APP_INLINE)) {
+    // Two arguments to a word, the first with the head.
+    u64 q[(APP_INLINE + SPARE) / 2 + 1];
+    const u64 first = two(h, as[0]);
+    u64 o = first;
+    const u32 full = (n - 1) / 2;
+    for (u32 j = 0; j < full; j++) o |= q[j] = load64(as + 2 * j + 1);
+    if (!(n & 1)) o |= q[full] = as[n - 1];
+    return intern(word, first, (const u32*)q, (n + 2) / 2, o);
+  }
+  alignas(8) u32 small[APP_INLINE + 2 + SPARE];
   u32* p = small;
   V* const save = fsp;
   if (UNLIKELY(total > APP_INLINE)) {
     if (total > VSUB_MAX) fast_fail("too many arguments");
-    need_cells(total + 3);
-    fsp -= total + 3;
+    need_cells(total + 3 + SPARE);
+    fsp -= total + 3 + SPARE;
     p = (u32*)(((uintptr_t)fsp + 7) & ~(uintptr_t)7);
   }
   u32 o = h, k = 0;
@@ -245,7 +255,7 @@ V FK::mk_app(V h, const V* as, u32 n) {
   for (u32 i = 0; i < n; i++) o |= p[k++] = as[i];
   for (u32 i = 0; i < hn; i++) o |= p[k++] = hs[i];
   p[k] = 0;
-  V r = intern(V_APP | (at(h).w & VF_HEAD) | (u32)total << VSUB_SHIFT, p, (k + 1) / 2, o);
+  V r = intern(word, load64(p), p + 2, (k + 1) / 2, o);
   fsp = save;
   return r;
 }
@@ -264,27 +274,27 @@ V FK::mk_app_fwd(V h, const V* as, u32 n) {
 V FK::mk_closure(u32 t, u32 row, const V* top, u64 cx) {
   const u32 head_word = closure_word(t, row, cx);
   const u64 m = reads(row);
-  alignas(8) u32 small[66];
+  alignas(8) u32 small[64 + 2 * SPARE];
   if (LIKELY(!(m >> 63))) {
     small[0] = first_copy(row);
-    u32 k = 1 + gather(m, top, small + 1);
+    u32 k = 1 + vec::collect(m, top, small + 1);
     small[k] = 0;
     u32 o = 0;
     for (u32 i = 1; i < k; i++) o |= small[i];
-    return intern(head_word, small, (k + 1) / 2, o);
+    return intern(head_word, two(small[0], small[1]), small + 2, (k + 1) / 2, o);
   }
   const u32* far = far_reads(row);
-  need_cells((u64)far[0] + 68);
+  need_cells((u64)far[0] + 68 + SPARE);
   V* const save = fsp;
-  fsp -= far[0] + 68;
+  fsp -= far[0] + 68 + SPARE;
   u32* p = (u32*)(((uintptr_t)fsp + 7) & ~(uintptr_t)7);
   p[0] = row;   // rows that read this far have no copies
-  u32 k = 1 + gather(m & ~(1ull << 63), top, p + 1);
+  u32 k = 1 + vec::collect(m & ~(1ull << 63), top, p + 1);
   for (u32 i = 1; i <= far[0]; i++) p[k++] = top[far[i]];
   p[k] = 0;
   u32 o = 0;
   for (u32 i = 1; i < k; i++) o |= p[i];
-  V r = intern(head_word, p, (k + 1) / 2, o);
+  V r = intern(head_word, load64(p), p + 2, (k + 1) / 2, o);
   fsp = save;
   return r;
 }
@@ -544,12 +554,13 @@ V* FK::open_frame(V v, u32 more, u64* cx) {
     far = far_reads(row);
     width = far[far[0]] + 1;
   }
-  need_cells((u64)width + more);
-  V* t = fsp - width;
+  need_cells((u64)width + SPARE + more);
+  V* t = fsp - ((width + 7) & ~7u);
+  c += vec::spread(m, c, t);
 #ifdef PLU_DEBUG
-  for (u32 i = 0; i < width; i++) t[i] = PH;
+  for (u32 i = 0; i < width; i++)
+    if (i >= 63 || !((m >> i) & 1u)) t[i] = PH;
 #endif
-  for (; m; m &= m - 1) t[__builtin_ctzll(m)] = *c++;
   if (UNLIKELY(far != nullptr))
     for (u32 i = 1; i <= far[0]; i++) t[far[i]] = *c++;
   fsp = t - more;
@@ -565,10 +576,7 @@ V* FK::open_frame(V v, u32 more, u64* cx) {
 NOINLINE V FK::eval_closed_miss(u32 row, u32 sub) {
   const u64 before = left_out;
   V v = eval_miss(row, nullptr, sub);
-  C0& s = c0[slot0(row, sub, c0_bits)];
-  s.row = row;
-  s.sub = sub;
-  s.val = v | mark<VALUE>(before);
+  shut_take(row, sub).val = v | mark<VALUE>(before);
   return v;
 }
 
@@ -604,23 +612,35 @@ V FK::eval_miss(u32 row, const V* top, u64 cx) {
 }
 
 V FK::eval_app(u32 row, const V* top, u64 cx) {
-  alignas(8) u32 p[APP_INLINE + 2];
-  u32 n = 0, o = 0;
+  // Two to a word, as the record has them: the head, which is found last, with
+  // the last argument, then the others from the back.
+  u64 q[(APP_INLINE + SPARE) / 2 + 1];
+  u64 o = 0, half = 0;
+  u32 n = 0, fn;
   const Row* x = &G.nodes[row];
-  u32 fn;
-  do {
-    if (UNLIKELY(n == APP_INLINE)) return eval_app_long(row, top, cx);
-    const V a = eval(x->b, top, cx);
-    p[++n] = a;
+  for (;;) {
+    const u64 a = eval(x->b, top, cx);
+    q[n >> 1] = half | a << 32;
     o |= a;
+    n++;
     fn = x->a;
     x = &G.nodes[fn];
-  } while ((x->w & 15u) == T_APP);
+    if ((x->w & 15u) != T_APP) break;
+    half = eval(x->b, top, cx);
+    o |= half;
+    n++;
+    fn = x->a;
+    x = &G.nodes[fn];
+    if ((x->w & 15u) != T_APP) {
+      q[n >> 1] = half;
+      break;
+    }
+    if (UNLIKELY(n >= APP_INLINE)) return eval_app_long(row, top, cx);
+  }
   const V h = eval(fn, top, cx);
-  if (UNLIKELY(tag(h) == V_APP || tag(h) == V_LAM)) return mk_app(h, p + 1, n);
-  p[0] = h;
-  p[n + 1] = 0;
-  return intern(V_APP | (at(h).w & VF_HEAD) | n << VSUB_SHIFT, p, (n + 2) / 2, o | h);
+  if (UNLIKELY(tag(h) == V_APP || tag(h) == V_LAM)) return mk_app(h, (const V*)q + 1, n);
+  q[0] |= h;
+  return intern(V_APP | (at(h).w & VF_HEAD) | n << VSUB_SHIFT, q[0], (const u32*)(q + 1), (n + 2) / 2, o | h);
 }
 
 NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
@@ -702,7 +722,7 @@ void FK::init() {
   stack_limit = g_stack_limit;
   names.arena = &arena;
   L.init(&names);
-  mem = (char*)reserve_pages(((size_t)1 << ID_BITS) * 8);
+  mem = (char*)reserve_pages(((size_t)1 << ID_BITS) * 8 + 64);
   tier[0].first = 8;            // below: "none" and the placeholder
   tier[0].lim = OPEN;
   tier[1].first = OPEN;
@@ -720,7 +740,7 @@ void FK::init() {
   at(PH).w = V_PH;
   const size_t cells = (size_t)1 << 26;
   fbase = (V*)reserve_pages(cells * sizeof(V));
-  fend = fbase + cells;
+  fend = fbase + cells - 2 * SPARE;
   fsp = fend;
   lt.init(1u << 12);
   subt.init(1u << 12);
@@ -735,23 +755,20 @@ void FK::init() {
   }
   // testing: small caches forget more, which must not change any answer
   if (const char* s = getenv("PLU_EVC")) {
-    unsigned x, y, z;
-    int k = sscanf(s, "%u,%u,%u", &x, &y, &z);
-    if (k == 1) y = z = x;
-    if (k == 1 || k == 3) {
-      c0_full = x < 1 ? 1 : x > 24 ? 24 : x;
-      c6_full = y < 1 ? 1 : y > 24 ? 24 : y;
-      c14_full = z < 1 ? 1 : z > 24 ? 24 : z;
+    unsigned x, y;
+    int k = sscanf(s, "%u,%u", &x, &y);
+    if (k == 1) y = x;
+    if (k >= 1) {
+      shut_full = x < 1 ? 1 : x > 24 ? 24 : x;
+      loose_full = y < 1 ? 1 : y > 24 ? 24 : y;
     }
   }
-  c0 = (C0*)xmalloc(sizeof(C0) << c0_full);
-  t0 = (C0*)xmalloc(sizeof(C0) << c0_full);
-  c6 = (C6*)reserve_pages(sizeof(C6) << c6_full);
-  c14 = (C14*)reserve_pages(sizeof(C14) << c14_full);
+  shut = (Shut*)reserve_pages(sizeof(Shut) << shut_full);
+  loose = (Loose*)reserve_pages(sizeof(Loose) << loose_full);
   lvc = (LvSlot*)xmalloc(sizeof(LvSlot) << LVC_BITS);
-  c0_bits = c0_full < k ? c0_full : k;
-  c6_bits = c6_full < k ? c6_full : k;
-  c14_bits = c14_full < k - 2 ? c14_full : k - 2;
+  shut_bits = shut_full < k ? shut_full : k;
+  loose_bits = loose_full < k ? loose_full : k;
+  loose_shift = 32 - loose_bits;
   lvc_mask = (1u << (LVC_BITS < k ? LVC_BITS : k)) - 1;
   closed_limit = 3u << 20;      // 24 MB
   open_limit = 3u << 18;        // 6 MB
@@ -778,21 +795,19 @@ void FK::init() {
 // values has to grow. Their memory is there from the start, since a lookup may
 // be going on: it writes its result to the old place, where nobody finds it.
 void FK::full_caches() {
-  if (c0_bits == c0_full && c6_bits == c6_full && c14_bits == c14_full) return;
-  c0_bits = c0_full;
-  c6_bits = c6_full;
-  c14_bits = c14_full;
+  if (shut_bits == shut_full && loose_bits == loose_full) return;
+  shut_bits = shut_full;
+  loose_bits = loose_full;
+  loose_shift = 32 - loose_bits;
   lvc_mask = (1u << LVC_BITS) - 1;
   clear_open_caches();
   clear_closed_caches();
 }
 void FK::clear_open_caches() {
-  memset((void*)c6, 0xFF, sizeof(C6) << c6_bits);
-  memset((void*)c14, 0xFF, sizeof(C14) << c14_bits);
+  memset((void*)loose, 0xFF, sizeof(Loose) << loose_bits);
 }
 void FK::clear_closed_caches() {
-  memset((void*)c0, 0xFF, sizeof(C0) << c0_bits);
-  memset((void*)t0, 0xFF, sizeof(C0) << c0_bits);
+  memset((void*)shut, 0xFF, sizeof(Shut) << shut_bits);
   memset((void*)lvc, 0, ((size_t)lvc_mask + 1) * sizeof(LvSlot));
 }
 

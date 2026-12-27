@@ -275,7 +275,7 @@ V FK::type_of_miss(V v) {
     case V_NAT: case V_STR: case V_BYTES: r = infer_lit(v); break;
     case V_APP: r = type_of_app(v); break;
     case V_PROJ: r = proj_type(type_of(at(v).b), at(v).a, field(v), [&] { return at(v).b; }); break;
-    case V_LAM: r = intern((w & ~15u) | V_PILAM, &at(v).a, words(v), v); break;
+    case V_LAM: r = intern((w & ~15u) | V_PILAM, load64(&at(v).a), &at(v).a + 2, words(v), v); break;
     case V_PI: {
       V* const save = fsp;
       u64 cx;
@@ -303,15 +303,13 @@ V FK::type_of_miss(V v) {
 // Types of rows.
 
 template <bool CHK> V FK::type_closed(u32 row, u32 sub) {
-  C0& s = t0[slot0(row, sub, c0_bits)];
-  if (LIKELY(s.row == row && s.sub == sub) && (!CHK || !(s.val & UNCHECKED))) {
-    st.hits++;
-    return s.val & ID_MASK;
+  const Shut& s = shut_place(row, sub);
+  if (LIKELY(s.row == row && s.sub == sub && s.typ) && (!CHK || !(s.typ & UNCHECKED))) {
+    count_hit();
+    return s.typ & ID_MASK;
   }
   V r = type_miss<CHK>(row, nullptr, sub);
-  s.row = row;
-  s.sub = sub;
-  s.val = CHK ? r : r | UNCHECKED;
+  shut_take(row, sub).typ = CHK ? r : r | UNCHECKED;
   return r;
 }
 
@@ -455,7 +453,7 @@ V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 d
         const bool all = left_out == before;
         const u32 ty = at(x).ty;
         if ((ty & TY_CHECKED) && all) {
-          st.hits++;
+          count_hit();
           A = ty & ID_MASK;
           break;
         }

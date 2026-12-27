@@ -39,6 +39,7 @@
 #include "wk.h"
 #include "prelude.h"
 #include "probe.h"
+#include "vec.h"
 
 typedef u32 V;      // a value: where its record begins, in units of 8 bytes; 0 is none
 
@@ -74,6 +75,9 @@ static const u32 ID_BITS = 27;
 static const u32 ID_MASK = (1u << ID_BITS) - 1;
 static const V OPEN = 1u << (ID_BITS - 1);   // the bit of the ids of values that mention a local
 static const V PH = 4;                       // the placeholder's id
+// Values are collected and copied by the eight: so many cells behind a frame or
+// a run of arguments can be read.
+static const u32 SPARE = 8;
 // With a value's type goes what else is known about it: that the term it is
 // has been checked; whether it is a proof; whether, being a type, it is a
 // proposition.
@@ -114,10 +118,12 @@ static const u64 CI_PROOF = 1ull << 56;               // applications are proofs
 static const u64 CI_DATA = 1ull << 57;                // applications are no proofs
 static const u64 CI_PROP = 1ull << 58;                // applications that are types are propositions
 static const u64 CI_TYPE = 1ull << 59;                // applications that are types are no propositions
+static const u64 CI_NATIVE = 1ull << 60;              // without universe levels it may be a native function
 static const u64 CI_KNOWN = 1ull << 63;
 u64 const_info(const Decl* d);
 // The same of a type as the file wrote it: 1 if it is a proposition, 0 if not, 2 if that does not show.
 int row_is_prop(u32 row);
+bool may_be_native(u32 name);
 
 // Thrown when the fast kernel gives a declaration up.
 struct Fallback {
@@ -212,20 +218,19 @@ struct FK {
   Vec<const BN*> bigs;
   Vec<const Str*> strs;
   HTab bigt, strt;
-  // ---- caches: a row and the values that it reads -> its value or its type.
-  // One place for each key, the last one stays. In a row's place TYPE_ROW is
-  // set for types, in the type's UNCHECKED if the row has only been typed, in
-  // the value's PART if it does not show all of the row (see left_out).
-  static const u32 TYPE_ROW = 1u << 31, UNCHECKED = 1u << 31, PART = 1u << 31;
-  struct C0 { u32 row, sub, val; };                        // rows without loose variables
-  struct alignas(32) C6 { u64 q[3]; u32 row, val; };       // up to five values and the substitution
-  struct alignas(64) C14 { u64 q[7]; u32 row, val; };      // up to thirteen and the same; more: V_RUN
-  C0* c0 = nullptr;
-  C0* t0 = nullptr;           // the same for types
-  C6* c6 = nullptr;
-  C14* c14 = nullptr;
-  u32 c0_bits = 15, c6_bits = 14, c14_bits = 12;           // the sizes in use, and the full ones
-  u32 c0_full = 15, c6_full = 14, c14_full = 12;
+  // ---- caches: a row and the values that it reads -> its value and its type,
+  // each 0 if not known. One place for each key, the last one stays. With the
+  // type goes UNCHECKED if the row has only been typed, with the value PART if
+  // it does not show all of the row (see left_out).
+  static const u32 UNCHECKED = 1u << 31, PART = 1u << 31;
+  struct Shut { u32 row, sub, val, typ; };                 // rows without loose variables
+  struct alignas(64) Loose { u32 key[14], val, typ; };     // up to twelve values, first copy, substitution;
+  static const u32 KEY_VALUES = 12;                        // rows that read more: V_RUN
+  Shut* shut = nullptr;
+  Loose* loose = nullptr;
+  u32 loose_shift = 18;                                    // 32 - loose_bits
+  u32 shut_bits = 15, loose_bits = 14;                     // the sizes in use, and the full ones
+  u32 shut_full = 15, loose_full = 14;
   // ---- which variables a row reads, where its own word does not say
   struct RdSlot { u64 m; u32 row, far; };
   RdSlot* rds = nullptr;
@@ -300,25 +305,30 @@ struct FK {
     return known;
   }
 
-  // The value with this first word and k words of 8 bytes at p. `open` has the
-  // bit OPEN if a part is open.
-  V intern(u32 w, const u32* p, u32 k, u32 open);
-  V intern1(u32 w, u32 a, u32 b, u32 open) {
-    alignas(8) u32 p[2] = {a, b};
-    return intern(w, p, 1, open);
-  }
-  V add_value(Tier& T, u32 slot, u32 hbits, u32 w, const u32* p, u32 k);
+  // The value with the first word w whose record goes on with k words of 8
+  // bytes: `first`, then those at p, behind which SPARE cells can be read.
+  // `open` has the bit OPEN, in either half, if a part is open.
+  V intern(u32 w, u64 first, const u32* p, u32 k, u64 open);
+  static FORCE_INLINE u64 two(u32 a, u32 b) { return (u64)b << 32 | a; }
+  V intern1(u32 w, u32 a, u32 b, u32 open) { return intern(w, two(a, b), nullptr, 1, open); }
+  V add_value(Tier& T, u32 slot, u32 hbits, u32 w, u64 first, const u32* p, u32 k);
   u32 words(V v);
   void grow_tab(Tier& T);
   void clear_tier(Tier& T);
   // Levels come in Lean's normal form, so that most that are equal are the same.
   V mk_sort(Lv l) { return intern1(V_SORT, L.normalize(l), 0, 0); }
   V mk_const(u32 name, u32 list);
-  V mk_app(V h, const V* as, u32 n);       // as: the arguments, last first
+  V mk_app(V h, const V* as, u32 n);       // as: the arguments, last first, and SPARE cells that may be read
   V mk_app_fwd(V h, const V* as, u32 n);   // first first
-  V mk_app1(V h, V a) { return mk_app(h, &a, 1); }
+  V mk_app1(V h, V a) {
+    V as[1 + SPARE];
+    as[0] = a;
+    return mk_app(h, as, 1);
+  }
   V mk_app2(V h, V a, V b) {
-    V as[2] = {b, a};
+    V as[2 + SPARE];
+    as[0] = b;
+    as[1] = a;
     return mk_app(h, as, 2);
   }
   // The first word of a closure: t is V_LAM, V_PI, V_PILAM or V_RUN.
@@ -416,13 +426,19 @@ struct FK {
     if (w < (1u << SUP_SHIFT)) return eval_closed(row, (w & F_LPARAM) ? (u32)cx : 0);
     return eval_open(row, top, cx);
   }
-  FORCE_INLINE static u32 slot0(u32 row, u32 sub, u32 bits) {
-    return (u32)((((u64)row << 32 | sub) * 0x9E3779B97F4A7C15ull) >> (64 - bits));
+  FORCE_INLINE Shut& shut_place(u32 row, u32 sub) const {
+    return shut[(u32)((((u64)row << 32 | sub) * 0x9E3779B97F4A7C15ull) >> (64 - shut_bits))];
+  }
+  // The place, made this key's own.
+  FORCE_INLINE Shut& shut_take(u32 row, u32 sub) const {
+    Shut& s = shut_place(row, sub);
+    if (s.row != row || s.sub != sub) s = Shut{row, sub, 0, 0};
+    return s;
   }
   FORCE_INLINE V eval_closed(u32 row, u32 sub) {
-    const C0& s = c0[slot0(row, sub, c0_bits)];
-    if (LIKELY(s.row == row && s.sub == sub)) {
-      st.hits++;
+    const Shut& s = shut_place(row, sub);
+    if (LIKELY(s.row == row && s.sub == sub && s.val)) {
+      count_hit();
       left_out += s.val >> 31;
       return s.val & ID_MASK;
     }
@@ -445,7 +461,14 @@ struct FK {
 
   enum Kind { VALUE, TYPE, TYPE_CHECKED };
   template <Kind K> V cached(u32 row, const V* top, u64 cx);
-  template <Kind K> V cached_more(u32 row, const V* top, u64 cx);
+  template <Kind K> V cached_miss(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi);
+  template <Kind K> V cached_far(u32 row, const V* top, u64 cx);
+  template <Kind K> V cached_run(u32 row, const V* top, u64 cx);
+  FORCE_INLINE void count_hit() {
+#ifdef PLU_COUNT
+    st.hits++;
+#endif
+  }
   template <Kind K> V miss(u32 row, const V* top, u64 cx);
   // What a cache has to say about a result, given left_out from before.
   template <Kind K> FORCE_INLINE u32 mark(u64 before) const {
@@ -623,106 +646,61 @@ template <> V FK::miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx);
 extern template V FK::type_closed<false>(u32 row, u32 sub);
 extern template V FK::type_open<false>(u32 row, const V* top, u64 cx);
 
-// The values at the set bits of m, in order; returns how many.
-static FORCE_INLINE u32 gather(u64 m, const V* top, u32* p) {
-  u32 k = 0;
-  for (; m; m &= m - 1) p[k++] = top[__builtin_ctzll(m)];
-  return k;
+// What a row that is no function and reads variables is worth in this frame.
+// Most often the cache knows, and that way needs no stack.
+template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
+  const Row& n = G.nodes[row];
+  const u32 m = node_sup(n.w);
+  // At least one bit is set, unless the row reads further than its word shows.
+  if (UNLIKELY(vec::count(m) > KEY_VALUES || (m & SUP_OVF) || !vec::near(m))) return cached_far<K>(row, top, cx);
+  const vec::Key key = vec::near_key(m, top, n.w & F_COPY ? n.rep : row, n.w & F_LPARAM ? (u32)cx : 0);
+  Loose* const e = &loose[vec::hash(key) >> loose_shift];
+  if (LIKELY(vec::is_key(e->key, key))) {
+    const u32 had = K == VALUE ? e->val : e->typ;
+    if (LIKELY(had != 0) && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
+      count_hit();
+      if (K == VALUE) left_out += had >> 31;
+      return had & ID_MASK;
+    }
+  }
+  return cached_miss<K>(row, top, cx, e, key.lo, key.hi);
 }
 
-// What a row that is no function and reads variables is worth in this frame.
-template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
-  const u32 w = G.nodes[row].w;
-  const u32 m = node_sup(w);
-  if (UNLIKELY(m & SUP_OVF)) return cached_more<K>(row, top, cx);
-  // Up to six values, two to a word.
-  u64 q0, q1 = 0, q2 = 0;
-  u32 r = m;
-#define NEXT_VALUE() ((u64)top[__builtin_ctz(r)])
-#define DROP() (r &= r - 1)
-  const u64 lv = (w & F_LPARAM) ? (u32)cx : 0;
-  u32 left = 0;        // set when there are more than fit
-  q0 = NEXT_VALUE();
-  DROP();
-  if (r) {
-    q0 |= NEXT_VALUE() << 32;
-    DROP();
-    if (r) {
-      q1 = NEXT_VALUE();
-      DROP();
-      if (r) {
-        q1 |= NEXT_VALUE() << 32;
-        DROP();
-        if (r) {
-          q2 = NEXT_VALUE();
-          DROP();
-          left = r;
-        }
-      }
-    }
-  }
-#undef NEXT_VALUE
-#undef DROP
-  if (UNLIKELY(left)) return cached_more<K>(row, top, cx);
-  // At most five values: the sixth place is the substitution's.
-  q2 |= lv << 32;
-  const u32 cls = w & F_COPY ? G.nodes[row].rep : row;
-  const u32 key = K == VALUE ? cls : cls | TYPE_ROW;
-  const u64 h = (q0 ^ ((u64)key * 0xD6E8FEB86659FD93ull)) * 0x9E3779B97F4A7C15ull + q1 * 0xC2B2AE3D27D4EB4Full +
-                q2 * 0x165667B19E3779F9ull;
-  C6* s = &c6[h >> (64 - c6_bits)];
-  if (s->row == key && s->q[0] == q0 && s->q[1] == q1 && s->q[2] == q2) {
-    if (K != TYPE_CHECKED || !(s->val & UNCHECKED)) {
-      st.hits++;
-      if (K == VALUE) left_out += s->val >> 31;
-      return s->val & ID_MASK;
-    }
-  }
+template <FK::Kind K> NOINLINE V FK::cached_miss(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi) {
   const u64 before = left_out;
-  V v = miss<K>(row, top, cx);
-  s->q[0] = q0;
-  s->q[1] = q1;
-  s->q[2] = q2;
-  s->row = key;
-  s->val = v | mark<K>(before);
+  const V v = miss<K>(row, top, cx);
+  const vec::Key key{lo, hi};
+  if (!vec::is_key(e->key, key)) vec::put_key(e->key, key);   // both not known
+  (K == VALUE ? e->val : e->typ) = v | mark<K>(before);
   return v;
 }
 
-// The same for rows that read more: up to thirteen values in one table, beyond
-// that a record in the store that holds what is known.
-template <FK::Kind K> NOINLINE V FK::cached_more(u32 row, const V* top, u64 cx) {
-  const u32 w = G.nodes[row].w;
+// The same for rows whose variables lie far apart, or are many, or are none: a
+// row with very many binders may not show that it is closed.
+template <FK::Kind K> NOINLINE V FK::cached_far(u32 row, const V* top, u64 cx) {
+  const Row& n = G.nodes[row];
   const u64 m = reads(row);
-  if (LIKELY(!(m >> 63) && __builtin_popcountll(m) <= 13)) {
-    alignas(8) u32 p[14] = {0};
-    gather(m, top, p);
-    if (w & F_LPARAM) p[13] = (u32)cx;
-    u64 q[7];
-    memcpy(q, p, sizeof q);
-    const u32 key = K == VALUE ? first_copy(row) : first_copy(row) | TYPE_ROW;
-    const u64 h = (q[0] ^ ((u64)key * 0xD6E8FEB86659FD93ull)) * 0x9E3779B97F4A7C15ull +
-                  q[1] * 0xC2B2AE3D27D4EB4Full + q[2] * 0x165667B19E3779F9ull + q[3] * 0x85EBCA77C2B2AE63ull +
-                  q[4] * 0x27D4EB2F165667C5ull + q[5] * 0xFF51AFD7ED558CCDull + q[6] * 0xC4CEB9FE1A85EC53ull;
-    C14* s = &c14[h >> (64 - c14_bits)];
-    if (s->row == key && memcmp(s->q, q, sizeof q) == 0) {
-      if (K != TYPE_CHECKED || !(s->val & UNCHECKED)) {
-        st.hits++;
-        if (K == VALUE) left_out += s->val >> 31;
-        return s->val & ID_MASK;
-      }
+  if (UNLIKELY(vec::count(m) - 1 >= KEY_VALUES || m >> 63)) return cached_run<K>(row, top, cx);
+  const vec::Key key = vec::far_key(m, top, n.w & F_COPY ? n.rep : row, n.w & F_LPARAM ? (u32)cx : 0);
+  Loose* const e = &loose[vec::hash(key) >> loose_shift];
+  if (vec::is_key(e->key, key)) {
+    const u32 had = K == VALUE ? e->val : e->typ;
+    if (LIKELY(had != 0) && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
+      count_hit();
+      if (K == VALUE) left_out += had >> 31;
+      return had & ID_MASK;
     }
-    const u64 before = left_out;
-    V v = miss<K>(row, top, cx);
-    memcpy(s->q, q, sizeof q);
-    s->row = key;
-    s->val = v | mark<K>(before);
-    return v;
   }
+  return cached_miss<K>(row, top, cx, e, key.lo, key.hi);
+}
+
+// The same for rows that read more: a record in the store holds what is known.
+template <FK::Kind K> NOINLINE V FK::cached_run(u32 row, const V* top, u64 cx) {
   const V r = mk_closure(V_RUN, row, top, cx);
   // The marks are the same as in these caches.
   const u32 had = K == VALUE ? at(r).core : at(r).ty;
   if (had && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
-    st.hits++;
+    count_hit();
     if (K == VALUE) left_out += had >> 31;
     return had & ID_MASK;
   }
