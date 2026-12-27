@@ -223,11 +223,13 @@ ListTable g_lists;
 
 FORCE_INLINE u32 row_word(u32 id) { return __atomic_load_n(&G.nodes[id].w, __ATOMIC_ACQUIRE); }
 
-// The class of a part whose word is w. All variables are one class.
+// The class of a part whose word is w. All variables are one class. There are
+// no branches: which it is cannot be foretold.
 const u32 VARIABLE = NONE;
 FORCE_INLINE u32 class_of(u32 id, u32 w) {
-  if ((w & 15u) == T_BVAR) return VARIABLE;
-  return w & F_COPY ? get_field(G.nodes[id].rep) : id;
+  static_assert(T_BVAR == 0 && VARIABLE == ~0u);
+  const u32 variable = (u32)((i32)((w & 15u) - 1) >> 31);
+  return (id ^ if_flag(w, F_COPY, id ^ get_field(G.nodes[id].rep))) | variable;
 }
 FORCE_INLINE bool is_class(u32 id, u32 cls) { return class_of(id, row_word(id)) == cls; }
 FORCE_INLINE u64 mask_of(u32 id, u32 w) {
@@ -684,6 +686,8 @@ struct Worker {
 
   // ---- the fast path --------------------------------------------------------
   bool fast_line(const u8*& pp);
+  bool fast_ids(const u8*& p, u32& n);
+  bool fast_decl(const u8*& pp);
 #if VEC_TEXT
   Between between;
   u32 app_lines(const u8*& q, const u8* limit, u32 most);
@@ -1966,6 +1970,20 @@ FORCE_INLINE bool Worker::fast_line(const u8*& pp) {
     SKIP("{\"in\":");
     u32 in;
     if (!fast_num(p, in)) return false;
+    if (EQ16(p, ",\"num\":{\"i\":")) {
+      SKIP(",\"num\":{\"i\":");
+      const u8* s = p;
+      while ((u32)*p - '0' <= 9) p++;
+      const size_t n = (size_t)(p - s);
+      if (n == 0 || (n > 1 && *s == '0')) return false;
+      if (!EQ8(p, ",\"pre\":")) return false;
+      SKIP(",\"pre\":");
+      if (!fast_num(p, a)) return false;
+      END_ROW2();
+      put_name_num(in, a, s, n);
+      pp = p;
+      return true;
+    }
     if (!EQ16(p, ",\"str\":{\"pre\":")) return false;
     SKIP(",\"str\":{\"pre\":");
     if (!fast_num(p, a)) return false;
@@ -1988,6 +2006,75 @@ FORCE_INLINE bool Worker::fast_line(const u8*& pp) {
   return false;
 #undef END_ROW
 #undef END_ROW2
+}
+
+// A list of numbers goes to the end of `list`, how many there are to n.
+FORCE_INLINE bool Worker::fast_ids(const u8*& p, u32& n) {
+  n = 0;
+  if (*p++ != '[') return false;
+  if (*p == ']') { p++; return true; }
+  for (;;) {
+    u32 x;
+    if (!fast_num(p, x)) return false;
+    list.push(x);
+    n++;
+    const u8 c = *p++;
+    if (c == ']') return true;
+    if (c != ',') return false;
+  }
+}
+// The same as fast_line for theorems and definitions.
+NOINLINE bool Worker::fast_decl(const u8*& pp) {
+  const u8* p = pp;
+  const bool def = EQ8(p, "{\"def\":{");
+  if (!def && !EQ8(p, "{\"thm\":{")) return false;
+  SKIP("{\"thm\":{");
+  D x;
+  list.clear();
+  if (!EQ8(p, "\"all\":")) return false;
+  SKIP("\"all\":");
+  if (!fast_ids(p, x.all_n)) return false;
+  if (def) {
+    if (!EQ8(p, ",\"hints\":")) return false;
+    SKIP(",\"hints\":");
+    if (EQ8(p, "\"abbrev\"")) { SKIP("\"abbrev\""); x.d.hint = HINT_ABBREV; }
+    else if (EQ8(p, "\"opaque\"")) { SKIP("\"opaque\""); x.d.hint = HINT_OPAQUE; }
+    else if (EQ16(p, "{\"regular\":")) {
+      SKIP("{\"regular\":");
+      x.d.hint = HINT_REGULAR;
+      if (!fast_num(p, x.d.height) || *p++ != '}') return false;
+    } else return false;
+  }
+  if (!EQ16(p, ",\"levelParams\":")) return false;
+  SKIP(",\"levelParams\":");
+  x.lps_at = list.n;
+  if (!fast_ids(p, x.lps_n)) return false;
+  if (!EQ8(p, ",\"name\":")) return false;
+  SKIP(",\"name\":");
+  if (!fast_num(p, x.d.name)) return false;
+  if (def) {
+    if (EQ24(p, ",\"safety\":\"safe\"")) { SKIP(",\"safety\":\"safe\""); x.d.safety = SAFE; }
+    else if (EQ24(p, ",\"safety\":\"unsafe\"")) { SKIP(",\"safety\":\"unsafe\""); x.d.safety = UNSAFE; }
+    else if (EQ24(p, ",\"safety\":\"partial\"")) { SKIP(",\"safety\":\"partial\""); x.d.safety = PARTIAL; }
+    else return false;
+  }
+  if (!EQ8(p, ",\"type\":")) return false;
+  SKIP(",\"type\":");
+  if (!fast_num(p, x.d.type)) return false;
+  if (!EQ16(p, ",\"value\":")) return false;
+  SKIP(",\"value\":");
+  if (!fast_num(p, x.d.value)) return false;
+  if (!EQ8(p, "}}\n")) return false;
+  pp = p + 3;
+  ref(0, x.d.name);
+  ref(2, x.d.type);
+  ref(2, x.d.value);
+  for (u32 i = 0; i < list.n; i++) ref(0, list[i]);
+  x.d.kind = def ? DK_DEF : DK_THM;
+  finish_lps(x);
+  x.d.ext = keep_list(list.d, x.all_n);
+  emit_single(x.d);
+  return true;
 }
 
 #if VEC_TEXT
@@ -2059,7 +2146,7 @@ void Worker::parse(const u8* begin, const u8* limit, bool first_chunk) {
       }
 #endif
       lines++;
-      if (LIKELY(!g_general_only) && LIKELY(fast_line(q))) continue;
+      if (LIKELY(!g_general_only) && (LIKELY(fast_line(q)) || fast_decl(q))) continue;
       const u8* nl = (const u8*)memchr(q, '\n', (size_t)(data_end - q));
       const u8* end = nl ? nl : data_end;
       if (general_line(q, end)) bad();   // a header after the first line

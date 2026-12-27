@@ -154,24 +154,30 @@ struct ProbeOut {};
 // One of the two stores of values. A slot of the table is an id with some more
 // bits of its hash above ID_BITS; 0 is free.
 // Where values are found. A value is mostly looked for soon after the newest
-// of the values that it is made of was made or found. So every LINE_UNITS of
-// the store have a line of places, for the first values whose newest part lies
-// there: it is in the cache when that part is. All others, and those that are
-// made of no values, are in the tier's table.
+// of the values that it is made of was made or found. So every 32 units of the
+// store have a line of places, for the first values whose newest part lies
+// there: it is in the cache when that part is. When it is full it leads to a
+// block of more lines, one of which the hash tells; that becomes larger when
+// one of them is full. Values that are made of no others are in the table of
+// the tier.
 struct alignas(64) NearLine {
   static const u32 PLACES = 12;
   u8 tag[PLACES];      // bits of the hash
-  u32 n;
+  u32 n;               // places in use; above bit 4 the block: log2 of its lines, above bit 9 its first
   u32 id[PLACES];      // the value, and five more bits of the hash
 };
 static_assert(sizeof(NearLine) == 64);
 static const u32 LINE_SHIFT = 5;
+static const u32 BLOCK_LINES = 1u << 21;   // in all blocks of a tier, at most
+static const u32 BLOCK_BITS = 18;          // the largest one has two to the power of this many
 
 struct Tier {
   u32* tab = nullptr;
   u32 shift = 0, mask = 0, base_bits = 0;
   u32 count = 0, grow_at = 0;   // of the table
   u32 made = 0;                 // values in all
+  NearLine* blocks = nullptr;
+  u32 nblocks = 0;              // lines in use there
   u32 first = 0, n = 0;   // units in use: first..n
   u32 lim = 0, end = 0;   // the memory is there up to lim, and may grow to end
   u32 used() const { return n - first; }
@@ -350,6 +356,12 @@ struct FK {
   // open values have greater ids than closed ones.
   V intern(u32 w, u64 first, const u32* p, u32 k, V newest);
   V intern_far(Tier& T, u32 h, u32 w, u64 first, const u32* p, u32 k);
+  V intern_block(Tier& T, NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k);
+  V find_near(const NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k) const;
+  static void put_near(NearLine& L, u32 h, V id);
+  bool larger_block(Tier& T, NearLine& L);
+  V put_far(Tier& T, u32 place, u32 hbits, V id);
+  u32 hash_of(V v);
   static FORCE_INLINE u64 two(u32 a, u32 b) { return (u64)b << 32 | a; }
   V intern1(u32 w, u32 a, u32 b, V newest) { return intern(w, two(a, b), nullptr, 1, newest); }
   V add_value(Tier& T, u32 w, u64 first, const u32* p, u32 k);
@@ -387,7 +399,7 @@ struct FK {
   }
   // The first word of a closure: t is V_LAM, V_PI, V_PILAM or V_RUN.
   FORCE_INLINE static u32 closure_word(u32 t, u32 row, u64 cx) {
-    return t | ((G.nodes[row].w & F_LPARAM) ? (u32)cx << VSUB_SHIFT : 0);
+    return t | if_flag(G.nodes[row].w, F_LPARAM, (u32)cx << VSUB_SHIFT);
   }
   V mk_closure(u32 t, u32 row, const V* top, u64 cx);
   V mk_lam(u32 row, const V* top, u64 cx) { return mk_closure(V_LAM, row, top, cx); }
@@ -490,7 +502,7 @@ struct FK {
       DCHECK(n.a < (cx >> 32) && top[n.a] > PH);
       return top[n.a];
     }
-    if (w < (1u << SUP_SHIFT)) return eval_closed(row, (w & F_LPARAM) ? (u32)cx : 0);
+    if (w < (1u << SUP_SHIFT)) return eval_closed(row, if_flag(w, F_LPARAM, (u32)cx));
     return eval_open(row, top, cx);
   }
   FORCE_INLINE Shut& shut_place(u32 row, u32 sub) const {
@@ -622,7 +634,7 @@ struct FK {
       DCHECK(n.a < (cx >> 32) && top[n.a] > PH);
       return type_of(top[n.a]);
     }
-    if (n.w < (1u << SUP_SHIFT)) return type_closed<CHK>(row, (n.w & F_LPARAM) ? (u32)cx : 0);
+    if (n.w < (1u << SUP_SHIFT)) return type_closed<CHK>(row, if_flag(n.w, F_LPARAM, (u32)cx));
     return type_open<CHK>(row, top, cx);
   }
   template <bool CHK> V type_closed(u32 row, u32 sub);
@@ -724,7 +736,7 @@ template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
   const u32 m = node_sup(n.w);
   // At least one bit is set, unless the row reads further than its word shows.
   if (UNLIKELY(vec::count(m) > KEY_VALUES || (m & SUP_OVF) || !vec::near(m))) return cached_far<K>(row, top, cx);
-  const vec::Key key = vec::near_key(m, top, n.w & F_COPY ? n.rep : row, n.w & F_LPARAM ? (u32)cx : 0);
+  const vec::Key key = vec::near_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
   Loose* const e = &loose[(u64)vec::hash(key) << 32 >> drop.loose];
   if (LIKELY(vec::is_key(e->key, key))) {
     const u32 had = K == VALUE ? e->val : e->typ;
@@ -755,7 +767,7 @@ template <FK::Kind K> NOINLINE V FK::cached_far(u32 row, const V* top, u64 cx) {
   if ((n.hi & HI_MORE) && !seen_wide(row, K == VALUE)) return miss<K>(row, top, cx);
   const u64 m = reads(row);
   if (UNLIKELY(vec::count(m) - 1 >= KEY_VALUES || m >> 63)) return cached_run<K>(row, top, cx);
-  const vec::Key key = vec::far_key(m, top, n.w & F_COPY ? n.rep : row, n.w & F_LPARAM ? (u32)cx : 0);
+  const vec::Key key = vec::far_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
   Loose* const e = &loose[(u64)vec::hash(key) << 32 >> drop.loose];
   if (vec::is_key(e->key, key)) {
     const u32 had = K == VALUE ? e->val : e->typ;

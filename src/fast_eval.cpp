@@ -100,15 +100,13 @@ static void tab_init(Tier& T, u32 bits) {
 void FK::grow_tab(Tier& T) {
   u32 bits = 32 - T.shift;
   if (bits >= 30) fast_fail("table too large");
-  full_caches();
   u32* old = T.tab;
   const u32 cap = T.mask, count = T.count;
   tab_init(T, bits + 1);
   T.count = count;
   for (u64 j = 0; j <= cap; j++) {
     if (!old[j]) continue;
-    const V v = old[j] & ID_MASK;
-    u32 i = vec::hash_words(at(v).w, load64(&at(v).a), &at(v).a + 2, words(v)) >> T.shift;
+    u32 i = hash_of(old[j] & ID_MASK) >> T.shift;
     while (T.tab[i]) i = (i + 1) & T.mask;
     T.tab[i] = old[j];
   }
@@ -125,8 +123,10 @@ void FK::clear_tier(Tier& T) {
     T.lim = T.first;
   }
   memset((void*)lines, 0, T.used() > (1u << 23) ? 2 * sizeof(NearLine) : line_bytes);
+  if (T.nblocks > (1u << 17)) renew_pages(T.blocks, (size_t)T.nblocks * sizeof(NearLine));
   T.n = T.first;
   T.made = 0;
+  T.nblocks = 0;
   if (32 - T.shift > T.base_bits + 1) {
     free(T.tab);
     tab_init(T, T.base_bits);
@@ -140,6 +140,7 @@ void FK::clear_tier(Tier& T) {
 // by vectors reads a little of what comes after it, and a page that is read
 // before it is written costs dearly: see populate_pages.
 NOINLINE void FK::more_room(Tier& T, u32 units) {
+  if (T.lim != T.first) full_caches();   // there is much to compute
   const u32 LARGE = 1u << 18;   // 2 MB
   if (T.n + units > T.end) fast_fail("too many values");
   u32 to = (T.n + units + LARGE - 1) & ~(LARGE - 1);
@@ -169,23 +170,71 @@ FORCE_INLINE V FK::add_value(Tier& T, u32 w, u64 first, const u32* p, u32 k) {
   return id;
 }
 
+// The tag is made of the hash's bits 5 to 12, the place in a block of those
+// from bit 13 on, and the lowest five go with the value.
+FORCE_INLINE V FK::find_near(const NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k) const {
+  const u32 hbits = h << ID_BITS;
+  const u64 used = ((u64)1 << (L.n & 15u) * vec::STEP) - 1;
+  for (u64 m = vec::which(L.tag, (u8)(h >> 5)) & used; m; m &= m - 1) {
+    const u32 s = L.id[(u32)__builtin_ctzll(m) / vec::STEP];
+    if (((s ^ hbits) >> ID_BITS) == 0 && is_value(s & ID_MASK, w, first, p, k)) return s & ID_MASK;
+  }
+  return 0;
+}
+FORCE_INLINE void FK::put_near(NearLine& L, u32 h, V id) {
+  const u32 n = L.n++;
+  L.tag[n] = (u8)(h >> 5);
+  L.id[n] = id | h << ID_BITS;
+}
+static FORCE_INLINE NearLine& block_line(Tier& T, u32 n, u32 h) {
+  return T.blocks[(n >> 9) + (h >> 13 & ((1u << (n >> 4 & 31u)) - 1))];
+}
+
 V FK::intern(u32 w, u64 first, const u32* p, u32 k, V newest) {
   Tier& T = tier[newest >= OPEN];
   const u32 h = vec::hash_words(w, first, p, k);
   if (UNLIKELY(newest <= PH)) return intern_far(T, h, w, first, p, k);
   NearLine& L = near_lines[newest >> LINE_SHIFT];
-  const u32 n = L.n, hbits = h << ID_BITS;
-  const u8 t = (u8)(h >> (32 - ID_BITS));
-  for (u64 m = vec::which(L.tag, t) & (((u64)1 << n * vec::STEP) - 1); m; m &= m - 1) {
-    const u32 s = L.id[(u32)__builtin_ctzll(m) / vec::STEP];
-    if (((s ^ hbits) >> ID_BITS) == 0 && is_value(s & ID_MASK, w, first, p, k)) return s & ID_MASK;
-  }
-  if (UNLIKELY(n == NearLine::PLACES)) return intern_far(T, h, w, first, p, k);
+  if (const V id = find_near(L, h, w, first, p, k)) return id;
+  if (UNLIKELY(L.n >= NearLine::PLACES)) return intern_block(T, L, h, w, first, p, k);
   const V id = add_value(T, w, first, p, k);
-  L.tag[n] = t;
-  L.id[n] = id | hbits;
-  L.n = n + 1;
+  put_near(L, h, id);
   return id;
+}
+// The line L is full, and does not have the value.
+NOINLINE V FK::intern_block(Tier& T, NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k) {
+  for (;;) {
+    if (LIKELY(L.n >> 4)) {
+      NearLine& B = block_line(T, L.n, h);
+      if (const V id = find_near(B, h, w, first, p, k)) return id;
+      if (LIKELY(B.n < NearLine::PLACES)) {
+        const V id = add_value(T, w, first, p, k);
+        put_near(B, h, id);
+        return id;
+      }
+    }
+    if (!larger_block(T, L)) return intern_far(T, h, w, first, p, k);
+  }
+}
+// A block for L, or one of four times as many lines in place of the one it
+// has. What was in one line goes to four, and so there is room.
+bool FK::larger_block(Tier& T, NearLine& L) {
+  const u32 had = L.n, bits = (had >> 4 & 31u) + 2, lines = 1u << bits;
+  if (bits > BLOCK_BITS || T.nblocks + lines > BLOCK_LINES) return false;
+  NearLine* const to = T.blocks + T.nblocks;
+  for (u32 i = 0; i < lines; i++) to[i].n = 0;
+  L.n = (had & 15u) | bits << 4 | T.nblocks << 9;
+  T.nblocks += lines;
+  if (!(had >> 4)) return true;
+  const NearLine* const from = T.blocks + (had >> 9);
+  for (u32 i = 0; i < lines / 4; i++) {
+    for (u32 j = 0; j < from[i].n; j++) {
+      const V id = from[i].id[j] & ID_MASK;
+      const u32 h = hash_of(id);
+      put_near(block_line(T, L.n, h), h, id);
+    }
+  }
+  return true;
 }
 
 NOINLINE V FK::intern_far(Tier& T, u32 h, u32 w, u64 first, const u32* p, u32 k) {
@@ -197,7 +246,9 @@ NOINLINE V FK::intern_far(Tier& T, u32 h, u32 w, u64 first, const u32* p, u32 k)
     if (((s ^ hbits) >> ID_BITS) == 0 && is_value(s & ID_MASK, w, first, p, k)) return s & ID_MASK;
     i = (i + 1) & T.mask;
   }
-  const V id = add_value(T, w, first, p, k);
+  return put_far(T, i, hbits, add_value(T, w, first, p, k));
+}
+V FK::put_far(Tier& T, u32 i, u32 hbits, V id) {
   T.tab[i] = id | hbits;
   if (UNLIKELY(++T.count > T.grow_at)) grow_tab(T);
   return id;
@@ -227,8 +278,29 @@ static u32 native_op(u32 name) {
 }
 
 // A constant carries its declaration, and what it may do in its first word:
-// both follow from the name and the levels.
+// both follow from the name and the levels. So it is found by these, and the
+// declaration is looked at only for a new one.
+static FORCE_INLINE u32 const_hash(u64 name_list) { return vec::hash_words(V_CONST, name_list, nullptr, 1); }
+u32 FK::hash_of(V v) {
+  const Val& n = at(v);
+  const u64 first = load64(&n.a);
+  return (n.w & 15u) == V_CONST ? const_hash(first) : vec::hash_words(n.w, first, &n.a + 2, words(v));
+}
 V FK::mk_const_miss(u32 name, u32 list) {
+  Tier& T = tier[0];
+  const u64 first = two(name, list);
+  const u32 h = const_hash(first), hbits = h << ID_BITS;
+  u32 i = h >> T.shift;
+  for (;;) {
+    const u32 s = T.tab[i];
+    if (!s) break;
+    const V id = s & ID_MASK;
+    if (((s ^ hbits) >> ID_BITS) == 0 && load64(&at(id).a) == first && tag(id) == V_CONST) {
+      const_place(name, list) = ConstSlot{name, list, id, 0};
+      return id;
+    }
+    i = (i + 1) & T.mask;
+  }
   const Decl* d = find(name);
   u32 f = 0;
   if (LIKELY(d != nullptr)) {
@@ -241,7 +313,7 @@ V FK::mk_const_miss(u32 name, u32 list) {
     if (u32 op = native_op(name)) f |= VF_NAT | op << VSUB_SHIFT;
   u32 p[2 + SPARE];
   memcpy(p, &ci, 8);
-  V v = intern(V_CONST | f, two(name, list), p, 2, 0);
+  const V v = put_far(T, i, hbits, add_value(T, V_CONST | f, first, p, 2));
   if (d) at(v).decl = (u32)(d - G.decls) + 1;
   const_place(name, list) = ConstSlot{name, list, v, 0};
   return v;
@@ -795,6 +867,7 @@ void FK::init() {
   mem = (char*)reserve_pages(((size_t)1 << ID_BITS) * 8 + 2 * LARGE);
   mem = (char*)(((uintptr_t)mem + LARGE - 1) & ~(uintptr_t)(LARGE - 1));
   near_lines = (NearLine*)reserve_pages(sizeof(NearLine) << (ID_BITS - LINE_SHIFT));
+  for (Tier& T : tier) T.blocks = (NearLine*)reserve_pages(sizeof(NearLine) * BLOCK_LINES);
   tier[0].first = 8;            // below: "none" and the placeholder
   tier[0].end = OPEN;
   tier[1].first = OPEN;
@@ -864,7 +937,7 @@ void FK::init() {
 }
 
 // Drop the values that mention a local, and all that names one.
-// A small file with much to compute gets the full caches when a table of
+// A small file with much to compute gets the full caches when a store of
 // values has to grow. Their memory is there from the start, since a lookup may
 // be going on: it writes its result to the old place, where nobody finds it.
 void FK::full_caches() {

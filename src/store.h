@@ -183,10 +183,12 @@ struct Store {
 
 extern Store G;
 
-FORCE_INLINE u32 first_copy(u32 row) {
-  const Row& n = G.nodes[row];
-  return n.w & F_COPY ? n.rep : row;
-}
+// x if the word w has the flag (one bit), or else 0; no branch, because nobody
+// can foretell which rows are copies or mention a parameter.
+FORCE_INLINE u32 if_flag(u32 w, u32 flag, u32 x) { return (0u - (w / flag & 1u)) & x; }
+
+FORCE_INLINE u32 first_copy(u32 row, const Row& n) { return row ^ if_flag(n.w, F_COPY, row ^ n.rep); }
+FORCE_INLINE u32 first_copy(u32 row) { return first_copy(row, G.nodes[row]); }
 
 // Result of reading: 0 ok, EXIT_REJECT for a malformed export.
 int read_export(const char* path, int threads, bool verbose);

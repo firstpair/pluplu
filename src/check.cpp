@@ -292,6 +292,20 @@ static u32 take_batch(u32* first) {
   return n;
 }
 
+// The rows that the file defines for a record lie together, and are mostly in
+// no cache when it is its turn. So they are asked for one record ahead; of very
+// many only the last, which are read first.
+static const u32 AHEAD_ROWS = 512;
+static FORCE_INLINE void fetch_rows(u32 t) {
+  if (t >= G.ntasks) return;
+  const u32 to = G.tasks[t].rows_end;
+  u32 from = t ? G.tasks[t - 1].rows_end : 0;
+  if (to - from > AHEAD_ROWS) from = to - AHEAD_ROWS;
+  for (const char *p = (const char*)&G.nodes[to], *e = (const char*)&G.nodes[from]; p > e; p -= 64)
+    __builtin_prefetch(p - 1);
+  __builtin_prefetch(&G.decls[G.tasks[t].first]);
+}
+
 static void* worker(void* arg) {
   WorkerState& W = *(WorkerState*)arg;
   set_stack_limit(g_stack_bytes);
@@ -306,7 +320,10 @@ static void* worker(void* arg) {
   } else {
     u32 lo;
     while (u32 n = take_batch(&lo))
-      for (u32 t = lo; t < lo + n; t++) run(t);
+      for (u32 t = lo; t < lo + n; t++) {
+        fetch_rows(t + 1);
+        run(t);
+      }
   }
   g_decline_throws = false;
   return nullptr;
