@@ -49,7 +49,7 @@ static u64 add_1(u64* r, const u64* a, size_t n, u64 b) {
     r[i] = s;
     if (!b) { i++; break; }
   }
-  if (r != a) for (; i < n; i++) r[i] = a[i];
+  if (r != a && i < n) memcpy(r + i, a + i, (n - i) * sizeof(u64));
   return b;
 }
 
@@ -61,7 +61,7 @@ static u64 sub_1(u64* r, const u64* a, size_t n, u64 b) {
     b = x < b;
     if (!b) { i++; break; }
   }
-  if (r != a) for (; i < n; i++) r[i] = a[i];
+  if (r != a && i < n) memcpy(r + i, a + i, (n - i) * sizeof(u64));
   return b;
 }
 
@@ -145,6 +145,45 @@ static void kara(u64* r, const u64* a, const u64* b, size_t n, u64* s) {
   }
 }
 
+static u64 lshift(u64* r, const u64* a, size_t n, unsigned s) {
+  if (s == 0) { if (r != a) memmove(r, a, n * 8); return 0; }
+  u64 c = 0;
+  for (size_t i = 0; i < n; i++) {
+    u64 x = a[i];
+    r[i] = (x << s) | c;
+    c = x >> (64 - s);
+  }
+  return c;
+}
+
+// When the set bits of a are at least as far apart as the bit width
+// of b, a*b is just a sequence of disjoint shifted copies of b. Two
+// adjacent copies may still share one limb. If there is any overlap,
+// the ordinary multiplication below overwrites the whole output.
+static bool mul_shifts(u64* r, const u64* a, size_t an, const u64* b, size_t bn) {
+  if (!b[bn - 1] || (a[an - 1] & (a[an - 1] - 1))) return false;
+  const size_t width = bn * 64 - __builtin_clzll(b[bn - 1]);
+  size_t end = 0;
+  memset(r, 0, (an + bn) * 8);
+  for (size_t i = 0; i < an; i++) {
+    if (an - i >= 8 && !(a[i] | a[i + 1] | a[i + 2] | a[i + 3] |
+                         a[i + 4] | a[i + 5] | a[i + 6] | a[i + 7])) {
+      i += 7;
+      continue;
+    }
+    if (!a[i]) continue;
+    if (a[i] & (a[i] - 1)) return false;
+    const unsigned s = __builtin_ctzll(a[i]);
+    const size_t bit = 64 * i + s;
+    if (bit < end) return false;
+    end = bit + width;
+    const u64 prev = r[i];
+    r[i + bn] = lshift(r + i, b, bn, s);
+    r[i] |= prev;
+  }
+  return true;
+}
+
 static size_t nonzero_limbs(const u64* a, size_t n) {
   size_t k = 0;
   for (size_t i = 0; i < n; i++) k += a[i] != 0;
@@ -164,6 +203,7 @@ static void mul_sparse(u64* r, const u64* a, size_t an, const u64* b, size_t bn)
 // r[0..an+bn) = a * b, an >= bn >= 1, r disjoint from the inputs.
 static void mul_any(u64* r, const u64* a, size_t an, const u64* b, size_t bn) {
   if (an >= 8) {
+    if (bn > 1 && mul_shifts(r, a, an, b, bn)) return;
     // What the other ways take, in products of two limbs: three quarters of it
     // with each step of Karatsuba's.
     size_t each = bn;
@@ -240,23 +280,18 @@ static FORCE_INLINE u64 div_preinv(u64 u1, u64 u0, u64 d, u64 v, u64* rem) {
   return q1;
 }
 
-static u64 lshift(u64* r, const u64* a, size_t n, unsigned s) {
-  if (s == 0) { if (r != a) memmove(r, a, n * 8); return 0; }
-  u64 c = 0;
-  for (size_t i = 0; i < n; i++) {
-    u64 x = a[i];
-    r[i] = (x << s) | c;
-    c = x >> (64 - s);
-  }
-  return c;
-}
-
 static void rshift(u64* r, const u64* a, size_t n, unsigned s) {
   if (s == 0) { if (r != a) memmove(r, a, n * 8); return; }
-  for (size_t i = 0; i < n; i++) {
-    u64 hi = i + 1 < n ? a[i + 1] : 0;
-    r[i] = (a[i] >> s) | (hi << (64 - s));
+  if (!n) return;
+  size_t i = 0;
+  for (; i + 4 < n; i += 4) {
+    r[i]     = (a[i]     >> s) | (a[i + 1] << (64 - s));
+    r[i + 1] = (a[i + 1] >> s) | (a[i + 2] << (64 - s));
+    r[i + 2] = (a[i + 2] >> s) | (a[i + 3] << (64 - s));
+    r[i + 3] = (a[i + 3] >> s) | (a[i + 4] << (64 - s));
   }
+  for (; i + 1 < n; i++) r[i] = (a[i] >> s) | (a[i + 1] << (64 - s));
+  r[i] = a[i] >> s;
 }
 
 // q[0..an) = a / d, returns the remainder. q may alias a.
@@ -478,7 +513,19 @@ const BN* bn_add(Arena& A, const BN* a, const BN* b) {
   if (a->n < b->n) { const BN* t = a; a = b; b = t; }
   if (b->n == 0) return a;
   BN* r = bn_new(A, (size_t)a->n + 1);
-  u64 c = add_n(r->d, a->d, b->d, b->n);
+  // No common bits means no carry in or out. On the first possible
+  // carry, add this whole group and the rest in the ordinary way.
+  size_t i = 0;
+  for (; i + 4 <= b->n; i += 4) {
+    u64 x0 = a->d[i],     y0 = b->d[i];
+    u64 x1 = a->d[i + 1], y1 = b->d[i + 1];
+    u64 x2 = a->d[i + 2], y2 = b->d[i + 2];
+    u64 x3 = a->d[i + 3], y3 = b->d[i + 3];
+    if ((x0 & y0) | (x1 & y1) | (x2 & y2) | (x3 & y3)) break;
+    r->d[i]     = x0 | y0; r->d[i + 1] = x1 | y1;
+    r->d[i + 2] = x2 | y2; r->d[i + 3] = x3 | y3;
+  }
+  u64 c = add_n(r->d + i, a->d + i, b->d + i, b->n - i);
   c = add_1(r->d + b->n, a->d + b->n, a->n - b->n, c);
   r->d[a->n] = c;
   r->n = a->n + (c ? 1 : 0);
@@ -666,10 +713,27 @@ const BN* bn_shr(Arena& A, const BN* a, u64 k) {
   return r;
 }
 
+// FTLC benefits from several independent operations per loop.
+template <class F>
+static inline void combine(u64* r, const u64* a, const u64* b, size_t n, F f) {
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    r[i]     = f(a[i],     b[i]);
+    r[i + 1] = f(a[i + 1], b[i + 1]);
+    r[i + 2] = f(a[i + 2], b[i + 2]);
+    r[i + 3] = f(a[i + 3], b[i + 3]);
+    r[i + 4] = f(a[i + 4], b[i + 4]);
+    r[i + 5] = f(a[i + 5], b[i + 5]);
+    r[i + 6] = f(a[i + 6], b[i + 6]);
+    r[i + 7] = f(a[i + 7], b[i + 7]);
+  }
+  for (; i < n; i++) r[i] = f(a[i], b[i]);
+}
+
 const BN* bn_and(Arena& A, const BN* a, const BN* b) {
   size_t n = a->n < b->n ? a->n : b->n;
   BN* r = bn_new(A, n);
-  for (size_t i = 0; i < n; i++) r->d[i] = a->d[i] & b->d[i];
+  combine(r->d, a->d, b->d, n, [](u64 x, u64 y) { return x & y; });
   bn_trim(r);
   return r;
 }
@@ -677,16 +741,16 @@ const BN* bn_and(Arena& A, const BN* a, const BN* b) {
 const BN* bn_or(Arena& A, const BN* a, const BN* b) {
   if (a->n < b->n) { const BN* t = a; a = b; b = t; }
   BN* r = bn_new(A, a->n);
-  for (size_t i = 0; i < b->n; i++) r->d[i] = a->d[i] | b->d[i];
-  for (size_t i = b->n; i < a->n; i++) r->d[i] = a->d[i];
+  combine(r->d, a->d, b->d, b->n, [](u64 x, u64 y) { return x | y; });
+  if (a->n > b->n) memcpy(r->d + b->n, a->d + b->n, (a->n - b->n) * sizeof(u64));
   return r;
 }
 
 const BN* bn_xor(Arena& A, const BN* a, const BN* b) {
   if (a->n < b->n) { const BN* t = a; a = b; b = t; }
   BN* r = bn_new(A, a->n);
-  for (size_t i = 0; i < b->n; i++) r->d[i] = a->d[i] ^ b->d[i];
-  for (size_t i = b->n; i < a->n; i++) r->d[i] = a->d[i];
+  combine(r->d, a->d, b->d, b->n, [](u64 x, u64 y) { return x ^ y; });
+  if (a->n > b->n) memcpy(r->d + b->n, a->d + b->n, (a->n - b->n) * sizeof(u64));
   bn_trim(r);
   return r;
 }

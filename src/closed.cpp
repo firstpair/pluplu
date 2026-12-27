@@ -17,6 +17,7 @@ using Id = u32;
 enum Kind : u32 {
   ROW, FK_VALUE,               // thunks: export row + environment, or FK value
   LAMBDA, CTOR, NUM,           // body + environment, constructor + fields, small Nat
+  BIG,                         // index in the current space's table of numerals
   BIND,                        // thunk + parent
   RANGE,                       // every numeral in [0,x), with x > 1
   UNAVAILABLE,                 // an erased proof, never forced successfully
@@ -28,11 +29,28 @@ struct Cell {
   Id env;
 };
 
+// The ordinary kernel interns each literal for a whole declaration. A
+// decision, on the other hand, may keep only a handful of its large
+// intermediates alive. Copy these with the thunks that still need them.
+struct Numbers {
+  struct Entry { const BN* value; u32 moved; };
+  Arena digits;
+  Vec<Entry> table;
+  ~Numbers() { digits.free_all(); }
+
+  u32 add(const BN* value) {
+    table.push({value, NONE});
+    return table.n - 1;
+  }
+};
+
 struct Machine {
   FK& k;
   explicit Machine(FK& kernel) : k(kernel) {}
   Vec<Cell> space[2];
   Vec<Cell>* heap = &space[0];
+  Numbers numbers[2];
+  Numbers* nums = &numbers[0];
   Vec<Id> stack;               // update slot followed by arguments, last argument first
   // Reuse thunks for closed arguments, including literal lists and numerals.
   struct Slot { u32 row; Id id; };
@@ -42,10 +60,21 @@ struct Machine {
   Vec<Id> prefix;              // heads seen so far, then the remaining tail
   bool indexing = false;
   bool try_ranges = true, used_range = false;
+  bool large_numbers = false;
   u32 depth = 0;
   u32 fuel = 1u << 30;
-  // At most 12 MiB for the two semispaces, plus the argument stack.
+  // At most 12 MiB for the cells. Count digit storage separately, since
+  // a single shift can create a number as large as thousands of cells.
   static constexpr u32 LIMIT = 1u << 19;
+  static constexpr u32 DIGITS = 8u << 20;
+  static constexpr u32 MAX_BYTES = 1u << 19;
+
+  void tick() {
+    // Leave through stop(), so these temporary spaces are freed even
+    // when the enclosing FK reduction runs up against a step limit.
+    if (UNLIKELY(k.steps >= k.step_hard)) stop();
+    k.steps++;
+  }
 
   Id alloc(Cell c) {
     Id i = heap->n;
@@ -56,9 +85,12 @@ struct Machine {
 
   // Only at the top of the evaluation loop. Across a recursive force(),
   // live references are in stack, closed and prefix. The caller retains only
-  // row numbers, names, numbers and stack offsets. No FK pointer refers back.
+  // row numbers, names, small numbers and stack offsets. No FK pointer refers back.
   NOINLINE void collect(Cell& cur) {
     Vec<Cell>& to = heap == &space[0] ? space[1] : space[0];
+    Numbers& dest = nums == &numbers[0] ? numbers[1] : numbers[0];
+    dest.digits.reset();
+    dest.table.clear();
     to.clear();
     to.reserve(LIMIT);  // each source cell is copied at most once
     to.push({});
@@ -71,16 +103,25 @@ struct Machine {
       }
       return c.x;
     };
-    cur.env = copy(cur.env);
+    auto move = [&](Cell& c) {
+      c.env = copy(c.env);
+      if (c.kind == BIND) c.x = copy(c.x);
+      if (c.kind == BIG) {
+        auto& item = nums->table[c.x];
+        if (item.moved == NONE) {
+          item.moved = dest.add(bn_from_limbs(dest.digits, item.value->d, item.value->n));
+          if (dest.digits.total > DIGITS / 2) stop();
+        }
+        c.x = item.moved;
+      }
+    };
+    move(cur);
     for (Id& i : stack) i = copy(i);
     for (Slot& s : closed) s.id = copy(s.id);
     for (Id& i : prefix) i = copy(i);
-    for (u32 i = 1; i < to.n; i++) {
-      Cell& c = to[i];
-      c.env = copy(c.env);
-      if (c.kind == BIND) c.x = copy(c.x);
-    }
+    for (u32 i = 1; i < to.n; i++) move(to[i]);
     heap = &to;
+    nums = &dest;
     if (to.n > LIMIT / 2) stop();
   }
 
@@ -154,10 +195,13 @@ struct Machine {
     if (node_tag(sort.w) != T_SORT || G.levels[sort.a].kind != L_SUCC) stop();
 
     Cell major = force(stack[stack.n - 1 - pos]);
-    if (major.kind == NUM) {
+    if (major.kind == NUM || major.kind == BIG) {
       if (!P.nat_ok || ind->name != WK.Nat) stop();
-      if (!major.x) major = {CTOR, WK.Nat_zero, 0};
-      else major = {CTOR, WK.Nat_succ, alloc({BIND, alloc({NUM, major.x - 1, 0}), 0})};
+      if (major.kind == NUM && !major.x) major = {CTOR, WK.Nat_zero, 0};
+      else {
+        Cell pred = major.kind == NUM ? Cell{NUM, major.x - 1, 0} : numeral(bn_pred(nums->digits, big(major)));
+        major = {CTOR, WK.Nat_succ, alloc({BIND, alloc(pred), 0})};
+      }
     }
     if (major.kind != CTOR) stop();
     const Decl* ctor = k.find(major.x);
@@ -187,6 +231,54 @@ struct Machine {
     Cell v = force(id);
     if (v.kind != NUM) stop();
     return v.x;
+  }
+
+  Cell numeral(const BN* v) {
+    if (v->n <= 1 && bn_low(v) <= 0xFFFFFFFFu) return {NUM, (u32)bn_low(v), 0};
+    if (bn_bytes(v) > MAX_BYTES || nums->table.n >= LIMIT) stop();
+    if (bn_bytes(v) >= 4096) large_numbers = true;
+    return {BIG, nums->add(v), 0};
+  }
+
+  Cell numeral(u64 n) {
+    if (n <= 0xFFFFFFFFu) return {NUM, (u32)n, 0};
+    return numeral(bn_from_u64(nums->digits, n));
+  }
+
+  const BN* big(Cell v) {
+    if (v.kind == NUM) return bn_from_u64(nums->digits, v.x);
+    if (v.kind != BIG) stop();
+    return nums->table[v.x].value;
+  }
+
+  // Stay well below the kernel's literal size limits. A computation
+  // outside this budget is retried by the ordinary reduction engine.
+  Cell wide_op(NatOp op, Cell lhs, Cell rhs) {
+    Arena& a = nums->digits;
+    const BN* x = big(lhs);
+    const BN* y = big(rhs);
+    switch (op) {
+      case OP_ADD: return numeral(bn_add(a, x, y));
+      case OP_SUB: return numeral(bn_sub(a, x, y));
+      case OP_MUL: return numeral(bn_mul(a, x, y));
+      case OP_MOD: return numeral(bn_mod(a, x, y));
+      case OP_DIV: return numeral(bn_div(a, x, y));
+      case OP_BEQ: return {CTOR, bn_eq(x, y) ? WK.Bool_true : WK.Bool_false, 0};
+      case OP_BLE: return {CTOR, bn_cmp(x, y) <= 0 ? WK.Bool_true : WK.Bool_false, 0};
+      case OP_LAND: return numeral(bn_and(a, x, y));
+      case OP_LOR: return numeral(bn_or(a, x, y));
+      case OP_XOR: return numeral(bn_xor(a, x, y));
+      case OP_SHR:
+        if (rhs.kind == BIG) return {NUM, 0, 0};  // at least 2^32 bits
+        return numeral(bn_shr(a, x, rhs.x));
+      case OP_SHL:
+        if (rhs.kind != NUM || bn_bytes(x) + rhs.x / 8 + 1 > MAX_BYTES) stop();
+        return numeral(bn_shl(a, x, rhs.x));
+      case OP_POW:
+        if (rhs.kind != NUM || (rhs.x && bn_bytes(x) > MAX_BYTES / rhs.x)) stop();
+        return numeral(bn_pow(a, x, rhs.x));
+      default: stop();
+    }
   }
 
   // The two operands vary independently over concrete numerals. Keep
@@ -221,28 +313,47 @@ struct Machine {
     else if (name == WK.Nat_div) op = OP_DIV;
     else if (name == WK.Nat_beq) op = OP_BEQ;
     else if (name == WK.Nat_ble) op = OP_BLE;
+    else if (name == WK.Nat_pow) op = OP_POW;
+    else if (name == WK.Nat_land) op = OP_LAND;
+    else if (name == WK.Nat_lor) op = OP_LOR;
+    else if (name == WK.Nat_xor) op = OP_XOR;
+    else if (name == WK.Nat_shiftLeft) op = OP_SHL;
+    else if (name == WK.Nat_shiftRight) op = OP_SHR;
     else return false;
     if (!P.op(op)) return false;
-    Cell lhs = force(stack.pop());
-    if (lhs.kind != NUM && lhs.kind != RANGE) stop();
-    Cell rhs = force(stack.pop());
-    if (rhs.kind != NUM && rhs.kind != RANGE) stop();
+    // The right operand can trigger collection. Keep the forced left
+    // operand rooted until then, and read back its relocated number.
+    Cell lhs = force(stack.back());
+    if (lhs.kind != NUM && lhs.kind != RANGE && lhs.kind != BIG) stop();
+    Cell rhs = force(stack[stack.n - 2]);
+    if (rhs.kind != NUM && rhs.kind != RANGE && rhs.kind != BIG) stop();
+    lhs = (*heap)[stack.back()];
+    stack.n -= 2;
     if (lhs.kind == RANGE || rhs.kind == RANGE) {
+      if (lhs.kind == BIG || rhs.kind == BIG) stop();
       out = uniform(op, lhs, rhs);
+      return true;
+    }
+    if (lhs.kind == BIG || rhs.kind == BIG) {
+      out = wide_op(op, lhs, rhs);
       return true;
     }
     u32 a = lhs.x, b = rhs.x;
     u32 x;
     switch (op) {
-      case OP_ADD: if (__builtin_add_overflow(a, b, &x)) stop(); break;
+      case OP_ADD: out = numeral((u64)a + b); return true;
       case OP_SUB: x = a > b ? a - b : 0; break;
-      case OP_MUL: if (__builtin_mul_overflow(a, b, &x)) stop(); break;
+      case OP_MUL: out = numeral((u64)a * b); return true;
       case OP_MOD: x = b ? a % b : a; break;
       case OP_DIV: x = b ? a / b : 0; break;
       case OP_BEQ: case OP_BLE:
         out = {CTOR, (op == OP_BEQ ? a == b : a <= b) ? WK.Bool_true : WK.Bool_false, 0};
         return true;
-      default: stop();
+      case OP_LAND: x = a & b; break;
+      case OP_LOR: x = a | b; break;
+      case OP_XOR: x = a ^ b; break;
+      case OP_SHR: x = b < 32 ? a >> b : 0; break;
+      default: out = wide_op(op, lhs, rhs); return true;
     }
     out = {NUM, x, 0};
     return true;
@@ -267,7 +378,7 @@ struct Machine {
     }
     indexing = true;
     while (prefix.n <= i + 1) {
-      k.tick();
+      tick();
       Cell list = force(prefix.back());
       if (list.kind != CTOR || list.x != WK.List_cons) stop();
       prefix.back() = lookup(list.env, 0);
@@ -287,8 +398,13 @@ struct Machine {
     const u32 n = number(stack.back());
     u32 result = WK.Bool_true;
     const bool range = try_ranges && n > 1;
+    const u32 start = fuel;
     for (u32 i = 0; i < n; i++) {
-      k.tick();
+      // Concrete indices can repeat much of the same computation. Give
+      // the ordinary kernel's cache a turn unless we are sharing a list
+      // prefix or collecting large numbers between iterations.
+      if (i && start - fuel > (1u << 16) && !prefix.n && !large_numbers) stop();
+      tick();
       // force can move the heap. Reload H from the rooted argument stack.
       Cell h = force(stack[stack.n - 3]);
       if (h.kind != LAMBDA || node_tag(G.nodes[h.x].w) != T_LAM) return false;
@@ -319,9 +435,9 @@ struct Machine {
     if (P.nat_ok && levels == 0) {
       if (count == 0 && name == WK.Nat_zero) return {NUM, 0, 0};
       if (count == 1 && name == WK.Nat_succ) {
-        u32 x = number(stack.pop());
-        if (x == NONE) stop();
-        return {NUM, x + 1, 0};
+        Cell v = force(stack.pop());
+        if (v.kind == NUM) return numeral((u64)v.x + 1);
+        return numeral(bn_succ(nums->digits, big(v)));
       }
       Cell v;
       if (count == 2 && nat_op(name, v)) return v;
@@ -346,15 +462,15 @@ struct Machine {
 
   Cell force(Id id) {
     Cell cur = (*heap)[id];
-    if (cur.kind == CTOR || cur.kind == NUM || cur.kind == RANGE || cur.kind == LAMBDA) return cur;
+    if (cur.kind == CTOR || cur.kind == NUM || cur.kind == BIG || cur.kind == RANGE || cur.kind == LAMBDA) return cur;
     if (UNLIKELY(stack_below(g_stack_limit))) stop();   // not a decline: the machine has memory to free
     if (++depth > 8192) stop();
     stack.push(id);
     const u32 base = stack.n;
     for (;;) {
       if (UNLIKELY(!fuel-- || stack.n > LIMIT)) stop();
-      k.tick();
-      if (UNLIKELY(heap->n > LIMIT * 3 / 4)) collect(cur);
+      tick();
+      if (UNLIKELY(heap->n > LIMIT * 3 / 4 || nums->digits.total > DIGITS)) collect(cur);
       switch (cur.kind) {
         case FK_VALUE: {
           V v = cur.x;
@@ -368,8 +484,8 @@ struct Machine {
             case V_CONST: cur = constant(n.a, k.LP[n.b], stack.n - base); break;
             case V_LAM: cur = {LAMBDA, k.body_row(v), captures(v)}; break;
             case V_NAT:
-              if (!P.nat_ok || !k.nat_small(v) || n.b) stop();
-              cur = {NUM, n.a, 0};
+              if (!P.nat_ok) stop();
+              cur = k.nat_small(v) ? numeral(k.nat_u64(v)) : numeral(k.bigs[n.a]);
               break;
             case V_PROJ: cur = project(n.a, k.field(v), alloc({FK_VALUE, n.b, 0})); break;
             default: stop();
@@ -390,8 +506,8 @@ struct Machine {
             case T_PROJ: cur = project(n.a, n.b, delay(n.c, cur.env)); break;
             case T_MDATA: cur.x = n.a; break;
             case T_NAT:
-              if (!P.nat_ok || (n.w & F_X) || n.b) stop();
-              cur = {NUM, n.a, 0};
+              if (!P.nat_ok) stop();
+              cur = (n.w & F_X) ? numeral((const BN*)node_ptr(n)) : numeral(node_u64(n));
               break;
             default: stop();
           }
@@ -402,7 +518,7 @@ struct Machine {
           cur.env = extend(cur.x, stack.pop(), cur.env);
           cur.kind = ROW;
           break;
-        case NUM: case RANGE: case CTOR:
+        case NUM: case BIG: case RANGE: case CTOR:
           if (stack.n != base) stop();
           goto done;
         default: stop();

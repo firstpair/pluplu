@@ -733,6 +733,50 @@ struct Equations {
     return eq(apply(xs, zero), cons(a, tail)) && eq(apply(xs, s(x)), cons(head, apply(tail, x))) ? name : NONE;
   }
 
+  // List.elem uses its BEq instance in the order (needle, head).
+  // Check with a variable instance, and with arbitrary elements and tail.
+  bool list_elem(u32 elem, u32 cmp) {
+    const Decl* d = safe_decl(elem);
+    const Decl* b = safe_decl(cmp);
+    const u32 beq = find_name_path("BEq"), either = find_name_path("Bool.or");
+    const Decl* cl = safe_decl(beq);
+    if (!d || d->kind != DK_DEF || d->nlp != 1 || !b || b->nlp != 1 || !cl || cl->nlp != 1) return false;
+    const u32 ctors[] = {WK.Bool_false, WK.Bool_true};
+    const Decl* boolean = induct_decl(WK.Bool, 0, 0, ctors, 2);
+    if (!boolean || !g_sort_closed(boolean->type, 1) ||
+        !ctor_decl(WK.Bool_false, WK.Bool, 0, 0, 0, 0) ||
+        !ctor_decl(WK.Bool_true, WK.Bool, 1, 0, 0, 0) ||
+        !fn_decl(either, WK.Bool, WK.Bool, WK.Bool)) return false;
+    u32 dom, body;
+    if (!g_pi(cl->type, &dom, &body) || !g_type_of_param(dom, cl->lps[0]) ||
+        !g_type_of_param(body, cl->lps[0])) return false;
+    // Both have arguments α, BEq α, α. The last is List α for
+    // membership and α for the comparison.
+    auto type = [&](const Decl* f, bool list) {
+      u32 p = f->lps[0], fn, arg;
+      if (!g_pi(f->type, &dom, &body) || !g_type_of_param(dom, p) ||
+          !g_pi(body, &dom, &body) || !g_app(dom, &fn, &arg) ||
+          !g_const_param(fn, beq, p) || !g_bvar(arg, 0) ||
+          !g_pi(body, &dom, &body) || !g_bvar(dom, 1) ||
+          !g_pi(body, &dom, &body) || !g_const0(body, WK.Bool)) return false;
+      if (!list) return g_bvar(dom, 2);
+      return g_app(dom, &fn, &arg) && g_const_param(fn, WK.List, p) && g_bvar(arg, 2);
+    };
+    if (!type(d, true) || !type(b, false)) return false;
+    RStore& S = K.S;
+    Lv u = S.lv.param(d->lps[0]);
+    E alpha = S.new_local(WK.alpha, S.mk_sort(S.lv.succ(u)));
+    auto at_alpha = [&](u32 n) { return S.mk_app(S.mk_const(n, &u, 1), alpha); };
+    E inst = S.new_local(WK.a, at_alpha(beq)), a = S.new_local(WK.b, alpha);
+    E h = S.new_local(WK.a, alpha), t = S.new_local(WK.t, at_alpha(WK.List));
+    auto call = [&](u32 f, E arg) { return S.mk_app(S.mk_app(S.mk_app(at_alpha(f), inst), a), arg); };
+    E xs = S.mk_app(S.mk_app(at_alpha(WK.List_cons), h), t);
+    E truth = c(WK.Bool_true), falsity = c(WK.Bool_false), v = S.new_local(WK.b, c(WK.Bool));
+    return eq(ap(either, truth, v), truth) && eq(ap(either, falsity, v), v) &&
+           eq(call(elem, at_alpha(WK.List_nil)), falsity) &&
+           eq(call(elem, xs), ap(either, call(cmp, h), call(elem, t)));
+  }
+
   // For an arbitrary α : Type u and instance, verify the two reductions
   // on cons. The empty-list case is deliberately left to the definition.
   bool list_get(u32 name) {
@@ -850,6 +894,8 @@ void prelude_admit(bool verbose) {
     u32 getter = find_name_path("List.get!Internal");
     if (Q->list_get(getter)) P.list_get = getter;
     if (list_shape()) {
+      u32 elem = find_name_path("List.elem"), cmp = find_name_path("BEq.beq");
+      if (Q->list_elem(elem, cmp)) { P.list_elem = elem; P.beq = cmp; }
       P.list_length = Q->list_op("List.length", Equations::LENGTH);
       P.list_concat = Q->list_op("List.concat", Equations::CONCAT);
       P.list_set = Q->list_op("List.set", Equations::SET);
@@ -899,6 +945,7 @@ void prelude_admit(bool verbose) {
     for (u32 i = 0; i < OP_COUNT; i++)
       if (P.op(i)) fprintf(stderr, " %s", names[i]);
     if (P.ball_lt != NONE) fprintf(stderr, " ballLT");
+    if (P.list_elem != NONE) fprintf(stderr, " listElem");
     if (P.list_length != NONE) fprintf(stderr, " listLength");
     if (P.list_concat != NONE) fprintf(stderr, " listConcat");
     if (P.list_set != NONE) fprintf(stderr, " listSet");

@@ -16,9 +16,7 @@ GOOD = Path(".data/arena/good")
 GET = "List.get!Internal"
 
 
-def decision(index, expected, result, forged=False, overflow=False, get_d=False):
-    source = "magma-string-n4" if get_d else "magma-list-deep-n21"
-    stop = "List.getD" if get_d else "instInhabitedNat"
+def probes(source, stop, replace=None):
     rows, names, terms = [], [""], []
     for line in (GOOD / f"perf/{source}.ndjson").read_text().splitlines():
         row = json.loads(line)
@@ -31,13 +29,13 @@ def decision(index, expected, result, forged=False, overflow=False, get_d=False)
             terms.append(row)
         if "def" in row:
             d = row["def"]
-            if forged and get_d and names[d["name"]] == "List.getD":
+            if replace == "List.getD" and names[d["name"]] == replace:
                 # A getD with the same type that always returns its last argument.
                 last = d["value"]
                 for _ in range(3):
                     last = terms[last]["lam"]["body"]
                 terms[last]["lam"]["body"] = next(t["ie"] for t in terms if t.get("bvar") == 0)
-            if forged and not get_d and names[d["name"]] == GET:
+            if replace == GET and names[d["name"]] == replace:
                 # Same type and name, but always return the instance's default.
                 body = d["value"]
                 for _ in range(4):
@@ -71,6 +69,14 @@ def decision(index, expected, result, forged=False, overflow=False, get_d=False)
                                  levelParams=[], safety="safe", hints="abbrev")})
 
     one = next(row["il"] for row in rows if row.get("succ") == 0)
+    return rows, one, call, lit, declare
+
+
+def decision(index, expected, result, forged=False, overflow=False, get_d=False):
+    source = "magma-string-n4" if get_d else "magma-list-deep-n21"
+    stop = "List.getD" if get_d else "instInhabitedNat"
+    replace = ("List.getD" if get_d else GET) if forged else None
+    rows, one, call, lit, declare = probes(source, stop, replace)
     nat = call("Nat")
     xs = call("List.nil", nat, us=[0])
     for a in (7, 3):
@@ -91,6 +97,47 @@ def decision(index, expected, result, forged=False, overflow=False, get_d=False)
     want = call("Bool.true" if result else "Bool.false")
     declare("decisionProbe", call("Eq", call("Bool"), test, want, us=[one]),
             call("Eq.refl", call("Bool"), want, us=[one]))
+    return rows
+
+
+def arithmetic(wrong):
+    rows, one, call, lit, declare = probes("gf3-matrix-product", "Nat.pow")
+    boolean, true = call("Bool"), call("Bool.true")
+
+    def check(test, expected=True):
+        prop = call("Eq", boolean, test, true, us=[one])
+        result = call("Decidable.decide", prop, call("instDecidableEqBool", test, true))
+        want = true if expected else call("Bool.false")
+        declare("natProbe" + str(len(rows)), call("Eq", boolean, result, want, us=[one]),
+                call("Eq.refl", boolean, want, us=[one]))
+
+    a, b = 2**128 + 2**71 + 13, 2**65 + 11
+    for op, x, y, z in [
+        ("add", 2**32 - 1, 1, 2**32), ("mul", 2**32 - 1, 2**32 - 1, (2**32 - 1)**2),
+        ("sub", b, a, 0), ("add", a, b, a+b), ("sub", a, b, a-b), ("mul", a, b, a*b),
+        ("div", a, b, a//b), ("mod", a, b, a%b), ("div", a, 0, 0), ("mod", a, 0, a),
+        ("land", a, b, a&b), ("lor", a, b, a|b), ("xor", a, b, a^b),
+        ("pow", 3, 81, 3**81), ("pow", 0, 0, 1),
+        ("shiftRight", 7, 32, 0), ("shiftLeft", a, 63, a << 63),
+        ("shiftRight", a, 65, a >> 65), ("shiftRight", a, 2**32, 0),
+    ]:
+        check(call("Nat.beq", call("Nat." + op, lit(x), lit(y)), lit(z)))
+    check(call("Nat.ble", lit(a), lit(b)), False)
+    check(call("Nat.ble", lit(b), lit(a)))
+    for x in [2**32 - 1, 2**64 - 1, a]:
+        succ = call("Nat.succ", lit(x))
+        # strictN reassembles a numeral from the fields of its constructor.
+        strict = call("Gf3Bench.strictN", succ, call("id", call("Nat"), us=[one]))
+        check(call("Nat.beq", strict, lit(x+1)))
+
+    # Keep a computed left operand live across repeated collections on
+    # the right. Dropping the high limbs would also give the wrong verdict.
+    left = call("Nat.add", lit(a-1), lit(1))
+    right = lit(a if not wrong else a % 2**64)
+    for _ in range(80):
+        shifted = call("Nat.shiftLeft", right, lit(2_000_000))
+        right = call("Nat.shiftRight", shifted, lit(2_000_000))
+    check(call("Nat.beq", left, right))
     return rows
 
 
@@ -115,8 +162,14 @@ def main():
                 raise SystemExit(log)
             return log
 
-        # Include the empty tail, a replacement definition, and a sum that
-        # must fall back rather than wrap around to 2.
+        for wrong in [False, True]:
+            rows = arithmetic(wrong)
+            path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+            compare(int(wrong))
+            print(f"ok large arithmetic {wrong=}")
+
+        # Include the empty tail, a replacement definition, and a sum
+        # that must not wrap around to 2.
         for index, expected, actual, forged, overflow in [
             (0, 3, True, False, False), (1, 3, False, False, False),
             (2, 0, True, False, False), (1, 7, True, False, False),
@@ -149,6 +202,7 @@ def main():
     # Bound work rather than elapsed time. A retry in the reference kernel
     # could otherwise hide a lost shortcut.
     for case, steps in [("perf/magma-list-deep-n36", 3_000_000),
+                        ("perf/gf3-matrix-product", 1_000_000),
                         ("perf/magma-list-pair-n21", 50_000),
                         ("perf/magma-list-pair-n7", 50_000),
                         ("other/nat-lit-offset", 50_000),

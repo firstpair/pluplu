@@ -14,6 +14,22 @@ def rnd(bits):
     return v
 import math
 out = []
+# Touching copies of b can share a limb. An overlap of even one bit,
+# or a second bit in a nonzero limb, needs the ordinary product.
+for width in [65, 127, 128, 129, 511, 512, 513, 1801]:
+    b = (1 << width) - 1
+    for start in [0, 1, 63]:
+        for gap in [width-1, width, width+1]:
+            a = sum(1 << (start + i*gap) for i in range(10))
+            for x in [a, a | (1 << (start + 7*gap + 1))]:
+                out.append(f"mul {x} {b} {x*b}")
+# A carry starting in any position of a group and continuing to the end.
+for i in range(16):
+    a = (1 << 1024) - 1
+    b = 1 << (64*i)
+    out.append(f"add {a} {b} {a+b}")
+    even = a // 3
+    out.append(f"add {even} {2*even | b} {a+b}")
 sizes = [0, 1, 7, 63, 64, 65, 127, 128, 129, 200, 640, 1900, 2048, 4097, 9000, 20000, 70000]
 for _ in range(2500):
     a = max(0, rnd(random.choice(sizes))); b = max(0, rnd(random.choice(sizes)))
