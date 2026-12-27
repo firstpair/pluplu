@@ -674,6 +674,25 @@ V FK::whnf(V v) {
   return whnf_miss(v);
 }
 
+void FK::find_field_row(FieldRow& f, const Decl* d, u32 sname, u32 idx) {
+  field_rows_used = true;
+  f = FieldRow{d, sname, idx, NONE, 0, 0};
+  if (!closed_row(d->value)) return;
+  u32 row = d->value, n = 0, lets = 0, m = 0;
+  for (; node_tag(G.nodes[row].w) == T_LAM; n++) row = G.nodes[row].b;
+  for (; node_tag(G.nodes[row].w) == T_LET; lets++) row = G.nodes[row].c;
+  if (n > 0xFFFF || lets >= 60) return;
+  u32 h = row;
+  for (; node_tag(G.nodes[h].w) == T_APP; m++) h = G.nodes[h].a;
+  if (node_tag(G.nodes[h].w) != T_CONST) return;
+  const Decl* c = find(G.nodes[h].a);
+  if (!c || c->kind != DK_CTOR || c->n1 != sname || (u64)c->n3 + idx >= m) return;
+  for (u32 i = m - 1 - (c->n3 + idx); i > 0; i--) row = G.nodes[row].a;
+  f.row = G.nodes[row].b;
+  f.arity = (u16)n;
+  f.lets = (u16)lets;
+}
+
 // A field of the structure that s reduces to; 0 if it does not get that far.
 // Most structures are instances, and their definitions say outright how they
 // are made of their fields, twenty of them at times. Then this one is read where
@@ -692,51 +711,33 @@ V FK::read_field(V s, u32 sname, u32 idx) {
     }
     const Decl* d = is_delta(s);
     const u32 n = nargs(s);
-    u32 row = d->value, k = 0, lets = 0;
-    while (k < n && node_tag(G.nodes[row].w) == T_LAM) {
-      row = G.nodes[row].b;
-      k++;
+    const FieldRow f = field_row(d, sname, idx);
+    if (f.row == NONE || f.arity != n) {
+      unfold(s, &s);
+      continue;
     }
-    u32 body = row;
-    while (node_tag(G.nodes[body].w) == T_LET) {
-      body = G.nodes[body].c;
-      lets++;
+    u64 cx = (u64)n << 32 | sub_of(head(s));
+    const V* as = n ? rest(s) : nullptr;
+    if (LIKELY(!f.lets)) return keep(s, eval(f.row, as, cx, wait));
+    // Of the lets only those that the field mentions, or another of these.
+    // Bit i: the i-th let from inside.
+    u32 row = d->value, lr[60];
+    for (u32 i = 0; i < n; i++) row = G.nodes[row].b;
+    for (u32 i = f.lets; i-- > 0; row = G.nodes[row].c) lr[i] = G.nodes[row].b;
+    const u64 all = (1ull << f.lets) - 1;
+    u64 need = reads(f.row) & all;
+    for (u32 i = 0; i < f.lets; i++)
+      if ((need >> i) & 1u) need |= (reads(lr[i]) << (i + 1)) & all;
+    V* const save = fsp;
+    V* t = grow_frame(as, cx, f.lets);
+    for (u32 i = f.lets; i-- > 0;) {
+      const V x = (need >> i) & 1u ? eval(lr[i], t, cx, wait) : PH;
+      *--t = x;
+      cx += CELL;
     }
-    u32 h = body, m = 0;
-    while (node_tag(G.nodes[h].w) == T_APP) {
-      h = G.nodes[h].a;
-      m++;
-    }
-    if (k == n && lets < 60 && node_tag(G.nodes[h].w) == T_CONST) {
-      const Decl* c = find(G.nodes[h].a);
-      if (c && c->kind == DK_CTOR && c->n1 == sname && (u64)c->n3 + idx < m) {
-        for (u32 i = m - 1 - (c->n3 + idx); i > 0; i--) body = G.nodes[body].a;
-        const u32 fr = G.nodes[body].b;
-        need_closed(d->value);
-        u64 cx = (u64)n << 32 | sub_of(head(s));
-        const V* as = n ? rest(s) : nullptr;
-        if (!lets) return keep(s, eval(fr, as, cx, wait));
-        // Of the lets only those that the field mentions, or another of these.
-        // Bit i: the i-th let from inside.
-        u32 lr[60];
-        for (u32 i = lets, q = row; i-- > 0; q = G.nodes[q].c) lr[i] = G.nodes[q].b;
-        const u64 all = (1ull << lets) - 1;
-        u64 need = reads(fr) & all;
-        for (u32 i = 0; i < lets; i++)
-          if ((need >> i) & 1u) need |= (reads(lr[i]) << (i + 1)) & all;
-        V* const save = fsp;
-        V* t = grow_frame(as, cx, lets);
-        for (u32 i = lets; i-- > 0;) {
-          const V x = (need >> i) & 1u ? eval(lr[i], t, cx, wait) : PH;
-          *--t = x;
-          cx += CELL;
-        }
-        r = eval(fr, t, cx, wait);
-        fsp = save;
-        return keep(s, r);
-      }
-    }
-    unfold(s, &s);
+    r = eval(f.row, t, cx, wait);
+    fsp = save;
+    return keep(s, r);
   }
 }
 

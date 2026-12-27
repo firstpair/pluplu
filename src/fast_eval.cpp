@@ -515,17 +515,15 @@ u32 FK::mk_levels(const Lv* ls, u32 n) {
 u32 FK::mk_sub(const u32* pnames, u32 n, u32 list) {
   if (UNLIKELY(LP[list] != n)) fast_fail("universe level count mismatch");
   if (n == 0) return 0;
-  u64 hh = hstep(0xBE5466CF34E90C6Cull, list);
-  for (u32 k = 0; k < n; k++) hh = hstep(hh, pnames[k]);
-  u32 h = hfin(hh);
+  // Lists of parameters are nearly always the same if they are equal.
+  u32 h = hfin(hstep(hstep(0xBE5466CF34E90C6Cull, list), (u64)(uintptr_t)pnames));
   u32 i = h & subt.mask;
   for (;;) {
     HTab::Slot s = subt.t[i];
     if (!s.id) break;
     if (s.h == h) {
       const Sub& x = subs[s.id];
-      if (x.list == list && x.n == n && (x.names == pnames || memcmp(x.names, pnames, (size_t)n * 4) == 0))
-        return s.id;
+      if (x.list == list && x.names == pnames && x.n == n) return s.id;
     }
     i = (i + 1) & subt.mask;
   }
@@ -538,6 +536,18 @@ u32 FK::mk_sub(const u32* pnames, u32 n, u32 list) {
 }
 
 Lv FK::lvl(u32 gid, u32 sub) {
+  const LevelEnt& e = G.levels[gid];
+  if (LIKELY(e.kind == L_PARAM)) {
+    const Sub& S = subs[sub];
+    for (u32 i = 0; i < S.n; i++) {
+      if (S.names[i] == e.a) {
+        const Lv r = LP.d[S.list + 1 + i];
+        DCHECK(L.normalize(r) == r);
+        return r;
+      }
+    }
+    fast_fail("undeclared universe parameter");
+  }
   if (!(G.level_flags[gid] & LV_PARAM)) return L.normalize(L.import(gid));
   if (sub == 0) fast_fail("universe parameter where none is declared");
   LvSlot& s = lvc[spot((u64)sub << 32 | gid, drop.level)];
@@ -1010,6 +1020,7 @@ void FK::init() {
   named = (NamedSlot*)reserve_pages(sizeof(NamedSlot) << full.constant);
   cvc = (ConstSlot*)reserve_pages(sizeof(ConstSlot) << full.constant);
   eq_last = (u64*)reserve_pages(sizeof(u64) << full.equal);
+  field_rows = (FieldRow*)reserve_pages(sizeof(FieldRow) * FIELD_ROWS);
   set_places(k);
   closed_limit = 3u << 20;      // 24 MB
   open_limit = 3u << 18;        // 6 MB
@@ -1108,6 +1119,10 @@ void FK::reset_session() {
   c_major.clear();
   stk.clear();
   clear_closed_caches();
+  if (field_rows_used) {            // it depends on which constructors are there
+    memset((void*)field_rows, 0, sizeof(FieldRow) * FIELD_ROWS);
+    field_rows_used = false;
+  }
   for (u32 i = 0; i < WKI_COUNT; i++) wkv[i] = 0;
   if (rd_count > (1u << 18)) {
     memset((void*)rds, 0xFF, ((size_t)rd_mask + 1) * sizeof(RdSlot));

@@ -222,7 +222,8 @@ struct ListTable {
     slot = nullptr;
   }
 };
-ListTable g_lists;
+ListTable g_lists;    // the levels of constants
+ListTable g_params;   // the parameters of declarations: names, which may get other ids in the end
 
 FORCE_INLINE u32 row_word(u32 id) { return __atomic_load_n(&G.nodes[id].w, __ATOMIC_ACQUIRE); }
 
@@ -704,13 +705,14 @@ struct Worker {
     if (n) memcpy(p + 1, v, n * 4);
     return p;
   }
-  // The levels of a constant. Most constants share theirs with many others.
-  const u32* keep_levels(const u32* us, size_t n) {
+  // The levels of a constant, or the parameters of a declaration. Most share
+  // theirs with many others, and equal lists are nearly always kept once.
+  const u32* keep_once(const ListTable& table, const u32* us, size_t n) {
     u64 h = n;
     for (size_t i = 0; i < n; i++) h = (h ^ us[i]) * 0x9E3779B97F4A7C15ull, h ^= h >> 32;
     const u32* own = nullptr;
     for (u32 k = 0; k < ListTable::TRIES; k++) {
-      std::atomic<const u32*>& s = g_lists.slot[(h + k) & g_lists.mask];
+      std::atomic<const u32*>& s = table.slot[(h + k) & table.mask];
       const u32* p = s.load(std::memory_order_acquire);
       if (!p) {
         if (!own) own = keep_list(us, n);
@@ -762,7 +764,7 @@ struct Worker {
     put(ie, w, (u32)v, (u32)(v >> 32), c);
   }
   void put_const(u64 ie, u32 name, const u32* us, size_t n) {
-    const u32* l = n ? keep_levels(us, n) : NO_LEVELS;
+    const u32* l = n ? keep_once(g_lists, us, n) : NO_LEVELS;
     u64 v = (u64)(uintptr_t)l;
     put(ie, T_CONST, name, (u32)v, (u32)(v >> 32));
     ck->crefs.push((ie << 32) | name);
@@ -1379,7 +1381,7 @@ struct Worker {
   }
   void finish_lps(D& x) {
     x.d.nlp = x.lps_n;
-    x.d.lps = keep_list(list.d + x.lps_at, x.lps_n) + 1;
+    x.d.lps = keep_once(g_params, list.d + x.lps_at, x.lps_n) + 1;
   }
   void hints(D& x) {
     if (at() == '"') {
@@ -3086,6 +3088,7 @@ struct Reader {
     names_there = last("{\"in\":", 6, 0, G.name_cap);
     tables.add((void*)g_copies.slot, g_copies.bytes);
     tables.add((void*)g_lists.slot, (size_t)(g_lists.mask + 1) * 8);
+    tables.add((void*)g_params.slot, (size_t)(g_params.mask + 1) * 8);
     rows.add((void*)G.nodes.p, (size_t)rows_there * sizeof(Row));
     if (!names_there) return;
     make_name_index(names_there);
@@ -3362,6 +3365,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   G.nodes.p = (Row*)reserve_pages((size_t)ecap * sizeof(Row));
   g_copies.open(R.size);
   g_lists.open(R.size);
+  g_params.open(R.size / 64);
   G.names[0].pre = 0;
   G.names[0].len_kind = 0;
   G.names[0].str = (const u8*)"";
@@ -3423,6 +3427,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   }
   close(R.fd);
   g_lists.close();
+  g_params.close();
   double t1 = now_seconds();
 
   if (R.misfit || R.failed.load()) {

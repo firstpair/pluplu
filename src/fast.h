@@ -654,6 +654,21 @@ struct FK {
     return f;
   }
   static void find_field_fn(FieldFn& f, const Decl* d);
+  // An instance is a definition that says outright what the fields of its
+  // structure are, behind its own arguments and maybe some lets: how many these
+  // are, and the row of one of the fields. To find it anew means to walk over
+  // all the fields behind it, twenty at times. Row NONE: it does not say so.
+  struct FieldRow { const Decl* d; u32 sname, idx, row; u16 arity, lets; };
+  static const u32 FIELD_ROWS = 1024;
+  FieldRow* field_rows = nullptr;
+  bool field_rows_used = false;
+  FORCE_INLINE const FieldRow& field_row(const Decl* d, u32 sname, u32 idx) {
+    static_assert(FIELD_ROWS == 1u << 10);
+    FieldRow& f = field_rows[((u32)(d - G.decls) * 0x9E3779B1u + idx * 0x85EBCA77u) >> 22];
+    if (UNLIKELY(f.d != d || f.idx != idx || f.sname != sname)) find_field_row(f, d, sname, idx);
+    return f;
+  }
+  void find_field_row(FieldRow& f, const Decl* d, u32 sname, u32 idx);
   // A call of one, with all its arguments?
   FORCE_INLINE bool is_field_call(V v) {
     if (tag(v) != V_APP || !may_unfold(v)) return false;
