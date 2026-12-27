@@ -13,6 +13,7 @@ struct BN {
 // Results are allocated in the arena given.
 const BN* bn_from_u64(Arena& A, u64 v);
 const BN* bn_from_limbs(Arena& A, const u64* d, size_t n);   // normalizes
+const BN* bn_copy(Arena& A, const BN* a);                  // preserves an optional limb index
 // Decimal digits only; the caller has validated them. Leading zeros allowed.
 const BN* bn_from_decimal(Arena& A, const u8* s, size_t len);
 const BN* bn_from_bytes_le(Arena& A, const u8* s, size_t len);

@@ -35,7 +35,9 @@ int main(int argc, char** argv) {
       r = bn_shr_and(A, a, strtoull(tok[4].c_str(), nullptr, 10), bn_index(A, b));
       if (op == "shr_mul") {
         const BN* c = bn_from_decimal(A, (const u8*)tok[5].data(), tok[5].size());
-        r = bn_mul(A, r, c);
+        const BN* copy = bn_copy(A, r);
+        if (copy->nz != r->nz || !bn_eq(copy, r)) return 1;
+        r = bn_mul(A, copy, c);
       }
     }
     else if (op == "and") r = bn_and(A, a, b);

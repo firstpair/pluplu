@@ -126,8 +126,7 @@ struct Machine {
         auto& item = nums->table[c.x];
         if (item.moved == NONE) {
           // A pending shift is nonzero, so bn_shr copies into the new space.
-          const BN* v = item.shift ? bn_shr(dest.digits, item.value, item.shift)
-                                   : bn_from_limbs(dest.digits, item.value->d, item.value->n);
+          const BN* v = item.shift ? bn_shr(dest.digits, item.value, item.shift) : bn_copy(dest.digits, item.value);
           item.moved = dest.add(v);
           if (dest.digits.total > DIGITS / 2) stop();
         }

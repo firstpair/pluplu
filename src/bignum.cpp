@@ -11,6 +11,13 @@ static FORCE_INLINE BN* bn_new(Arena& A, size_t n) {
   return r;
 }
 
+const BN* bn_copy(Arena& A, const BN* a) {
+  const size_t words = (size_t)a->n + a->nz;
+  BN* r = bn_new(A, words);
+  memcpy(r, a, 8 + words * 8);
+  return r;
+}
+
 static FORCE_INLINE void bn_trim(BN* r) {
   u32 n = r->n;
   while (n && r->d[n - 1] == 0) n--;
