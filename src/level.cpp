@@ -198,6 +198,7 @@ void Levels::reset() {
   // Forget the imports: clear only what was touched.
   for (u32 i = 0; i < imp_touched.n; i++) imp[imp_touched[i]] = 0;
   imp_touched.clear();
+  memset(answers, 0, sizeof answers);
   zero = mk(L_ZERO, 0, 0);
   one = mk(L_SUCC, zero, 0);
 }
@@ -603,39 +604,42 @@ struct Canon {
     }
   }
 
-  // normalizeAux for the level `imax u r`.
-  void aux_imax(Lv u, Lv r, const std::vector<u32>& path, u64 k) {
+  // normalizeAux for the levels `imax u r`, u each of `lefts` from `from` on.
+  // Lean goes through `imax u (imax x y)` as `imax u y` and `imax x y`, which
+  // takes 2^n steps if n of them are nested. What is added to the form is only
+  // ever a maximum, so that going through y once for both of them gives the same.
+  std::vector<Lv> lefts;
+  void aux_lefts(size_t from, const std::vector<u32>& path, u64 k) {
+    const size_t end = lefts.size();
+    for (size_t i = from; i < end; i++) aux(lefts[i], path, k);
+  }
+  void aux_imax(size_t from, Lv r, const std::vector<u32>& path, u64 k) {
     const LEnt& e = L.v[r];
     switch (e.kind) {
       case L_ZERO: add_const(k, path); break;
-      case L_SUCC: {
-        Lv inner = e.a;
-        aux(u, path, k);
-        aux(inner, path, k + 1);
+      case L_SUCC:
+        aux_lefts(from, path, k);
+        aux(e.a, path, k + 1);
         break;
-      }
-      case L_MAX: {
-        Lv x = e.a, y = e.b;
-        aux_imax(u, x, path, k);
-        aux_imax(u, y, path, k);
+      case L_MAX:
+        aux_imax(from, e.a, path, k);
+        aux_imax(from, e.b, path, k);
         break;
-      }
-      case L_IMAX: {
-        Lv x = e.a, y = e.b;
-        aux_imax(u, y, path, k);
-        aux_imax(x, y, path, k);
+      case L_IMAX:
+        lefts.push_back(e.a);
+        aux_imax(from, e.b, path, k);
+        lefts.pop_back();
         break;
-      }
       default: {
         u32 var = e.a;
         std::vector<u32> p2;
         if (ordered_insert(var, path, p2)) {
           add_const(k, path);
           add_node(var, k, p2);
-          aux(u, p2, k);
+          aux_lefts(from, p2, k);
         } else {
           if (k != 0) add_var(var, k, path);
-          aux(u, path, k);
+          aux_lefts(from, path, k);
         }
         break;
       }
@@ -652,7 +656,11 @@ struct Canon {
         aux(y, path, k);
         break;
       }
-      case L_IMAX: aux_imax(e.a, e.b, path, k); break;
+      case L_IMAX:
+        lefts.push_back(e.a);
+        aux_imax(lefts.size() - 1, e.b, path, k);
+        lefts.pop_back();
+        break;
       default: {
         u32 var = e.a;
         std::vector<u32> p2;
@@ -767,10 +775,14 @@ bool Levels::is_equiv(Lv a, Lv b) {
   Lv an = normalize(a);
   Lv bn = normalize(b);
   if (an == bn) return true;
+  Answer& known = answers[(((u64)an << 32 | bn) * 0x9E3779B97F4A7C15ull) >> 56];
+  if (known.a == an && known.b >> 1 == bn) return known.b & 1;
   Canon ca(*this), cb(*this);
   ca.normalize(an);
   cb.normalize(bn);
-  return ca.equals(cb);
+  const bool same = ca.equals(cb);
+  known = Answer{an, bn << 1 | (u32)same};
+  return same;
 }
 
 bool Levels::geq_go(Lv u, Lv w) {

@@ -66,6 +66,10 @@ struct Levels {
   u32* imp = nullptr;        // export level id -> local id + 1
   Vec<u32> imp_touched;
   Vec<u32> norm;             // local id -> normalize(id) + 1, or 0
+  // Two normalized levels that are not the same, and in the last bit if they are
+  // equal all the same. Nine of ten such questions have been asked just before.
+  struct Answer { Lv a; u32 b; };
+  Answer answers[256];
   // substitution in progress
   Vec<u32> sub_gen, sub_val;
   u32 gen = 0;
