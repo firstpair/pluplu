@@ -159,6 +159,8 @@ struct RStore {
   E import(u32 gid);
 
  private:
+  E add_node(u32 where, Node x, u32 let);
+  void set_class(E id);
   E intern(u32 w, u32 a, u32 b, u32 c, u32 d);
   u64 node_hash(u32 w, u32 a, u32 b, u32 c, u32 d) const;
   u64 cls_hash(u32 id) const;

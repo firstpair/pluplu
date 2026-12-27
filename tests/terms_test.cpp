@@ -1,0 +1,53 @@
+// Applications must be interned by the same key before and after a resize.
+// Build with src/base.cpp, src/bignum.cpp, src/level.cpp and src/ref_term.cpp.
+#include "../src/ref.h"
+#include <cassert>
+#include <cstdio>
+
+Store G;
+u32 find_name_str(u32, const u8*, size_t) { return NONE; }
+u32 find_name_num(u32, u64) { return NONE; }
+u32 export_let_name(u32) { return 0; }
+
+int main() {
+  RStore s;
+  s.init();
+  for (u32 round = 0; round < 5; round++) {
+    const bool apart = round & 1;
+    s.reset(apart);
+    E a = s.mk_sort(s.lv.zero);
+    constexpr u32 size = 386;
+    Vec<E> xs, apps;
+    for (u32 i = 0; i < size; i++) xs.push(s.mk_bvar(i));
+
+    // Insert enough distinct pairs to grow the table several times.
+    for (u32 i = 0; i < size; i++) {
+      for (u32 j = 0; j < size; j++) {
+        E v = s.mk_app(xs[i], xs[j]);
+        assert(s.is_app(v) && s.app_fn(v) == xs[i] && s.app_arg(v) == xs[j]);
+        assert(s.lbr(v) == 1 + (i > j ? i : j));
+        apps.push(v);
+      }
+    }
+    const u32 count = s.n.n;
+    for (u32 i = size; i-- > 0;)
+      for (u32 j = size; j-- > 0;)
+        assert(s.mk_app(xs[i], xs[j]) == apps.pop());
+    assert(count == s.n.n);
+
+    // Nested inductives keep names apart but still compare modulo names.
+    for (u32 i = 1; i < size; i++) {
+      E x = s.mk_pi(i, a, xs[i]), y = s.mk_pi(i + 1, a, xs[i]);
+      E p = s.mk_app(x, a), q = s.mk_app(y, a);
+      assert((p != q) == apart && s.eq(p, q));
+      E l = s.mk_let(apart ? i : 0, a, x, p, false);
+      E m = s.mk_let(apart ? i + 1 : 0, a, y, q, false);
+      p = s.mk_app(p, l);
+      q = s.mk_app(q, m);
+      assert((p != q) == apart && s.eq(p, q));
+      assert(!s.eq(s.mk_app(q, p), s.mk_app(p, x)));
+      assert(s.mk_app(p, a) != s.mk_app(a, p));
+    }
+  }
+  puts("application keys and classes agree");
+}
