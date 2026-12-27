@@ -233,7 +233,7 @@ NOINLINE V FK::intern_block(Tier& T, NearLine& L, u32 h, u32 w, u64 first, const
 }
 // A block for L, or one of four times as many lines in place of the one it
 // has. What was in one line goes to four, and so there is room.
-bool FK::larger_block(Tier& T, NearLine& L) {
+NOINLINE bool FK::larger_block(Tier& T, NearLine& L) {
   const u32 had = L.n, bits = (had >> 4 & 31u) + 2, lines = 1u << bits;
   if (bits > BLOCK_BITS || T.nblocks + lines > BLOCK_LINES) return false;
   NearLine* const to = T.blocks + T.nblocks;
@@ -803,7 +803,7 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
 }
 
 // An open row whose value is not known is nearly always an application.
-template <> NOINLINE V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi) {
+template <> NOINLINE V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait) {
   const u64 before = left_out;
   V v;
   if (LIKELY(row_tag(row) == T_APP)) {
@@ -814,7 +814,7 @@ template <> NOINLINE V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx,
   } else {
     v = eval_miss(row, top, cx);
   }
-  const vec::Key key{lo, hi};
+  const vec::Key key = vec::kept(wait);
   if (!vec::is_key(e->key, key)) vec::put_key(e->key, key);
   e->val = v | mark<VALUE>(before);
   return v;

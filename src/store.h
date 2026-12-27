@@ -152,8 +152,20 @@ static const u32 CREF_STR = 0xFFFFFFFEu;
 // ---------------------------------------------------------------------------
 // The store.
 
+// The rows by their ids. A row's address takes one addition and the scale that
+// the access has anyhow. FTLC multiplies an index by 24 instead, and all that
+// waits for the row waits longer.
+struct Rows {
+  Row* p = nullptr;
+  FORCE_INLINE Row& operator[](size_t i) const {
+    static_assert(sizeof(Row) == 24);
+    const size_t words = i + 2 * i;
+    return *(Row*)((char*)p + 8 * words);
+  }
+};
+
 struct Store {
-  Row* nodes = nullptr;
+  Rows nodes;
   u32 nnodes = 0;
   u32 node_cap = 0;
   NameEnt* names = nullptr;

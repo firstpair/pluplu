@@ -374,9 +374,11 @@ struct FK {
   FORCE_INLINE bool is_value(V id, u32 w, u64 first, const u32* p, u32 k) const {
     const char* r = mem + (size_t)id * 8;
     if (load32(r) != w || load64(r + 24) != first) return false;
-    u32 j = 1;
-    while (j < k && load64(r + 24 + 8 * (size_t)j) == load64(p + 2 * j - 2)) j++;
-    return j == k;
+    if (k > 1 && load64(r + 32) != load64(p)) return false;   // rarely more than these two
+    if (k > 2 && load64(r + 40) != load64(p + 2)) return false;
+    for (u32 j = 3; UNLIKELY(j < k); j++)
+      if (load64(r + 24 + 8 * (size_t)j) != load64(p + 2 * j - 2)) return false;
+    return true;
   }
   u32 words(V v);
   void more_room(Tier& T, u32 units);
@@ -547,7 +549,7 @@ struct FK {
 
   enum Kind { VALUE, TYPE, TYPE_CHECKED };
   template <Kind K> V cached(u32 row, const V* top, u64 cx);
-  template <Kind K> V cached_miss(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi);
+  template <Kind K> V cached_miss(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
   template <Kind K> V cached_far(u32 row, const V* top, u64 cx);
   template <Kind K> V cached_run(u32 row, const V* top, u64 cx);
   FORCE_INLINE void count_hit() {
@@ -733,8 +735,8 @@ struct FK {
 template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx);
 template <> V FK::miss<FK::TYPE>(u32 row, const V* top, u64 cx);
 template <> V FK::miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx);
-template <> V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi);
-template <> V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi);
+template <> V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
+template <> V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
 extern template V FK::type_closed<false>(u32 row, u32 sub);
 extern template V FK::type_open<false>(u32 row, const V* top, u64 cx);
 
@@ -746,7 +748,7 @@ template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
   // At least one bit is set, unless the row reads further than its word shows.
   if (UNLIKELY(vec::count(m) > KEY_VALUES || (m & SUP_OVF) || !vec::near(m))) return cached_far<K>(row, top, cx);
   const vec::Key key = vec::near_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
-  Loose* const e = &loose[(u64)vec::hash(key) << 32 >> drop.loose];
+  Loose* const e = &loose[vec::place(key, drop.loose)];
   if (LIKELY(vec::is_key(e->key, key))) {
     const u32 had = K == VALUE ? e->val : e->typ;
     if (LIKELY(had != 0) && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
@@ -755,13 +757,13 @@ template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
       return had & ID_MASK;
     }
   }
-  return cached_miss<K>(row, top, cx, e, key.lo, key.hi);
+  return cached_miss<K>(row, top, cx, e, vec::keep(key));
 }
 
-template <FK::Kind K> NOINLINE V FK::cached_miss(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi) {
+template <FK::Kind K> NOINLINE V FK::cached_miss(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait) {
   const u64 before = left_out;
   const V v = miss<K>(row, top, cx);
-  const vec::Key key{lo, hi};
+  const vec::Key key = vec::kept(wait);
   if (!vec::is_key(e->key, key)) vec::put_key(e->key, key);   // both not known
   (K == VALUE ? e->val : e->typ) = v | mark<K>(before);
   return v;
@@ -777,7 +779,7 @@ template <FK::Kind K> NOINLINE V FK::cached_far(u32 row, const V* top, u64 cx) {
   const u64 m = reads(row);
   if (UNLIKELY(vec::count(m) - 1 >= KEY_VALUES || m >> 63)) return cached_run<K>(row, top, cx);
   const vec::Key key = vec::far_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
-  Loose* const e = &loose[(u64)vec::hash(key) << 32 >> drop.loose];
+  Loose* const e = &loose[vec::place(key, drop.loose)];
   if (vec::is_key(e->key, key)) {
     const u32 had = K == VALUE ? e->val : e->typ;
     if (LIKELY(had != 0) && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
@@ -786,7 +788,7 @@ template <FK::Kind K> NOINLINE V FK::cached_far(u32 row, const V* top, u64 cx) {
       return had & ID_MASK;
     }
   }
-  return cached_miss<K>(row, top, cx, e, key.lo, key.hi);
+  return cached_miss<K>(row, top, cx, e, vec::keep(key));
 }
 
 // The same for rows that read more: a record in the store holds what is known.

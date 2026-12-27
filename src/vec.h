@@ -157,11 +157,15 @@ FORCE_INLINE u32 spread(u64 m, const u32* src, u32* dst) {
 FORCE_INLINE u32 hash_words(u32 w, u64 first, const u32* p, u32 k) {
 #if VEC_AVX2
   u64 h = _mm_crc32_u64(w, first);
-  for (u32 i = 0; i + 1 < k; i++) h = _mm_crc32_u64(h, load64(p + 2 * i));
+  if (k > 1) h = _mm_crc32_u64(h, load64(p));   // nearly always two or three words in all
+  if (k > 2) h = _mm_crc32_u64(h, load64(p + 2));
+  for (u32 i = 3; UNLIKELY(i < k); i++) h = _mm_crc32_u64(h, load64(p + 2 * i - 2));
   return (u32)h * 0x9E3779B1u;
 #elif VEC_NEON
   u32 h = __crc32cd(w, first);
-  for (u32 i = 0; i + 1 < k; i++) h = __crc32cd(h, load64(p + 2 * i));
+  if (k > 1) h = __crc32cd(h, load64(p));
+  if (k > 2) h = __crc32cd(h, load64(p + 2));
+  for (u32 i = 3; UNLIKELY(i < k); i++) h = __crc32cd(h, load64(p + 2 * i - 2));
   return h * 0x9E3779B1u;
 #else
   u64 h = mum(first ^ 0x243F6A8885A308D3ull, (k > 1 ? load64(p) : 0) ^ ((u64)w << 32) ^ 0x13198A2E03707344ull);
@@ -176,6 +180,9 @@ FORCE_INLINE u32 hash_words(u32 w, u64 first, const u32* p, u32 k) {
 // them, 64 bytes in all, and begins at a multiple of 64. A key is two halves
 // so that it can be handed on in registers.
 //
+// Kept: a key that waits while its value is worked out. It has no alignment, for
+// FTLC would look for an aligned place on the stack in every call.
+struct Kept { u32 w[16]; };
 // near: the values are within sixteen places of each other, which needs no
 // memory to put them together.
 FORCE_INLINE bool near(u64 m) { return !(m >> __builtin_ctzll(m) >> 16); }
@@ -190,35 +197,35 @@ FORCE_INLINE __m256i pick(const u32* src, u32 m) {
   const __m256i x = _mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i*)src), ix);
   return _mm256_andnot_si256(_mm256_srai_epi32(ix, 31), x);
 }
-FORCE_INLINE __m256i second(__m128i more, u32 x, u32 y) {
-  return _mm256_inserti128_si256(_mm256_castsi128_si256(more), _mm_cvtsi64_si128((long long)((u64)y << 32 | x)), 1);
-}
+FORCE_INLINE __m128i own(u32 x, u32 y) { return _mm_cvtsi64_si128((long long)((u64)y << 32 | x)); }
 FORCE_INLINE Key near_key(u64 m, const u32* src, u32 x, u32 y) {
   const u32 z = (u32)__builtin_ctzll(m);
   m >>= z;
   src += z;
-  __m256i lo = pick(src, (u32)m & 255u);
-  __m128i more = _mm_setzero_si128();
-  if (m >> 8) {
-    const u32 k = count(m & 255u);
-    const __m256i up = _mm256_permutevar8x32_epi32(pick(src + 8, (u32)(m >> 8)),
-                                                   _mm256_load_si256((const __m256i*)SHIFT.from[k]));
-    const __m256i stay = _mm256_load_si256((const __m256i*)SHIFT.stay[k]);
-    lo = _mm256_or_si256(lo, _mm256_and_si256(up, stay));
-    more = _mm256_castsi256_si128(_mm256_andnot_si256(stay, up));
-  }
-  return Key{lo, second(more, x, y)};
+  const __m256i lo = pick(src, (u32)m & 255u);
+  const __m128i o = own(x, y);
+  // This makes the other half zero by itself. FTLC would keep a zero for it in memory.
+  if (LIKELY(!(m >> 8))) return Key{lo, _mm256_permute2x128_si256(_mm256_castsi128_si256(o), _mm256_castsi128_si256(o), 0x08)};
+  const u32 k = count(m & 255u);
+  const __m256i up = _mm256_permutevar8x32_epi32(pick(src + 8, (u32)(m >> 8)),
+                                                 _mm256_load_si256((const __m256i*)SHIFT.from[k]));
+  const __m256i stay = _mm256_load_si256((const __m256i*)SHIFT.stay[k]);
+  return Key{_mm256_or_si256(lo, _mm256_and_si256(up, stay)), _mm256_inserti128_si256(_mm256_andnot_si256(stay, up), o, 1)};
 }
 FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
-  alignas(32) u32 b[24] = {0};
+  u32 b[24];
   const u32 k = collect(m, src, b);
   for (u32 i = k; i < 12; i++) b[i] = 0;
-  return Key{_mm256_load_si256((const __m256i*)b), second(_mm_load_si128((const __m128i*)(b + 8)), x, y)};
+  b[12] = x;
+  b[13] = y;
+  b[14] = b[15] = 0;
+  return Key{_mm256_loadu_si256((const __m256i*)b), _mm256_loadu_si256((const __m256i*)(b + 8))};
 }
 // Each word of the first half times the word below it, and the sum of these.
 // Values and rows have fewer than 32 bits, so that with the constants no factor
-// is 0, which would hide the other.
-FORCE_INLINE u32 hash(const Key& k) {
+// is 0, which would hide the other. The place is what remains of 64 bits when
+// the last `drop` are gone.
+FORCE_INLINE u64 place(const Key& k, u32 drop) {
   const __m256i a = _mm256_xor_si256(k.lo, _mm256_setr_epi32((int)0x9E3779B1, (int)0xC2B2AE3D, (int)0xD6E8FEB9, (int)0x85EBCA77,
                                                              (int)0xFF51AFD7, (int)0xC4CEB9FE, (int)0xA0761D65, (int)0xE7037ED1));
   const __m256i b = _mm256_xor_si256(k.hi, _mm256_setr_epi32((int)0x8EBC6AF1, (int)0x9E6C63D1, (int)0xD1B54A33, (int)0xEB44ACCB,
@@ -226,17 +233,25 @@ FORCE_INLINE u32 hash(const Key& k) {
   const __m256i s = _mm256_add_epi64(_mm256_mul_epu32(a, b), _mm256_mul_epu32(_mm256_srli_epi64(a, 32), _mm256_srli_epi64(b, 32)));
   const __m128i t = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
   const u64 h = (u64)_mm_cvtsi128_si64(_mm_add_epi64(t, _mm_unpackhi_epi64(t, t)));
-  return (u32)((h * 0x9E3779B97F4A7C15ull) >> 32);
+  return h * 0x9E3779B97F4A7C15ull >> drop;
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
-  const __m256i a = _mm256_xor_si256(_mm256_load_si256((const __m256i*)e), k.lo);
-  const __m256i b = _mm256_xor_si256(_mm256_load_si256((const __m256i*)(e + 8)), k.hi);
-  // Not the two words that are the entry's own.
-  return _mm256_testz_si256(_mm256_or_si256(a, b), _mm256_or_si256(a, _mm256_set_epi64x(0, -1, -1, -1))) != 0;
+  const u32 a = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_load_si256((const __m256i*)e), k.lo));
+  const u32 b = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_load_si256((const __m256i*)(e + 8)), k.hi));
+  return (a & (b | 0xFF000000u)) == ~0u;   // the last two words are the entry's own
 }
 FORCE_INLINE void put_key(u32* e, const Key& k) {   // the entry's own words become 0
   _mm256_store_si256((__m256i*)e, k.lo);
   _mm256_store_si256((__m256i*)(e + 8), k.hi);
+}
+FORCE_INLINE Kept keep(const Key& k) {
+  Kept r;
+  _mm256_storeu_si256((__m256i*)r.w, k.lo);
+  _mm256_storeu_si256((__m256i*)(r.w + 8), k.hi);
+  return r;
+}
+FORCE_INLINE Key kept(const Kept& k) {
+  return Key{_mm256_loadu_si256((const __m256i*)k.w), _mm256_loadu_si256((const __m256i*)(k.w + 8))};
 }
 #elif VEC_NEON
 typedef uint8x16x2_t Half;
@@ -290,13 +305,13 @@ FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
   r.hi.val[1] = last(x, y);
   return r;
 }
-FORCE_INLINE u32 hash(const Key& k) {
+FORCE_INLINE u64 place(const Key& k, u32 drop) {
   const uint8x16_t none = vdupq_n_u8(0);
   uint8x16_t h = vaesmcq_u8(vaeseq_u8(k.lo.val[0], k.hi.val[1]));
   h = vaesmcq_u8(vaeseq_u8(h, k.lo.val[1]));
   h = vaesmcq_u8(vaeseq_u8(h, k.hi.val[0]));
   h = vaesmcq_u8(vaeseq_u8(h, none));
-  return vgetq_lane_u32(vreinterpretq_u32_u8(h), 0);
+  return vgetq_lane_u64(vreinterpretq_u64_u8(h), 0) >> drop;
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   const u8* p = (const u8*)e;
@@ -311,6 +326,12 @@ FORCE_INLINE void put_key(u32* e, const Key& k) {   // the entry's own words bec
   vst1q_u8_x2((u8*)e, k.lo);
   vst1q_u8_x2((u8*)(e + 8), k.hi);
 }
+FORCE_INLINE Kept keep(const Key& k) {
+  Kept r;
+  put_key(r.w, k);
+  return r;
+}
+FORCE_INLINE Key kept(const Kept& k) { return Key{vld1q_u8_x2((const u8*)k.w), vld1q_u8_x2((const u8*)(k.w + 8))}; }
 #else
 struct Half {
   u64 q[4];
@@ -328,11 +349,11 @@ FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
   return k;
 }
 FORCE_INLINE Key near_key(u64 m, const u32* src, u32 x, u32 y) { return far_key(m, src, x, y); }
-FORCE_INLINE u32 hash(const Key& k) {
+FORCE_INLINE u64 place(const Key& k, u32 drop) {
   u64 h = mum(k.lo.q[0] ^ k.hi.q[2] ^ 0x243F6A8885A308D3ull, k.lo.q[1] ^ 0x13198A2E03707344ull);
   h ^= mum(k.lo.q[2] ^ 0xA4093822299F31D0ull, k.lo.q[3] ^ 0x082EFA98EC4E6C89ull);
   if (k.hi.q[0] | k.hi.q[1]) h ^= mum(k.hi.q[0] ^ 0x452821E638D01377ull, k.hi.q[1] ^ 0xBE5466CF34E90C6Cull);
-  return (u32)((h * 0x9E3779B97F4A7C15ull) >> 32);
+  return h * 0x9E3779B97F4A7C15ull >> drop;
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   u64 d = 0;
@@ -341,6 +362,16 @@ FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   return d == 0;
 }
 FORCE_INLINE void put_key(u32* e, const Key& k) { memcpy(e, &k, 64); }   // the entry's own words become 0
+FORCE_INLINE Kept keep(const Key& k) {
+  Kept r;
+  memcpy(&r, &k, 64);
+  return r;
+}
+FORCE_INLINE Key kept(const Kept& k) {
+  Key r;
+  memcpy(&r, &k, 64);
+  return r;
+}
 #endif
 
 // Which of 16 bytes are t: the i-th sets bit i * STEP, or some of the bits up

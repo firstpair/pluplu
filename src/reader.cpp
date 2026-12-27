@@ -326,7 +326,7 @@ FORCE_INLINE u32 newest(u32 a, u32 b) { return (i32)a > (i32)b ? a : b; }   // V
 // Finish the row, whose own fields are written: w is the word without its
 // attributes. False if a part is not ready.
 FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
-  Row* const nodes = G.nodes;
+  const Rows nodes = G.nodes;
   Row& n = nodes[id];
   const u32 tag = w & 15u;
   const u32 MASK = ~0u << SUP_SHIFT;
@@ -2572,7 +2572,7 @@ struct Reader {
       for (size_t at = 0; at < bytes; at += step) pieces.push(Piece{(u8*)p + at, bytes - at < step ? bytes - at : step});
     };
     add((void*)g_copies.slot, g_copies.bytes);
-    add((void*)G.nodes, (size_t)rows * sizeof(Row));
+    add((void*)G.nodes.p, (size_t)rows * sizeof(Row));
   }
 
   void work(int t) {
@@ -2677,7 +2677,7 @@ int read_export(const char* path, int threads, bool verbose) {
   G.node_cap = (u32)ecap;
   G.names = (NameEnt*)reserve_pages((size_t)ncap * sizeof(NameEnt));
   G.levels = (LevelEnt*)reserve_pages((size_t)lcap * sizeof(LevelEnt));
-  G.nodes = (Row*)reserve_pages((size_t)ecap * sizeof(Row));
+  G.nodes.p = (Row*)reserve_pages((size_t)ecap * sizeof(Row));
   g_copies.open(R.size);
   g_lists.open(R.size);
   G.names[0].pre = 0;

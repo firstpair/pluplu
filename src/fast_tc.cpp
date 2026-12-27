@@ -515,7 +515,7 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
 }
 
 // An open row whose type is not known to be right is nearly always an application.
-template <> NOINLINE V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi) {
+template <> NOINLINE V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait) {
   V v;
   if (LIKELY(row_tag(row) == T_APP)) {
     FK_CHECK_STACK();
@@ -525,7 +525,7 @@ template <> NOINLINE V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, 
   } else {
     v = type_miss<true>(row, top, cx);
   }
-  const vec::Key key{lo, hi};
+  const vec::Key key = vec::kept(wait);
   if (!vec::is_key(e->key, key)) vec::put_key(e->key, key);
   e->typ = v;
   return v;
