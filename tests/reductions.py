@@ -166,6 +166,16 @@ def export(case, wrong):
 
             lhs = call("Nat.add", count(2, 3, 6), count(8, 7, 3))
             rhs = lit(31 if wrong else 49)
+        elif case == "rec predecessor":
+            # Demand just the predecessor. One result fits in a word and
+            # the other is still a big numeral. Both use the same minor.
+            step = binder(nat, binder(nat, y))
+
+            def pred(n):
+                return call("Nat.rec", motive, lit(1), step, lit(n), us=[one])
+
+            lhs = call("Nat.add", pred(2**64), pred(2**64 + 2))
+            rhs = lit(0 if wrong else 2**65)
         elif case == "rec fields":
             ty = call("List", nat, us=[0])
             xs = call("List.nil", nat, us=[0])
@@ -176,6 +186,12 @@ def export(case, wrong):
             step = binder(nat, binder(ty, binder(nat, body)))
             lhs = call("List.rec", nat, binder(ty, nat), lit(4), step, xs, us=[one, 0])
             rhs = lit(21 if wrong else 27)
+        elif case == "rec result":
+            # The minor consumes both arguments and returns a function.
+            fn = binder(nat, nat, "forallE")
+            step = binder(nat, binder(fn, call("Nat.add", y)))
+            lhs = call("Nat.rec", binder(nat, fn), binder(nat, x), step, lit(4), lit(3), us=[one])
+            rhs = lit(7 if wrong else 6)
         elif case == "rec function":
             fn = binder(nat, nat, "forallE")
             body = apply(y, call("Nat.add", x, call("Nat.succ", z)))
@@ -402,7 +418,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.ndjson"
         for case in ("iterate", "iterate nonlinear", "iterate dependent", "iterate once", "iterate overflow",
-                     "rec prefixes", "rec fields", "rec function", "rec local",
+                     "rec prefixes", "rec predecessor", "rec fields", "rec function", "rec result", "rec local",
                      "omit rec prefixes", "omit rec fields",
                      "lets nested", "lets shared",
                      "repeated add", "repeated proof", "repeated outer", "repeated def", "repeated annotation",
