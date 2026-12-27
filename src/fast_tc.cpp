@@ -361,9 +361,30 @@ static bool is_eager_reduce(u32 row) {
   return row_tag(row) == T_CONST && G.nodes[row].a == WK.eagerReduce;
 }
 
+FORCE_INLINE V FK::type_valued(u32 row, const V* top, u64 cx, V x, bool all, vec::Kept& wait) {
+  const u32 ty = at(x).ty;
+  if ((ty & TY_CHECKED) && all) {
+    count_hit();
+    return ty & ID_MASK;
+  }
+  if (all && row_tag(row) == T_APP) shown = x;
+  const V A = type_row<true>(row, top, cx, wait);
+  shown = 0;
+  if (all && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
+  return A;
+}
+FORCE_INLINE V FK::check_type(u32 row, const V* top, u64 cx, vec::Kept& wait, V* sort) {
+  const u64 before = left_out;
+  const V x = eval(row, top, cx, wait);
+  const V s = ensure_sort(type_valued(row, top, cx, x, left_out == before, wait));
+  if (sort) *sort = s;
+  return x;
+}
+
 // Check an argument against its binder's domain. Returns its value, or the
-// placeholder if no later type mentions it.
-FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need) {
+// placeholder if no later type mentions it. known: the value, if the value of
+// the whole application is known and shows all of it.
+FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need, V known) {
   vec::Kept wait;
   const u32 w = G.nodes[row].w;
   V x = PH, A;
@@ -374,20 +395,13 @@ FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V
       break;
     case T_LAM:
       check_fun(row, top, cx, eval(dom_row, dtop, dcx, wait));
-      return need ? eval(row, top, cx, wait) : PH;
+      return known ? known : need ? eval(row, top, cx, wait) : PH;
     default:
-      if (need) {
+      if (known || need) {
         const u64 before = left_out;
-        x = eval(row, top, cx, wait);
+        x = known ? known : eval(row, top, cx, wait);
         const bool all = left_out == before;
-        const u32 ty = at(x).ty;
-        if ((ty & TY_CHECKED) && all) {
-          count_hit();
-          A = ty & ID_MASK;
-          break;
-        }
-        A = type_row<true>(row, top, cx, wait);
-        if (all && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
+        A = type_valued(row, top, cx, x, all, wait);
       } else {
         A = type_row<true>(row, top, cx, wait);
       }
@@ -410,6 +424,8 @@ FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V
 static const u32 ARGS_INLINE = 24;
 
 template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
+  const V whole = CHK ? shown : 0;
+  if (CHK) shown = 0;
   vec::Kept wait;
   V* const save = fsp;
   // The rows of the arguments, last first.
@@ -442,12 +458,16 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
     V B = type_row<true>(b.b, t, cx + CELL, wait);
     close_locals(open0);
     const bool dependent = used && is_open(B);
-    *t = check_arg(ar[0], top, cx, b.a, top, cx, dependent);
+    *t = check_arg(ar[0], top, cx, b.a, top, cx, dependent, 0);
     if (dependent) B = type_row<false>(b.b, t, cx + CELL, wait);
     fsp = save;
     return B;
   }
 
+  // The values of the arguments, last first as the rows are. There may be more
+  // behind them: those that the value of the function has itself.
+  DCHECK(!whole || (tag(whole) == V_APP && nargs(whole) >= n));
+  const V* const vals = whole && tag(whole) == V_APP && nargs(whole) >= n ? rest(whole) : nullptr;
   V T = type_row<CHK>(fn, top, cx, wait);
   // For f : A → A → B and the very same lambda in both positions, one
   // check suffices. Require the same domain row and no loose variables
@@ -475,7 +495,7 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
       V* t = open_frame(T, i, &tcx);
       do {
         const Row& b = G.nodes[row_t];
-        const V x = check_arg(ar[i - 1], top, cx, b.a, t, tcx, reads0(b.b));
+        const V x = check_arg(ar[i - 1], top, cx, b.a, t, tcx, reads0(b.b), vals ? vals[i - 1] : 0);
         *--t = x;
         tcx += CELL;
         i--;
@@ -543,7 +563,7 @@ V FK::check_dom(u32 row, const V* top, u64 cx, V D) {
   const u64 before = left_out;
   const V A = eval(row, top, cx, wait);
   if (A == D && left_out == before) return A;
-  ensure_sort(type_row<true>(row, top, cx, wait));
+  ensure_sort(type_valued(row, top, cx, A, left_out == before, wait));
   if (!def_eq(A, D)) fast_fail("function type mismatch");
   return A;
 }
@@ -561,8 +581,9 @@ template <bool CHK> V FK::type_lam(u32 row, const V* top, u64 cx) {
   V* t = grow_frame(top, cx, depth);
   do {
     const Row& b = G.nodes[row];
-    ensure_sort(type_row<true>(b.a, t, cx, wait));
-    const V x = reads0(b.b) ? open_local(eval(b.a, t, cx, wait)) : PH;
+    V x = PH;
+    if (reads0(b.b)) x = open_local(check_type(b.a, t, cx, wait));
+    else ensure_sort(type_row<true>(b.a, t, cx, wait));
     *--t = x;
     cx += CELL;
     row = b.b;
@@ -589,8 +610,15 @@ template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
   const u32 row0 = row;
   do {
     const Row& b = G.nodes[row];
-    if (CHK) stk.push(at(ensure_sort(type_row<true>(b.a, t, cx, wait))).a);
-    const V x = reads0(b.b) ? open_local(eval(b.a, t, cx, wait)) : PH;
+    V x = PH, s;
+    if (CHK && reads0(b.b)) {
+      const V A = check_type(b.a, t, cx, wait, &s);
+      stk.push(at(s).a);
+      x = open_local(A);
+    } else {
+      if (CHK) stk.push(at(ensure_sort(type_row<true>(b.a, t, cx, wait))).a);
+      if (reads0(b.b)) x = open_local(eval(b.a, t, cx, wait));
+    }
     *--t = x;
     cx += CELL;
     row = b.b;
@@ -618,8 +646,7 @@ template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
 void FK::check_let(u32 row, const V* top, u64 cx) {
   vec::Kept wait;
   const Row& n = G.nodes[row];
-  ensure_sort(type_row<true>(n.a, top, cx, wait));
-  const V D = eval(n.a, top, cx, wait);
+  const V D = check_type(n.a, top, cx, wait);
   if (row_tag(n.b) == T_LAM) {
     check_fun(n.b, top, cx, D);
     return;
@@ -1597,6 +1624,7 @@ bool FK::check_decl(const Decl* d) {
   far_stk.clear();
   fsp = fend;
   eager_reduce = false;
+  shown = 0;
   run_out = nullptr;
   why = attempt(g_escape, [&] {
     if (d->nlp > canon.n) fast_fail("many universe parameters");

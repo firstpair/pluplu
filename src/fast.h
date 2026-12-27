@@ -692,7 +692,14 @@ struct FK {
   // Check a row against the type it is to have; for a function, binder by binder.
   void check_row(u32 row, const V* top, u64 cx, V type);
   void check_fun(u32 row, const V* top, u64 cx, V type);
-  V check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need);
+  V check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need, V known);
+  // The value of the application that is typed next, if it is known and shows
+  // all of the row; for type_app alone, which takes it at once.
+  V shown = 0;
+  // Check a row whose value x is known: the type. all: x shows all of the row.
+  V type_valued(u32 row, const V* top, u64 cx, V x, bool all, vec::Kept& wait);
+  // Check that a row is a type, and give its value and its sort.
+  V check_type(u32 row, const V* top, u64 cx, vec::Kept& wait, V* sort = nullptr);
   V check_dom(u32 row, const V* top, u64 cx, V D);
   void check_let(u32 row, const V* top, u64 cx);
   V ensure_sort(V t);

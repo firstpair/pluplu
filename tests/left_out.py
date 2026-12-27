@@ -48,8 +48,8 @@ def let(x, ty, value, body):
     return ("letE", x, ty, value, body)
 
 
-def proj(i, s):
-    return ("proj", i, s)
+def proj(i, s, of="S"):
+    return ("proj", i, s, of)
 
 
 TYPE = ("sort", 1)
@@ -95,7 +95,7 @@ class Export:
             return self.row(k, dict(name=0, type=self.term(t[2], scope), value=self.term(t[3], scope),
                                     body=self.term(t[4], (t[1],) + scope), nondep=False))
         assert k == "proj"
-        return self.row(k, dict(typeName=self.name("S"), idx=t[1], struct=self.term(t[2], scope)))
+        return self.row(k, dict(typeName=self.name(t[3]), idx=t[1], struct=self.term(t[2], scope)))
 
     def axiom(self, name, ty):
         ty = self.term(ty)
@@ -106,17 +106,20 @@ class Export:
         self.rows.append({"def": dict(name=n, type=ty, value=value, all=[n], hints="abbrev",
                                       levelParams=[], safety="safe")})
 
-    def structure(self):
-        """S, a structure of two fields of type A."""
-        A, S = c("A"), c("S")
-        n, mk, rec, u = self.name("S"), self.name("S.mk"), self.name("S.rec"), self.name("u")
-        self.rows.append({"il": 2, "param": u})
+    def structure(self, name, field):
+        """A structure of two fields of the same type."""
+        S, make = c(name), c(name + ".mk")
+        n, mk, rec = self.name(name), self.name(name + ".mk"), self.name(name + ".rec")
+        if "u" not in self.names:
+            self.rows.append({"il": 2, "param": self.name("u")})
+        u = self.name("u")
         ty = self.term(TYPE)
-        ctor = self.term(pi("x", A, pi("y", A, S)))
+        ctor = self.term(pi("x", field, pi("y", field, S)))
         motive = pi("s", S, ("sort", 2))
-        minor = pi("x", A, pi("y", A, app(v("M"), app(c("S.mk"), v("x"), v("y")))))
+        minor = pi("x", field, pi("y", field, app(v("M"), app(make, v("x"), v("y")))))
         rec_ty = self.term(pi("M", motive, pi("m", minor, pi("s", S, app(v("M"), v("s"))))))
-        rhs = self.term(lam("M", motive, lam("m", minor, lam("x", A, lam("y", A, app(v("m"), v("x"), v("y")))))))
+        rhs = self.term(lam("M", motive, lam("m", minor,
+                                             lam("x", field, lam("y", field, app(v("m"), v("x"), v("y")))))))
         self.rows.append({"inductive": {
             "types": [dict(all=[n], ctors=[mk], hasEta=True, hasLargeElim=True, hasProjections=True,
                            isImpredicative=False, isK=False, isRec=False, isUnsafe=False, levelParams=[],
@@ -195,6 +198,35 @@ def cases(good):
          let("g", arrows(2, A), lam("i", A, lam("h", A, v("i"))),
              let("f", arrows(2, A), lam("i", A, lam("h", A, app(v("g"), v("i"), app(const_fn(v("h")), X)))),
                  p(app(v("f"), a, a2))))),
+        ("domain of a function put to two arguments", P(a), p(app(lam("x", dom, lam("y", A, v("x"))), a, a2))),
+        ("domain of a function put to two arguments, open", pi("z", A, P(v("z"))),
+         lam("z", A, app(lam("x", app(const_fn(P(v("z"))), X), lam("y", A, v("x"))), p(v("z")), a2))),
+        ("domain of a function type", TYPE, pi("x", dom, P(v("x")))),
+        ("domain of a function type, second", TYPE, pi("x", A, pi("y", dom, P(v("y"))))),
+        ("domain of a function type, open", pi("z", A, TYPE),
+         lam("z", A, pi("h", app(const_fn(P(v("z"))), X), app(c("Q"), v("z"), v("h"))))),
+        ("type of a let by a function", P(a), let("x", dom, a, p(v("x")))),
+        ("type of a let by a function, open", pi("z", A, P(v("z"))),
+         lam("z", A, let("x", app(const_fn(P(v("z"))), X), p(v("z")), v("x")))),
+        ("domain that has to be unfolded", pi("x", A, A), lam("x", app(const_fn(c("Same")), X), v("x"))),
+        ("domain that has to be unfolded, open", pi("z", A, pi("x", P(v("z")), P(v("z")))),
+         lam("z", A, lam("x", app(const_fn(app(c("SameP"), v("z"))), X), v("x")))),
+        # Nothing is left out here, but the value of the whole says what the
+        # values of its parts are: those of the right application.
+        ("argument that no type needs", A, app(c("q"), k(k(X)))),
+        ("arguments that no type needs", A, app(c("q"), app(c("k2"), k(a), k(X)))),
+        ("arguments that no type needs, first", A, app(c("q"), app(c("k2"), k(X), k(a)))),
+        ("function that is a field", A, app(c("q"), k(app(proj(0, app(c("mkF"), X), "F"), a)))),
+        ("function that is a field, open", pi("z", A, A),
+         lam("z", A, app(c("q"), k(app(proj(0, app(c("mkF"), X), "F"), v("z")))))),
+        ("function that is applied in part", A, let("f", f_ty, app(c("k2"), a), app(c("q"), app(v("f"), X)))),
+        ("function that is applied in part, two arguments", A,
+         let("f", arrows(2, A), app(c("k3"), a), app(c("q"), app(v("f"), a2, X)))),
+        ("function that is applied in part, first of two", A,
+         let("f", arrows(2, A), app(c("k3"), a), app(c("q"), app(v("f"), X, a2)))),
+        ("function among the arguments", A, app(c("q"), app(c("use"), lam("x", A, app(c("k2"), v("x"), X))))),
+        ("function among the arguments, its domain", A, app(c("q"), app(c("use"), lam("x", dom, k(v("x")))))),
+        ("argument left out next to one that no type needs", A, app(c("q"), app(c("k2"), k(a), k(skip)))),
     ]
     # Terms that read n variables: the caches of values by what a term reads
     # have entries of several sizes.
@@ -221,7 +253,15 @@ def export(name, ty, value):
     e.axiom("p", pi("x", A, P(v("x"))))
     e.axiom("k", pi("x", A, A))
     e.axiom("use", pi("f", pi("x", A, A), A))
-    e.structure()
+    e.structure("S", A)
+    e.structure("F", pi("x", A, A))
+    e.axiom("mkF", pi("x", A, c("F")))
+    e.axiom("k2", arrows(2, A))
+    e.axiom("k3", arrows(3, A))
+    e.axiom("q", pi("x", A, app(const_fn(A), v("x"))))   # its argument is needed, though the type is A
+    e.axiom("Q", pi("x", A, pi("h", P(v("x")), TYPE)))
+    e.define("Same", TYPE, A)
+    e.define("SameP", pi("x", A, TYPE), lam("x", A, P(v("x"))))
     for n in WIDTHS:
         if name.startswith("%d variables" % n):
             e.axiom("good%d" % n, arrows(n, A))
@@ -232,6 +272,12 @@ def export(name, ty, value):
     e.define("warm3", P(k(k(a))), p(k(k(a))))
     e.define("warm4", pi("x", A, A), lam("x", A, v("x")))
     e.define("warm5", A, app(c("use"), lam("x", A, v("x"))))
+    e.define("warm6", pi("z", A, P(v("z"))), lam("z", A, p(v("z"))))
+    e.define("warm7", pi("z", A, TYPE), lam("z", A, app(c("SameP"), v("z"))))
+    e.define("warm8", A, app(c("q"), app(c("k2"), k(a), k(a))))
+    # P z and SameP z, at a variable: known to be types where a binder has them.
+    for warm, dom in ("warm9", P(v("z"))), ("warm10", app(c("SameP"), v("z"))):
+        e.define(warm, pi("z", A, TYPE), lam("z", A, pi("h", dom, app(c("Q"), v("z"), v("h")))))
     e.define("test", ty, value)
     return e.text()
 
