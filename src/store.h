@@ -171,16 +171,17 @@ static const u32 CREF_STR = 0xFFFFFFFEu;
 // ---------------------------------------------------------------------------
 // The store.
 
-// The rows by their ids. A row's address takes one addition and the scale that
-// the access has anyhow. FTLC multiplies an index by 24 instead, and all that
-// waits for the row waits longer.
+// Everywhere but in the file a row is known by its place, in units of 8 bytes:
+// three times its number. So an access takes no arithmetic but what it has
+// anyhow, and nothing has to wait for that. Numbers are for what goes by the
+// order of the file.
+static_assert(sizeof(Row) == 24);
+FORCE_INLINE u32 row_at(u32 number) { return number * 3; }
+FORCE_INLINE u32 row_number(u32 row) { return row / 3; }
+static const u32 ROWS_MAX = 0xFFFFFFF0u / 3;   // of these, also with one more, is none NONE
 struct Rows {
   Row* p = nullptr;
-  FORCE_INLINE Row& operator[](size_t i) const {
-    static_assert(sizeof(Row) == 24);
-    const size_t words = i + 2 * i;
-    return *(Row*)((char*)p + 8 * words);
-  }
+  FORCE_INLINE Row& operator[](size_t row) const { return *(Row*)((char*)p + 8 * row); }
 };
 
 // Store::level_flags. While the file is read, LV_READY says that LV_PARAM is known.

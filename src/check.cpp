@@ -446,7 +446,7 @@ static FORCE_INLINE bool rows_ahead(u32 t, u32 ntasks, u32* from, u32* to) {
 static void fetch_rows(u32 t, u32 ntasks) {
   u32 from, to;
   if (!rows_ahead(t, ntasks, &from, &to)) return;
-  for (const char *p = (const char*)&G.nodes[to], *e = (const char*)&G.nodes[from]; p > e; p -= 64)
+  for (const char *p = (const char*)&G.nodes[row_at(to)], *e = (const char*)&G.nodes[row_at(from)]; p > e; p -= 64)
     __builtin_prefetch(p - 1);
   __builtin_prefetch(&G.decls[G.tasks[t].first]);
 }
@@ -455,7 +455,7 @@ static void fetch_parts(u32 t, u32 ntasks) {
   if (!rows_ahead(t, ntasks, &from, &to)) return;
   const Rows nodes = G.nodes;
   for (u32 i = to; i-- > from;) {
-    const Row& r = nodes[i];
+    const Row& r = nodes[row_at(i)];
     __builtin_prefetch(&nodes[r.a]);   // no matter if these are no rows
     __builtin_prefetch(&nodes[r.b]);
   }

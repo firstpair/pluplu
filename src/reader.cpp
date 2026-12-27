@@ -738,7 +738,7 @@ struct Worker {
   u32 unfinished = 0;            // the first row of the chunk that is not finished yet
   FORCE_INLINE void put(u64 ie, u32 w, u32 a, u32 b, u32 c) {
     define(2, ie);
-    Row& n = G.nodes[ie];
+    Row& n = G.nodes[row_at((u32)ie)];
     put_field(n.a, a);
     put_field(n.b, b);
     put_field(n.c, c);
@@ -754,10 +754,18 @@ struct Worker {
     if (!ck->known[2]) return;
     const u32 end = ck->next[2];
     const Rows nodes = G.nodes;
-    for (u32 id = unfinished; id < end; id++) {
-      if (UNLIKELY(!finish(nodes, id))) ck->late.push(id);
+    for (u32 row = row_at(unfinished); row < row_at(end); row += row_at(1)) {
+      if (UNLIKELY(!finish(nodes, row))) ck->late.push(row);
     }
     unfinished = end;
+  }
+  // The same with the numbers of its parts in place of their places.
+  void put_parts(u64 ie, u32 tag, u32 flags, u32 a, u32 b, u32 c) {
+    const bool binder = tag == T_LAM || tag == T_PI;
+    if (tag == T_APP || binder || tag == T_LET || tag == T_MDATA) a = row_at(a);
+    if (tag == T_APP || binder || tag == T_LET) b = row_at(b);
+    if (tag == T_LET || tag == T_PROJ) c = row_at(c);
+    put(ie, tag | flags, a, b, c);
   }
   FORCE_INLINE void put_ptr(u64 ie, u32 w, const void* p, u32 c) {
     u64 v = (u64)(uintptr_t)p;
@@ -1370,7 +1378,7 @@ struct Worker {
   // Fields every declaration shares. True if the key was one of them.
   bool common(D& x, Key k) {
     if (k == kName) { once(x.seen, S_NAME); x.d.name = idref(0); return true; }
-    if (k == kType) { once(x.seen, S_TYPE); x.d.type = idref(2); return true; }
+    if (k == kType) { once(x.seen, S_TYPE); x.d.type = row_at(idref(2)); return true; }
     if (k == kLevelParams) {
       once(x.seen, S_LPS);
       x.lps_at = list.n;
@@ -1430,7 +1438,7 @@ struct Worker {
     expect('{');
     members([&](Key k) {
       if (common(x, k)) return;
-      if (k == kValue) { once(x.seen, S_VALUE); x.d.value = idref(2); }
+      if (k == kValue) { once(x.seen, S_VALUE); x.d.value = row_at(idref(2)); }
       else if (k == kAll) { once(x.seen, S_ALL); x.all_at = list.n; x.all_n = (u32)id_list(0); }
       else if (k == kHints) { once(x.seen, S_HINTS); hints(x); }
       else if (k == kSafety) {
@@ -1457,7 +1465,7 @@ struct Worker {
     expect('{');
     members([&](Key k) {
       if (common(x, k)) return;
-      if (k == kValue) { once(x.seen, S_VALUE); x.d.value = idref(2); }
+      if (k == kValue) { once(x.seen, S_VALUE); x.d.value = row_at(idref(2)); }
       else if (k == kAll) { once(x.seen, S_ALL); x.all_at = list.n; x.all_n = (u32)id_list(0); }
       else bad();
     });
@@ -1472,7 +1480,7 @@ struct Worker {
     expect('{');
     members([&](Key k) {
       if (common(x, k)) return;
-      if (k == kValue) { once(x.seen, S_VALUE); x.d.value = idref(2); }
+      if (k == kValue) { once(x.seen, S_VALUE); x.d.value = row_at(idref(2)); }
       else if (k == kAll) { once(x.seen, S_ALL); x.all_at = list.n; x.all_n = (u32)id_list(0); }
       else if (k == kIsUnsafe) { once(x.seen, S_UNSAFE); x.d.safety = boolean() ? UNSAFE : SAFE; }
       else bad();
@@ -1594,7 +1602,7 @@ struct Worker {
     members([&](Key k) {
       if (k == kCtor) { once(seen, 1); ctor = idref(0); }
       else if (k == kNfields) { once(seen, 2); nf = nat32(); }
-      else if (k == kRhs) { once(seen, 4); rhs = idref(2); }
+      else if (k == kRhs) { once(seen, 4); rhs = row_at(idref(2)); }
       else bad();
     });
     if (seen != 7) bad();
@@ -1827,7 +1835,7 @@ struct Worker {
             ck->crefs.push(((u64)idx << 32) | CREF_BYTES);
             break;
           default:
-            put(idx, r.tag | r.flags, r.a, r.b, r.c);
+            put_parts(idx, r.tag, r.flags, r.a, r.b, r.c);
             if (r.tag == T_LET) ck->lets.push(((u64)idx << 32) | r.lname);
             break;
         }
@@ -1978,7 +1986,7 @@ FORCE_INLINE bool Worker::fast_line(const u8*& pp) {
     END_ROW();
     ref(2, a);
     ref(2, b);
-    put(ie, T_APP, a, b, 0);
+    put(ie, T_APP, row_at(a), row_at(b), 0);
     pp = p;
     return true;
   }
@@ -2004,7 +2012,7 @@ FORCE_INLINE bool Worker::fast_line(const u8*& pp) {
       ref(2, a);
       ref(2, b);
       ref(0, c);
-      put(ie, T_LAM, a, b, c | (bi << 30));
+      put(ie, T_LAM, row_at(a), row_at(b), c | (bi << 30));
       pp = p;
       return true;
     }
@@ -2029,7 +2037,7 @@ FORCE_INLINE bool Worker::fast_line(const u8*& pp) {
       END_ROW2();
       ref(0, a);
       ref(2, c);
-      put(ie, T_PROJ, a, b, c);
+      put(ie, T_PROJ, a, b, row_at(c));
       pp = p;
       return true;
     }
@@ -2054,7 +2062,7 @@ FORCE_INLINE bool Worker::fast_line(const u8*& pp) {
       ref(0, name);
       ref(2, type);
       ref(2, value);
-      put(ie, T_LET | nd, type, value, body);
+      put(ie, T_LET | nd, row_at(type), row_at(value), row_at(body));
       ck->lets.push(((u64)ie << 32) | name);
       pp = p;
       return true;
@@ -2153,7 +2161,7 @@ FORCE_INLINE bool Worker::fast_line(const u8*& pp) {
     ref(2, a);
     ref(2, b);
     ref(0, c);
-    put(ie, T_PI, a, b, c | (bi << 30));
+    put(ie, T_PI, row_at(a), row_at(b), c | (bi << 30));
     pp = p;
     return true;
   }
@@ -2260,6 +2268,8 @@ NOINLINE bool Worker::fast_decl(const u8*& pp) {
   ref(0, x.d.name);
   ref(2, x.d.type);
   ref(2, x.d.value);
+  x.d.type = row_at(x.d.type);
+  x.d.value = row_at(x.d.value);
   for (u32 i = 0; i < list.n; i++) ref(0, list[i]);
   x.d.kind = def ? DK_DEF : DK_THM;
   finish_lps(x);
@@ -2281,7 +2291,7 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
   const u32 stop = most < room - start ? start + most : room;
   between.go_to(start);
   const Rows nodes = G.nodes;
-  Row* r = &nodes[start];   // all 0 until now
+  Row* r = &nodes[row_at(start)];   // all 0 until now
   const u8* x = q + START;
   vec::Text now = between.text;
   u32 id = start, left = between.left;
@@ -2298,6 +2308,8 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
     u32 a, b;
     vec::numbers(line, x + f + 4, how, &b, &a);
     if (UNLIKELY(a >= id || b >= id)) break;
+    a = row_at(a);
+    b = row_at(b);
     put_field(r->a, a);
     put_field(r->b, b);
     put_field(r->w, (u32)T_APP);
@@ -2366,10 +2378,12 @@ FORCE_INLINE bool Worker::binder_line(const u8*& q) {
   }
   u32 b, name;
   vec::numbers(line, x + f + 6, how, &b, &name);
-  const u32 a = vec::number(last, how3);
+  u32 a = vec::number(last, how3);
   if (UNLIKELY(a >= id || b >= id || name >= ck->next[0])) return false;
+  a = row_at(a);
+  b = row_at(b);
   const Rows nodes = G.nodes;
-  Row& r = nodes[id];
+  Row& r = nodes[row_at(id)];
   put_field(r.a, a);
   put_field(r.b, b);
   put_field(r.c, name | (u32)info.info << 30);
@@ -2408,7 +2422,9 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
     u32 a, b;
     vec::two_numbers(x + m, m, y, n, &b, &a);
     if (UNLIKELY(a >= t.id || b >= t.id)) break;
-    Row& r = G.nodes[t.id];   // all 0 until now
+    a = row_at(a);
+    b = row_at(b);
+    Row& r = G.nodes[row_at(t.id)];   // all 0 until now
     put_field(r.a, a);
     put_field(r.b, b);
     put_field(r.w, (u32)T_APP);
@@ -2669,6 +2685,7 @@ u32 find_name_num(u32 pre, u64 v) {
 void find_wellknown_names() { name_wellknown(G.name_cap - WK_ROOM, false); }
 
 u32 export_let_name(u32 gid) {
+  gid = row_number(gid);
   u32 lo = 0, hi = G.nlets;
   while (lo < hi) {
     u32 mid = lo + (hi - lo) / 2;
@@ -3360,7 +3377,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
 
   // Capacities follow from the shortest possible row of each kind.
   u64 ncap = R.size / 30 + 160, lcap = R.size / 18 + 16, ecap = R.size / 17 + 16;
-  if (ncap >= 0x3FFFFFFFull || ecap >= 0x7FFFFFFFull || lcap >= 0x7FFFFFFFull) decline("export too large");
+  if (ncap >= 0x3FFFFFFFull || ecap >= ROWS_MAX || lcap >= 0x7FFFFFFFull) decline("export too large");
   G.name_cap = (u32)ncap;
   G.level_cap = (u32)lcap;
   G.node_cap = (u32)ecap;
@@ -3581,7 +3598,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
       canon[i] = prev == NONE ? i : prev;
     }
     for (u32 i = 0; i < G.nnodes; i++) {
-      Row& n = G.nodes[i];
+      Row& n = G.nodes[row_at(i)];
       switch (node_tag(n.w)) {
         case T_CONST: case T_PROJ: n.a = canon[n.a]; break;
         case T_LAM: case T_PI: n.c = canon[binder_name(n)] | (binder_info(n) << 30); break;
@@ -3689,7 +3706,7 @@ void store_digest(u64 out[2]) {
   for (u32 i = 0; i < G.nlevels; i++)
     for (u32 x : {G.levels[i].kind, G.levels[i].a, G.levels[i].b, (u32)G.level_flags[i]}) word(x);
   for (u32 i = 0; i < G.nnodes; i++) {
-    const Row& n = G.nodes[i];
+    const Row& n = G.nodes[row_at(i)];
     word(n.w & ~F_COPY);
     word(n.hi);
     switch (node_tag(n.w)) {
@@ -3739,7 +3756,7 @@ void store_digest(u64 out[2]) {
   Vec<u32> least;
   least.resize_zero(G.nnodes);
   for (u32 i = 0; i < G.nnodes; i++) {
-    u32& x = least[first_copy(i)];
+    u32& x = least[row_number(first_copy(row_at(i)))];
     if (!x) x = i + 1;
     word(x);
   }

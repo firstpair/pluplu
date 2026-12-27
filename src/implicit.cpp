@@ -98,9 +98,10 @@ struct ExportRec {
     if (nnodes == G.node_cap) decline("expression table full");
     r.hi = (u32)(m >> SUP_BITS);
     r.w |= (((u32)m & (SUP_OVF - 1)) | (r.hi ? SUP_OVF : 0)) << SUP_SHIFT;
-    G.nodes[nnodes] = r;
-    rows[e] = nnodes + 1;
-    return nnodes++;
+    const u32 at = row_at(nnodes++);
+    G.nodes[at] = r;
+    rows[e] = at + 1;
+    return at;
   }
 
   Decl recursor(u32 task, const Decl* d) {
