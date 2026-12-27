@@ -1021,6 +1021,7 @@ void FK::reset_open() {
 
 void FK::reset_session() {
   st.resets++;
+  tasks_seen = 0;
   reset_open();
   st.values += tier[0].made;
   st.units += tier[0].used();

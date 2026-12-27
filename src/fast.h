@@ -288,7 +288,7 @@ struct FK {
   V wkv[WKI_COUNT];           // constants without levels, made once a session
   u32 hidden_at = 0;          // the declarations of a block that are not there yet (check_block)
   u32 hidden_n = 0;
-  u32 tasks_seen = 0;         // the last record looked at, plus one
+  u32 tasks_seen = 0;         // the last record that this session has looked at, plus one
   u64 steps = 0;              // work done on this declaration
   u64 step_limit = 0;         // give up beyond this
   u64 step_stop = 0;          // where the comparison in progress stops, as far as it is a guess

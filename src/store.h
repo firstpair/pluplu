@@ -141,7 +141,9 @@ struct Task {
   u32 nrecs;
   u32 rows_end;      // expressions the file defines before this record
   u8 kind;
-  u8 careful;        // set by file_order_is_replayable: only the reference kernel may check it
+  u8 careful = 0;    // set by file_order_is_replayable: only the reference kernel may check it
+  u8 large = 0;      // for check.cpp, which shares out the records
+  u8 begun = 0;
 };
 
 // In Store::crefs, in place of a name: the row is a literal of this kind.

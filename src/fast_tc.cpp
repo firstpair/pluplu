@@ -1547,9 +1547,9 @@ bool FK::def_eq_core(V t, V s) {
 
 bool FK::check_decl(const Decl* d) {
   st.decls++;
-  if (d->task >= tasks_seen) tasks_seen = d->task + 1;
   if (tier[0].used() > closed_limit || LP.n > (1u << 22) || subs.n > (1u << 20)) reset_session();
   else if (tier[1].used() > open_limit) reset_open();
+  if (d->task >= tasks_seen) tasks_seen = d->task + 1;
   steps = 0;
   step_stop = ~0ull;
   step_hard = step_limit;
@@ -1618,9 +1618,9 @@ static bool well_known(u32 name) {
 // A type of the block sees nothing of it, a constructor sees the types, and a
 // recursor sees types and constructors: `find` does not find the others. Nor
 // may an older value know of them. In a file whose order is good nothing that
-// comes before the block names it, and a worker takes the records in order: so
-// this session has not met the block, unless the kernel makes such constants
-// itself. Those blocks are for the reference kernel.
+// comes before the block names it. So a session that has seen no later record
+// has not met the block, unless the kernel makes such constants itself: those
+// blocks are for the reference kernel.
 //
 // While its constructors are checked, Lean takes a type for an axiom. Here too
 // nothing can be made of its being inductive: that takes a constructor or the
@@ -1629,9 +1629,9 @@ u32 FK::check_block(u32 task) {
   const Task& T = G.tasks[task];
   const u32 n[3] = {T.ntypes, T.nctors, T.nrecs};
   u32 at = T.first, left = n[0] + n[1] + n[2], done = 0;
-  if (task < tasks_seen) return 0;
   for (u32 i = 0; i < left; i++)
     if (G.decls[at + i].safety != SAFE || well_known(G.decls[at + i].name)) return 0;
+  if (task < tasks_seen) reset_session();
   const u64 decls = st.decls, accepted = st.accepted;   // both count whole records
   bool ok = true;
   while (ok && done < 3) {

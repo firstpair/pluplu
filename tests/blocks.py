@@ -6,7 +6,8 @@ checks a constructor, the types of the block are there as mere constants: no
 constructor, no recursor, no projection, no eta. Each case puts a term into the
 type of a field where only typing can find fault with it, since the field's type
 unfolds to one that does not mention it. "after": the same term in a definition
-after the block, where all of it is known, is fine.
+after the block, where all of it is known, is fine. "backwards": that definition
+is checked first, and the block must see nothing of what was learnt from it.
 
 Every case is written in format 3.2 and again in format 3.1, whose rules are
 those of Lean 4.37.
@@ -206,7 +207,7 @@ def main():
                         f.write(export(blocks, after, warm, version))
                     got = {}
                     for what, env in (("reference kernel", {"PLU_FAST": "0"}), ("pluplu", {}), ("both", {"PLU_BOTH": "1"}),
-                                      ("general reader", {"PLU_READER": "general"})):
+                                      ("backwards", {"PLU_LARGE": "0"}), ("general reader", {"PLU_READER": "general"})):
                         r = subprocess.run([binary, "-j", "1", path], env={**os.environ, **env}, stdin=subprocess.DEVNULL,
                                            capture_output=True)
                         got[what] = r.returncode

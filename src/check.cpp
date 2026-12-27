@@ -4,7 +4,7 @@
 // its prelude lets the kernel compute natively (prelude.h), and whether its
 // declarations could be replayed one after the other at all (order.h).
 //
-// Then workers take runs of records in file order. The fast kernel (fast.h)
+// Then the workers share the records out (see below). The fast kernel (fast.h)
 // tries each axiom, definition, theorem and opaque constant; what it does not
 // accept, and every inductive block and quotient constant, is for the
 // reference kernel (ref.h), which alone rejects. One rejected declaration
@@ -15,14 +15,13 @@
 #include "order.h"
 #include "prelude.h"
 #include "ref.h"
+#include <algorithm>
 #include <atomic>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 
-static std::atomic<u32> g_next{0};
 static std::atomic<bool> g_declined{false};
-static u32 g_shares = 1;    // see take_batch
 static bool g_verbose = false;
 static bool g_quot_init = false;
 static size_t g_stack_bytes = 0;
@@ -47,6 +46,8 @@ struct WhyCount { const char* why; u64 n; u64 ns; };
 // One worker's kernels and what it saw. Only the worker writes to it; the
 // totals are formed after all have ended.
 struct WorkerState {
+  u32 index = 0;
+  u64 records = 0, record_sum = 0;   // how many it has checked, and the sum of their numbers
   RK* K = nullptr;
   FK* F = nullptr;
   // -v: CPU time and number of records by kind of declaration (7: blocks)
@@ -303,32 +304,145 @@ static int report_both(const pthread_attr_t* attr) {
 
 // ---------------------------------------------------------------------------
 
-// The next records for a worker: many at first, since records that stand
-// together have much in common, and fewer and fewer towards the end, so that
-// all workers finish at about the same time.
-static u32 take_batch(u32* first) {
-  u32 lo = g_next.load(std::memory_order_relaxed), n;
+// Who checks what.
+//
+// Records that stand together in the file have much in common. So a worker
+// takes a run of them and goes through it in order. All workers are to be done
+// at the same time, but how long a record takes shows only when it is checked:
+// how many rows the file defines for it is no more than a fair guess. Hence
+//
+//  - runs are measured in rows, and are shorter towards the end;
+//  - who finds no run any more takes half of what another worker has left;
+//  - the largest records go first, since of a single one there is no half.
+//
+// But one worker keeps to the order of the file. In a bad file what comes
+// later may keep a kernel busy for ever, until somebody gets to what is wrong.
+
+static FORCE_INLINE u32 rows_before(u32 t) { return t ? G.tasks[t - 1].rows_end : 0; }
+static FORCE_INLINE u32 rows_of(u32 t) { return G.tasks[t].rows_end - rows_before(t); }
+
+static std::atomic<u32> g_next{0};         // records from here on are in no run yet
+static u32 g_shares = 1;                   // a run has this part of the rows that are left
+static Vec<u32> g_large;                   // the largest records, larger ones first
+static std::atomic<u32> g_next_large{0};
+static bool g_backwards = false;           // testing: all records are there, last one first
+
+// What is left of a worker's run: its next record, and above bit 32 the end.
+struct alignas(64) Run {
+  std::atomic<u64> left{0};
+};
+static Run* g_runs = nullptr;
+static u32 g_nruns = 0;
+
+static void share_out(u32 threads) {
+  g_shares = 8 * threads;
+  g_runs = new Run[threads];
+  g_nruns = threads;
+  // Testing: PLU_LARGE=1 has all but one worker check the records by size, and
+  // PLU_LARGE=0 every worker from the last one to the first.
+  const char* s = getenv("PLU_LARGE");
+  const u32 large = s ? (u32)strtoul(s, nullptr, 10) : 1u << 14;
+  g_backwards = !large;
+  if (!g_backwards && (threads == 1 || (g_both && !s))) return;
+  for (u32 t = 0; t < G.ntasks; t++) {
+    if (LIKELY(rows_of(t) < large)) continue;
+    G.tasks[t].large = 1;
+    g_large.push(t);
+  }
+  std::sort(g_large.d, g_large.d + g_large.n, [](u32 a, u32 b) {
+    const u32 x = rows_of(a), y = rows_of(b);
+    return g_backwards ? a > b : x != y ? x > y : a < b;
+  });
+}
+
+// A large record is on the list and in a run: it is for who gets there first.
+static bool begin_large(u32 t) { return !__atomic_exchange_n(&G.tasks[t].begun, (u8)1, __ATOMIC_RELAXED); }
+
+// Where records from lo on have as many rows as this; after hi at the latest.
+static u32 with_rows(u32 lo, u32 hi, u64 rows) {
+  const u64 to = rows_before(lo) + rows;
+  u32 a = lo + 1;
+  while (a < hi) {
+    const u32 mid = a + (hi - a) / 2;
+    if (rows_before(mid) >= to) hi = mid;
+    else a = mid + 1;
+  }
+  return a;
+}
+
+static bool take_run(Run& mine) {
+  u32 lo = g_next.load(std::memory_order_relaxed), hi;
   do {
-    if (lo >= G.ntasks) return 0;
-    n = (G.ntasks - lo) / g_shares;
-    n = n < 1 ? 1 : n > 4096 ? 4096 : n;
-  } while (!g_next.compare_exchange_weak(lo, lo + n));
-  *first = lo;
-  return n;
+    if (lo >= G.ntasks) return false;
+    const u32 most = G.ntasks - lo < 4096 ? G.ntasks : lo + 4096;
+    hi = with_rows(lo, most, (rows_before(G.ntasks) - rows_before(lo)) / g_shares);
+  } while (!g_next.compare_exchange_weak(lo, hi));
+  mine.left.store((u64)hi << 32 | lo);
+  return true;
+}
+
+static bool take_half(Run& mine) {
+  for (;;) {
+    Run* from = nullptr;
+    u64 r = 0, most = 0;
+    for (u32 i = 0; i < g_nruns; i++) {
+      const u64 x = g_runs[i].left.load(std::memory_order_relaxed);
+      const u32 lo = (u32)x, hi = (u32)(x >> 32);
+      if (lo >= hi) continue;
+      const u64 rows = (u64)1 + rows_before(hi) - rows_before(lo);
+      if (rows > most) {
+        most = rows;
+        from = &g_runs[i];
+        r = x;
+      }
+    }
+    if (!from) return false;
+    const u32 lo = (u32)r, hi = (u32)(r >> 32);
+    const u32 mid = hi - lo == 1 ? lo : with_rows(lo, hi - 1, most / 2);
+    if (from->left.compare_exchange_strong(r, (u64)mid << 32 | lo)) {
+      mine.left.store((u64)hi << 32 | mid);
+      return true;
+    }
+  }
+}
+
+static u32 next_record(Run& mine) {
+  do {
+    u64 r = mine.left.load(std::memory_order_relaxed);
+    while ((u32)r < (u32)(r >> 32))
+      if (mine.left.compare_exchange_weak(r, r + 1)) return (u32)r;
+  } while (take_run(mine) || take_half(mine));
+  return NONE;
 }
 
 // The rows that the file defines for a record lie together, and are mostly in
-// no cache when it is its turn. So they are asked for one record ahead; of very
-// many only the last, which are read first.
+// no cache when it is its turn. So they are asked for two records ahead, and
+// one record ahead what they are made of, which may be anywhere. Of very many
+// only the last, which are read first.
 static const u32 AHEAD_ROWS = 512;
-static FORCE_INLINE void fetch_rows(u32 t) {
-  if (t >= G.ntasks) return;
-  const u32 to = G.tasks[t].rows_end;
-  u32 from = t ? G.tasks[t - 1].rows_end : 0;
-  if (to - from > AHEAD_ROWS) from = to - AHEAD_ROWS;
+static FORCE_INLINE bool rows_ahead(u32 t, u32* from, u32* to) {
+  if (t >= G.ntasks || G.tasks[t].rows_end > G.nnodes) return false;
+  *to = G.tasks[t].rows_end;
+  *from = rows_before(t);
+  if (*to - *from > AHEAD_ROWS) *from = *to - AHEAD_ROWS;
+  return true;
+}
+static void fetch_rows(u32 t) {
+  u32 from, to;
+  if (!rows_ahead(t, &from, &to)) return;
   for (const char *p = (const char*)&G.nodes[to], *e = (const char*)&G.nodes[from]; p > e; p -= 64)
     __builtin_prefetch(p - 1);
   __builtin_prefetch(&G.decls[G.tasks[t].first]);
+}
+static void fetch_parts(u32 t) {
+  u32 from, to;
+  if (!rows_ahead(t, &from, &to)) return;
+  const Rows nodes = G.nodes;
+  for (u32 i = to; i-- > from;) {
+    const Row& r = nodes[i];
+    __builtin_prefetch(&nodes[r.a]);   // no matter if these are no rows
+    __builtin_prefetch(&nodes[r.b]);
+  }
 }
 
 static void* worker(void* arg) {
@@ -338,16 +452,22 @@ static void* worker(void* arg) {
     if (UNLIKELY(!W.K)) new_kernels(W);
     if (g_both) run_both(W, t);
     else run_task(W, t);
+    W.records++;
+    W.record_sum += t;
   };
   if (g_only_task != NONE) {
     run(g_only_task);
-  } else {
-    u32 lo;
-    while (u32 n = take_batch(&lo))
-      for (u32 t = lo; t < lo + n; t++) {
-        fetch_rows(t + 1);
-        run(t);
-      }
+    return nullptr;
+  }
+  if (W.index || g_backwards)
+    for (u32 i; (i = g_next_large.fetch_add(1)) < g_large.n;)
+      if (begin_large(g_large[i])) run(g_large[i]);
+  Run& mine = g_runs[W.index];
+  for (u32 t; (t = next_record(mine)) != NONE;) {
+    fetch_rows(t + 2);
+    fetch_parts(t + 1);
+    if (UNLIKELY(G.tasks[t].large) && !begin_large(t)) continue;
+    run(t);
   }
   return nullptr;
 }
@@ -445,7 +565,6 @@ int check_export(const CheckOptions& opt) {
     threads = 1;
   }
   if ((u32)threads > G.ntasks) threads = G.ntasks ? (int)G.ntasks : 1;
-  g_shares = 8 * (u32)threads;
 
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -485,9 +604,11 @@ int check_export(const CheckOptions& opt) {
   }
 
   if (g_both) g_rows = new BothRow[G.ntasks ? G.ntasks : 1];
+  share_out((u32)threads);
   WorkerState* ws = new WorkerState[threads];
   Vec<pthread_t> ths;
   for (int i = 0; i < threads; i++) {
+    ws[i].index = (u32)i;
     pthread_t th;
     if (pthread_create(&th, &attr, worker, &ws[i]) != 0) {
       if (i == 0) decline("cannot start a thread");
@@ -496,6 +617,15 @@ int check_export(const CheckOptions& opt) {
     ths.push(th);
   }
   for (u32 i = 0; i < ths.n; i++) pthread_join(ths[i], nullptr);
+
+  // Nothing is accepted unless every record has had its turn, and only one.
+  u64 records = 0, record_sum = 0;
+  for (u32 i = 0; i < ths.n; i++) {
+    records += ws[i].records;
+    record_sum += ws[i].record_sum;
+  }
+  if (g_only_task == NONE && (records != G.ntasks || record_sum != (u64)G.ntasks * (G.ntasks - 1ull) / 2))
+    decline("the records were not shared out as they should be");
 
   bool forward = false;
   for (u32 i = 0; i < ths.n; i++) forward |= ws[i].K && ws[i].K->saw_forward_ref;
