@@ -72,7 +72,7 @@ static FORCE_INLINE u32 hfin(u64 h) {
 // ---------------------------------------------------------------------------
 // Values.
 
-static const u32 LVC_BITS = 14, LVC_SIZE = 1u << LVC_BITS;
+static const u32 LVC_BITS = 14;
 
 static FORCE_INLINE u64 mum(u64 a, u64 b) {
   u128 r = (u128)a * b;
@@ -115,6 +115,7 @@ static void tab_init(Tier& T, u32 bits) {
 void FK::grow_tab(Tier& T) {
   u32 bits = 64 - T.shift;
   if (bits >= 30) fast_fail("table too large");
+  full_caches();
   u32* old = T.tab;
   const u32 cap = T.mask, count = T.count;
   tab_init(T, bits + 1);
@@ -390,7 +391,7 @@ u32 FK::mk_sub(const u32* pnames, u32 n, u32 list) {
 Lv FK::lvl(u32 gid, u32 sub) {
   if (!G.level_flags[gid]) return L.normalize(L.import(gid));
   if (sub == 0) fast_fail("universe parameter where none is declared");
-  LvSlot& s = lvc[hfin(hstep(sub, gid)) & (LVC_SIZE - 1)];
+  LvSlot& s = lvc[hfin(hstep(sub, gid)) & lvc_mask];
   if (s.used && s.gid == gid && s.sub == sub) return s.lv;
   Lv l = L.import(gid);
   const Sub S = subs[sub];
@@ -706,8 +707,12 @@ void FK::init() {
   tier[0].lim = OPEN;
   tier[1].first = OPEN;
   tier[1].lim = 1u << ID_BITS;
-  tier[0].base_bits = 20;
-  tier[1].base_bits = 18;
+  // Tables as large as the export gives reason to: clearing them is what
+  // takes longest in a small file. See full_caches.
+  u32 k = 10;
+  while (k < 24 && G.nnodes >> k) k++;
+  tier[0].base_bits = k + 2 < 20 ? k + 2 : 20;
+  tier[1].base_bits = k + 2 < 18 ? k + 2 : 18;
   for (Tier& T : tier) {
     tab_init(T, T.base_bits);
     T.n = T.first;
@@ -734,16 +739,20 @@ void FK::init() {
     int k = sscanf(s, "%u,%u,%u", &x, &y, &z);
     if (k == 1) y = z = x;
     if (k == 1 || k == 3) {
-      c0_bits = x < 1 ? 1 : x > 24 ? 24 : x;
-      c6_bits = y < 1 ? 1 : y > 24 ? 24 : y;
-      c14_bits = z < 1 ? 1 : z > 24 ? 24 : z;
+      c0_full = x < 1 ? 1 : x > 24 ? 24 : x;
+      c6_full = y < 1 ? 1 : y > 24 ? 24 : y;
+      c14_full = z < 1 ? 1 : z > 24 ? 24 : z;
     }
   }
-  c0 = (C0*)xmalloc(sizeof(C0) << c0_bits);
-  t0 = (C0*)xmalloc(sizeof(C0) << c0_bits);
-  c6 = (C6*)reserve_pages(sizeof(C6) << c6_bits);
-  c14 = (C14*)reserve_pages(sizeof(C14) << c14_bits);
-  lvc = (LvSlot*)xmalloc((size_t)LVC_SIZE * sizeof(LvSlot));
+  c0 = (C0*)xmalloc(sizeof(C0) << c0_full);
+  t0 = (C0*)xmalloc(sizeof(C0) << c0_full);
+  c6 = (C6*)reserve_pages(sizeof(C6) << c6_full);
+  c14 = (C14*)reserve_pages(sizeof(C14) << c14_full);
+  lvc = (LvSlot*)xmalloc(sizeof(LvSlot) << LVC_BITS);
+  c0_bits = c0_full < k ? c0_full : k;
+  c6_bits = c6_full < k ? c6_full : k;
+  c14_bits = c14_full < k - 2 ? c14_full : k - 2;
+  lvc_mask = (1u << (LVC_BITS < k ? LVC_BITS : k)) - 1;
   closed_limit = 3u << 20;      // 24 MB
   open_limit = 3u << 18;        // 6 MB
   if (const char* s = getenv("PLU_VALUES")) {   // in units of 8 bytes: closed,open
@@ -765,6 +774,28 @@ void FK::init() {
 }
 
 // Drop the values that mention a local, and all that names one.
+// A small file with much to compute gets the full caches when a table of
+// values has to grow. Their memory is there from the start, since a lookup may
+// be going on: it writes its result to the old place, where nobody finds it.
+void FK::full_caches() {
+  if (c0_bits == c0_full && c6_bits == c6_full && c14_bits == c14_full) return;
+  c0_bits = c0_full;
+  c6_bits = c6_full;
+  c14_bits = c14_full;
+  lvc_mask = (1u << LVC_BITS) - 1;
+  clear_open_caches();
+  clear_closed_caches();
+}
+void FK::clear_open_caches() {
+  memset((void*)c6, 0xFF, sizeof(C6) << c6_bits);
+  memset((void*)c14, 0xFF, sizeof(C14) << c14_bits);
+}
+void FK::clear_closed_caches() {
+  memset((void*)c0, 0xFF, sizeof(C0) << c0_bits);
+  memset((void*)t0, 0xFF, sizeof(C0) << c0_bits);
+  memset((void*)lvc, 0, ((size_t)lvc_mask + 1) * sizeof(LvSlot));
+}
+
 void FK::reset_open() {
   Tier& T = tier[1];
   st.open_resets++;
@@ -772,8 +803,7 @@ void FK::reset_open() {
   st.opens += T.count;
   st.units += T.used();
   clear_tier(T);
-  memset((void*)c6, 0xFF, sizeof(C6) << c6_bits);
-  memset((void*)c14, 0xFF, sizeof(C14) << c14_bits);
+  clear_open_caches();
   eq_yes[1].clear();
   unit_like[1].clear();
   eq_no.clear();
@@ -803,9 +833,7 @@ void FK::reset_session() {
   unit_like[0].clear();
   c_major.clear();
   stk.clear();
-  memset((void*)c0, 0xFF, sizeof(C0) << c0_bits);
-  memset((void*)t0, 0xFF, sizeof(C0) << c0_bits);
-  memset((void*)lvc, 0, (size_t)LVC_SIZE * sizeof(LvSlot));
+  clear_closed_caches();
   for (u32 i = 0; i < WKI_COUNT; i++) wkv[i] = 0;
   if (rd_count > (1u << 18)) {
     memset((void*)rds, 0xFF, ((size_t)rd_mask + 1) * sizeof(RdSlot));

@@ -207,6 +207,7 @@ struct FK {
   Vec<Lv> canon;              // the parameters every declaration's own are renamed to
   struct LvSlot { u32 gid, sub, lv, used; };
   LvSlot* lvc = nullptr;      // (export level, substitution) -> level
+  u32 lvc_mask = 0;
   // ---- literals
   Vec<const BN*> bigs;
   Vec<const Str*> strs;
@@ -217,13 +218,14 @@ struct FK {
   // the value's PART if it does not show all of the row (see left_out).
   static const u32 TYPE_ROW = 1u << 31, UNCHECKED = 1u << 31, PART = 1u << 31;
   struct C0 { u32 row, sub, val; };                        // rows without loose variables
-  struct alignas(32) C6 { u64 q[3]; u32 row, val; };       // up to six values
-  struct alignas(64) C14 { u64 q[7]; u32 row, val; };      // up to fourteen; more: V_RUN
+  struct alignas(32) C6 { u64 q[3]; u32 row, val; };       // up to five values and the substitution
+  struct alignas(64) C14 { u64 q[7]; u32 row, val; };      // up to thirteen and the same; more: V_RUN
   C0* c0 = nullptr;
   C0* t0 = nullptr;           // the same for types
   C6* c6 = nullptr;
   C14* c14 = nullptr;
-  u32 c0_bits = 15, c6_bits = 14, c14_bits = 12;
+  u32 c0_bits = 15, c6_bits = 14, c14_bits = 12;           // the sizes in use, and the full ones
+  u32 c0_full = 15, c6_full = 14, c14_full = 12;
   // ---- which variables a row reads, where its own word does not say
   struct RdSlot { u64 m; u32 row, far; };
   RdSlot* rds = nullptr;
@@ -257,6 +259,9 @@ struct FK {
   void init();
   void reset_open();
   void reset_session();
+  void full_caches();
+  void clear_open_caches();
+  void clear_closed_caches();
   FastStats totals() const {
     FastStats t = st;
     t.values += tier[0].count + tier[1].count;

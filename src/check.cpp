@@ -22,7 +22,7 @@
 
 static std::atomic<u32> g_next{0};
 static std::atomic<bool> g_declined{false};
-static u32 g_batch = 1;
+static u32 g_shares = 1;    // see take_batch
 static bool g_verbose = false;
 static bool g_quot_init = false;
 static size_t g_stack_bytes = 0;
@@ -278,24 +278,35 @@ static int report_both(const pthread_attr_t* attr) {
 
 // ---------------------------------------------------------------------------
 
+// The next records for a worker: many at first, since records that stand
+// together have much in common, and fewer and fewer towards the end, so that
+// all workers finish at about the same time.
+static u32 take_batch(u32* first) {
+  u32 lo = g_next.load(std::memory_order_relaxed), n;
+  do {
+    if (lo >= G.ntasks) return 0;
+    n = (G.ntasks - lo) / g_shares;
+    n = n < 1 ? 1 : n > 4096 ? 4096 : n;
+  } while (!g_next.compare_exchange_weak(lo, lo + n));
+  *first = lo;
+  return n;
+}
+
 static void* worker(void* arg) {
   WorkerState& W = *(WorkerState*)arg;
   set_stack_limit(g_stack_bytes);
   g_decline_throws = true;
-  new_kernels(W);
   auto run = [&](u32 t) {
+    if (UNLIKELY(!W.K)) new_kernels(W);
     if (g_both) run_both(W, t);
     else run_task(W, t);
   };
   if (g_only_task != NONE) {
     run(g_only_task);
   } else {
-    for (;;) {
-      u32 lo = g_next.fetch_add(g_batch);
-      if (lo >= G.ntasks) break;
-      u32 hi = lo + g_batch < G.ntasks ? lo + g_batch : G.ntasks;
-      for (u32 t = lo; t < hi; t++) run(t);
-    }
+    u32 lo;
+    while (u32 n = take_batch(&lo))
+      for (u32 t = lo; t < lo + n; t++) run(t);
   }
   g_decline_throws = false;
   return nullptr;
@@ -392,8 +403,8 @@ int check_export(const CheckOptions& opt) {
     g_only_task = d->task;
     threads = 1;
   }
-  u64 b = (u64)G.ntasks / ((u64)4 * (u64)threads);
-  g_batch = b < 1 ? 1 : b > 128 ? 128 : (u32)b;
+  if ((u32)threads > G.ntasks) threads = G.ntasks ? (int)G.ntasks : 1;
+  g_shares = 8 * (u32)threads;
 
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -446,7 +457,7 @@ int check_export(const CheckOptions& opt) {
   for (u32 i = 0; i < ths.n; i++) pthread_join(ths[i], nullptr);
 
   bool forward = false;
-  for (u32 i = 0; i < ths.n; i++) forward |= ws[i].K->saw_forward_ref;
+  for (u32 i = 0; i < ths.n; i++) forward |= ws[i].K && ws[i].K->saw_forward_ref;
   if (g_verbose && !g_both) print_totals(ws, (int)ths.n);
   if (forward && !searched && g_only_task == NONE) {
     // The order of the file said this could not be.
