@@ -1,0 +1,9 @@
+test,242ccca,f4fd683,without_failed_comparisons,without_lists,without_additions
+ite-taken-branch-bad,21.31,0.87,0.87,21.48,0.87
+short-circuit-and-bad,21.61,1.75,1.75,21.75,1.75
+proj-applied-struct-arg-bad,16.34,0.05,0.04,0.04,16.58
+proj-applied-struct-bad,16.29,0.05,0.04,0.04,16.62
+unfold-before-literal-bad,16.34,0.05,0.05,0.04,16.68
+loop-unfolded-once-bad,7.57,0.38,7.58,0.38,0.37
+refute-cheap-last,0.41,0.06,0.41,0.06,0.06
+refute-cheap-first,0.05,0.05,0.06,0.06,0.05

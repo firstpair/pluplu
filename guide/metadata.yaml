@@ -1,0 +1,11 @@
+title: PluPlu
+subtitle: A fast C++ port of Lean
+title_stem: pluplu
+author: Alexy Khrabrov
+lang: en-US
+publisher: First Pair Press
+rights: Copyright 2026 Alexy Khrabrov
+cover_image: guide/art/pluplu-cover.png
+headboard_image: guide/art/pluplu-headboard.png
+headboard_layout: banner
+description: The last of four Lean kernels we built checked Mathlib fastest by elapsed time. Why did the oldest language win? Change one byte of a proof, catch a mistake that vanishes when you shorten the test, and rebuild all nineteen C++ files with FTLC in a fifth of a second.

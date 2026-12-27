@@ -1,0 +1,31 @@
+{
+  "$schema": "../firstpair/publishing/book.build.schema.json",
+  "schemaVersion": 1,
+  "bookRoot": "guide",
+  "manuscript": "guide/build/pluplu.md",
+  "metadata": "guide/metadata.yaml",
+  "css": "guide/reader.css",
+  "headboardImage": "guide/art/pluplu-headboard.png",
+  "stem": "pluplu",
+  "version": {"source":"literal","value":"1.0.0"},
+  "edition": "full",
+  "dist": "guide/dist",
+  "buildDir": "guide/build",
+  "primaryFormat": "typst",
+  "mobi": false,
+  "pandoc": {"reader":"gfm+smart","tocDepth":2,"numberSections":false},
+  "pdf": {
+    "coverImage": "guide/art/pluplu-cover.png",
+    "coverWidth": "7.333333in",
+    "coverHeight": "11in",
+    "args": ["--template=guide/layout.typ"]
+  },
+  "epub": {
+    "coverImage": "guide/art/pluplu-cover.png",
+    "imprint": true,
+    "includeRenderedCover": false,
+    "titlePage": false
+  },
+  "html": {"splitLevel":1},
+  "hooks": {"prepare":"mkdir -p guide/build && cat guide/[01][0-9]-*.md > guide/build/pluplu.md"}
+}
