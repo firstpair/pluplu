@@ -463,11 +463,8 @@ V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 d
         A = type_row<true>(row, top, cx);
       }
   }
-  // Mostly it is that very type, and then the domain need not be made.
-  look = LOOK;
-  if (is_value_of(A, dom_row, dtop, dcx)) return x;
   const V D = eval(dom_row, dtop, dcx);
-  if (UNLIKELY(A == D)) return x;
+  if (LIKELY(A == D)) return x;
   bool ok;
   if (UNLIKELY(is_eager_reduce(row))) {
     const bool saved = eager_reduce;
@@ -670,13 +667,12 @@ bool FK::known_eq(V a, V b) {
 void FK::put_eq(V a, V b) { eq_yes[((a | b) & OPEN) != 0].put(pair_key(a, b), 1); }
 
 // Does the row find the same in both frames?
-bool FK::same_reads(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb, u32 under) {
+bool FK::same_reads(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb) {
   if ((G.nodes[ra].w & F_LPARAM) && (u32)ca != (u32)cb) return false;
   u64 m = reads(ra), k = reads(rb);
   if ((m | k) >> 63) return false;
   for (; m; m &= m - 1, k &= k - 1) {
-    const u32 i = (u32)__builtin_ctzll(m), j = (u32)__builtin_ctzll(k);
-    if (i < under || j < under ? i != j : ta[i] != tb[j]) return false;
+    if (ta[__builtin_ctzll(m)] != tb[__builtin_ctzll(k)]) return false;
   }
   return true;
 }
@@ -685,17 +681,6 @@ bool FK::same_reads(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb, u3
 // at the same locals.
 bool FK::def_eq_binding(V a, V b) {
   FK_CHECK_STACK();
-  if (tag(a) == tag(b) && tag(a) != V_PILAM) {
-    // Mostly the same term from another place of the file.
-    V* const save = fsp;
-    u64 ca, cb;
-    const V* ta = open_frame(a, 0, &ca);
-    const V* tb = open_frame(b, 0, &cb);
-    look = LOOK_BINDING;
-    const bool same = same_term(at(a).a, ta, ca, at(b).a, tb, cb, 0);
-    fsp = save;
-    if (same) return true;
-  }
   const V da = dom(a), db = dom(b);
   if (da != db && !def_eq(da, db)) return false;
   const u32 open0 = open_ty.n;
@@ -725,7 +710,7 @@ bool FK::def_eq_binding(V a, V b) {
     cb += CELL;
     ra = x.b;
     rb = y.b;
-    if (first_copy(ra) == first_copy(rb) && same_reads(ra, ta, ca, rb, tb, cb, 0)) {
+    if (first_copy(ra) == first_copy(rb) && same_reads(ra, ta, ca, rb, tb, cb)) {
       r = true;
       break;
     }

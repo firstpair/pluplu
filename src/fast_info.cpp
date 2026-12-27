@@ -163,11 +163,6 @@ static u64 read_const_info(const Decl* d) {
     t = strip(G.nodes[t].b);
   }
   r |= unread | proofs | (u64)arity << CI_ARITY_SHIFT;
-  if (arity && __builtin_popcountll(~r & ((1ull << arity) - 1)) == 1) {
-    u32 body = d->value;
-    for (u32 i = 0; i < arity; i++) body = G.nodes[body].b;
-    if (tag_of(body) == T_BVAR && !((r >> (arity - 1 - G.nodes[body].a)) & 1u)) r |= CI_SELF;
-  }
   if (tag_of(t) == T_PI) return r;   // more binders than there is room for
   if (tag_of(t) == T_SORT) {
     r |= CI_DATA;

@@ -113,8 +113,6 @@ static const u64 CI_PROOF = 1ull << 56;               // applications are proofs
 static const u64 CI_DATA = 1ull << 57;                // applications are no proofs
 static const u64 CI_PROP = 1ull << 58;                // applications that are types are propositions
 static const u64 CI_TYPE = 1ull << 59;                // applications that are types are no propositions
-static const u64 CI_SELF = 1ull << 60;                // a definition that returns the one argument below the arity
-                                                      // that is not to be skipped
 static const u64 CI_KNOWN = 1ull << 63;
 u64 const_info(const Decl* d);
 // The same of a type as the file wrote it: 1 if it is a proposition, 0 if not, 2 if that does not show.
@@ -418,15 +416,6 @@ struct FK {
     need_closed(row);
     return eval(row, nullptr, sub);
   }
-  // Does the row stand for the same term as v? As two other rows, each in its
-  // frame? Both go through the rows as the file has them and make nothing. The
-  // file shares parts, and going through them again and again could take for
-  // ever: after `look` rows the answer is "no", which means nothing here.
-  bool is_value_of(V v, u32 row, const V* top, u64 cx);
-  bool is_closure_of(V v, u32 t, u32 row, const V* top, u64 cx);
-  bool same_term(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb, u32 under);
-  static const u32 LOOK = 256, LOOK_BINDING = 64;
-  u32 look = 0;
   // Pass n arguments, last first, to the functions that a declaration's row is,
   // one inside the other, for as many as there are; *used says how many.
   V eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used);
@@ -561,7 +550,7 @@ struct FK {
   bool known_eq(V a, V b);
   void put_eq(V a, V b);
   bool def_eq_binding(V a, V b);
-  bool same_reads(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb, u32 under);
+  bool same_reads(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb);
   bool def_eq_levels(u32 list1, u32 list2);
   bool def_eq_args(V a, V b);
   // The same function with as many arguments on both sides (its universe
