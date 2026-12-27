@@ -585,7 +585,20 @@ u32 FK::frame_width(u32 row) {
     case T_BVAR: width = n.a == NONE ? NONE : n.a + 1; break;
     case T_APP: part(n.a, 0); part(n.b, 0); break;
     case T_LAM: case T_PI: part(n.a, 0); part(n.b, 1); break;
-    case T_LET: part(n.a, 0); part(n.b, 0); part(n.c, 1); break;
+    case T_LET: {
+      // The type and value are outside the binder, its body is under
+      // it. Retain a memoized width at least every 64 binders.
+      u32 r = row, depth = 0;
+      do {
+        const Row& x = G.nodes[r];
+        part(x.a, depth);
+        part(x.b, depth);
+        r = x.c;
+        depth++;
+      } while (depth < 64 && node_tag(G.nodes[r].w) == T_LET && (G.nodes[r].hi & HI_MORE));
+      part(r, depth);
+      break;
+    }
     case T_PROJ: part(n.c, 0); break;
     case T_MDATA: part(n.a, 0); break;
     default: fast_fail("unexpected wide row");

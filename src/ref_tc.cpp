@@ -866,6 +866,30 @@ bool RK::unfold_definition_core(E e, E* out) {
     *out = result;
     return true;
   }
+  // After unfolding a definition that starts with lets, the next
+  // reduction substitutes each of them. Give the values to the body
+  // together, without importing and rebuilding the chain of let nodes.
+  // The definition itself is still checked in full in its own record.
+  if (d->task != LOCAL_TASK && cur_task != NONE && !cur_is_block && node_tag(G.nodes[d->value].w) == T_LET) {
+    const u32 key = S.key(e);
+    if (u32* hit = c_unfold.find(key)) {
+      *out = *hit;
+      return true;
+    }
+    const u32 base = stk.n;
+    u32 row = d->value;
+    do {
+      tick();
+      const Row& let = G.nodes[row];
+      const E val = S.import(let.b);
+      stk.push(stk.n == base ? val : S.instantiate_rev(val, stk.d + base, stk.n - base));
+      row = let.c;
+    } while (node_tag(G.nodes[row].w) == T_LET);
+    *out = S.instantiate_rev(S.import(row), stk.d + base, stk.n - base);
+    stk.n = base;
+    c_unfold.put(key, *out);
+    return true;
+  }
   *out = instantiate_value_lparams(d, nullptr, 0);
   return true;
 }

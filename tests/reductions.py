@@ -152,6 +152,23 @@ def export(case, wrong):
         else:
             expected = case != "elem miss"
             rhs = true if expected != wrong else false
+    elif case.startswith("lets"):
+        # The outermost value is just outside a block of 64 bindings.
+        # In the last expression it is read under another binder as well.
+        depth = 65
+        current, first = expr(bvar=0), expr(bvar=depth - 1)
+        inner = binder(nat, call("Nat.add", expr(bvar=depth), current))
+        body = apply(inner, current)
+        if case == "lets shared":
+            body = call("Nat.add", first, body)
+        for i in reversed(range(depth)):
+            value = call("Nat.succ", current) if i else lit(9)
+            body = expr(letE=dict(name=0, type=nat, value=value, body=body, nondep=False))
+        key = name("chain")
+        rows.append({"def": dict(name=key, type=nat, value=body, all=[key],
+                                 levelParams=[], safety="safe", hints="abbrev")})
+        lhs = call("chain")
+        rhs = lit(9 + depth - 1 + (18 if case == "lets shared" else 9) + int(wrong))
     elif case.startswith("wrap"):
         # fun i h => f i (h + 1), repeated. Only the innermost
         # function determines whether the second argument can be dropped.
@@ -269,6 +286,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.ndjson"
         for case in ("iterate", "iterate nonlinear", "iterate dependent", "iterate once", "iterate overflow",
+                     "lets nested", "lets shared",
                      "wrap ignore", "wrap read", "wrap swap", "wrap partial",
                      "size nested", "size outside", "size extending", "size opaque",
                      "concat empty", "concat nonempty", "concat opaque",
