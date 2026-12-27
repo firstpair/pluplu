@@ -68,6 +68,7 @@ FORCE_INLINE u32 node_lbr(u32 w) { return w >> LBR_SHIFT; }
 FORCE_INLINE u32 node_sup(u32 w) { return w >> SUP_SHIFT; }
 template <class N> FORCE_INLINE u64 node_u64(const N& n) { return (u64)n.a | ((u64)n.b << 32); }
 template <class N> FORCE_INLINE const void* node_ptr(const N& n) { return (const void*)(uintptr_t)node_u64(n); }
+inline constexpr u32 NO_LEVELS[1] = {0};   // the list of a constant without any
 template <class N> FORCE_INLINE const u32* const_levels(const N& n) {
   return (const u32*)(uintptr_t)((u64)n.b | ((u64)n.c << 32));
 }

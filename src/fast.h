@@ -215,6 +215,20 @@ struct FK {
   struct LvSlot { u32 gid, sub, lv, used; };
   LvSlot* lvc = nullptr;      // (export level, substitution) -> level
   u32 lvc_mask = 0;
+  // A constant's row: its list of levels under a substitution, and then its
+  // value. The reader keeps equal lists once, so that the address tells which.
+  struct ListSlot { const u32* gl; u32 sub, list; };
+  struct ConstSlot { u32 name, list, val, pad; };
+  ListSlot* llc = nullptr;
+  ConstSlot* cvc = nullptr;
+  static const u32 LLC_BITS = 13, CVC_BITS = 14;
+  u32 llc_bits = 0, cvc_bits = 0;
+  FORCE_INLINE ListSlot& list_place(const u32* gl, u32 sub) const {
+    return llc[(((u64)(uintptr_t)gl ^ (u64)sub << 40) * 0x9E3779B97F4A7C15ull) >> (64 - llc_bits)];
+  }
+  FORCE_INLINE ConstSlot& const_place(u32 name, u32 list) const {
+    return cvc[(((u64)name << 32 | list) * 0x9E3779B97F4A7C15ull) >> (64 - cvc_bits)];
+  }
   // ---- literals
   Vec<const BN*> bigs;
   Vec<const Str*> strs;
@@ -321,7 +335,12 @@ struct FK {
   void clear_tier(Tier& T);
   // Levels come in Lean's normal form, so that most that are equal are the same.
   V mk_sort(Lv l) { return intern1(V_SORT, L.normalize(l), 0, 0); }
-  V mk_const(u32 name, u32 list);
+  FORCE_INLINE V mk_const(u32 name, u32 list) {
+    const ConstSlot& s = const_place(name, list);
+    if (LIKELY(s.name == name && s.list == list)) return s.val;
+    return mk_const_miss(name, list);
+  }
+  V mk_const_miss(u32 name, u32 list);
   V mk_app(V h, const V* as, u32 n);       // as: the arguments, last first, and SPARE cells that may be read
   V mk_app_fwd(V h, const V* as, u32 n);   // first first
   V mk_app1(V h, V a) {
@@ -374,7 +393,13 @@ struct FK {
   u32 mk_sub(const u32* pnames, u32 n, u32 list);
   u32 sub_of(V c);                         // a constant's levels for its declaration's parameters
   Lv lvl(u32 gid, u32 sub);
-  u32 lvl_list(const u32* gl, u32 sub);
+  FORCE_INLINE u32 lvl_list(const u32* gl, u32 sub) {
+    if (gl == NO_LEVELS) return 0;
+    const ListSlot& s = list_place(gl, sub);
+    if (LIKELY(s.gl == gl && s.sub == sub)) return s.list;
+    return lvl_list_miss(gl, sub);
+  }
+  u32 lvl_list_miss(const u32* gl, u32 sub);
 
   // ---- frames. With one goes cx: the universe substitution, and above bit 32
   // how many cells the frame has.

@@ -200,6 +200,26 @@ struct CopyTable {
 };
 CopyTable g_copies;
 
+// The lists of universe levels that constants have, each kept once where there
+// is room: then its address tells it from others, and the fast kernel need not
+// look at it. Nothing else depends on it.
+struct ListTable {
+  std::atomic<const u32*>* slot = nullptr;
+  u64 mask = 0;
+  static const u32 TRIES = 16;
+  void open(u64 file_size) {
+    u64 n = 256;
+    while (n < file_size / 8192 && n < (1u << 20)) n <<= 1;
+    mask = n - 1;
+    slot = (std::atomic<const u32*>*)reserve_pages((size_t)n * 8);
+  }
+  void close() {
+    release_pages((void*)slot, (size_t)(mask + 1) * 8);
+    slot = nullptr;
+  }
+};
+ListTable g_lists;
+
 FORCE_INLINE u32 row_word(u32 id) { return __atomic_load_n(&G.nodes[id].w, __ATOMIC_ACQUIRE); }
 
 // The class of a part whose word is w. All variables are one class.
@@ -468,6 +488,7 @@ struct Worker {
     ck->known[kind] = true;
     ck->first[kind] = (u32)id;
     ck->next[kind] = (u32)id + 1;
+    if (kind == 2) unfinished = (u32)id;
   }
 
   const u32* keep_list(const u32* v, size_t n) {
@@ -475,6 +496,22 @@ struct Worker {
     p[0] = (u32)n;
     if (n) memcpy(p + 1, v, n * 4);
     return p;
+  }
+  // The levels of a constant. Most constants share theirs with many others.
+  const u32* keep_levels(const u32* us, size_t n) {
+    u64 h = n;
+    for (size_t i = 0; i < n; i++) h = (h ^ us[i]) * 0x9E3779B97F4A7C15ull, h ^= h >> 32;
+    const u32* own = nullptr;
+    for (u32 k = 0; k < ListTable::TRIES; k++) {
+      std::atomic<const u32*>& s = g_lists.slot[(h + k) & g_lists.mask];
+      const u32* p = s.load(std::memory_order_acquire);
+      if (!p) {
+        if (!own) own = keep_list(us, n);
+        if (s.compare_exchange_strong(p, own, std::memory_order_acq_rel)) return own;
+      }
+      if (p[0] == n && memcmp(p + 1, us, n * 4) == 0) return p;
+    }
+    return own ? own : keep_list(us, n);
   }
   const Str* keep_str(const u8* s, size_t n) {
     if (n > 0x3FFFFFFFu) decline("string too long");
@@ -485,24 +522,41 @@ struct Worker {
   }
 
   // ---- rows ---------------------------------------------------------------
+  // A few rows are written, and their parts asked for; then they are finished
+  // together. A part may be anywhere in the store, far from every cache, and
+  // so the waiting for many of them goes on at the same time.
+  static const u32 BATCH = 32;   // lines
+  u32 unfinished = 0;            // the first row of the chunk that is not finished yet
   FORCE_INLINE void put(u64 ie, u32 w, u32 a, u32 b, u32 c) {
     define(2, ie);
     Row& n = G.nodes[ie];
     put_field(n.a, a);
     put_field(n.b, b);
     put_field(n.c, c);
-    if (UNLIKELY(!finish_row((u32)ie, w, a, b, c))) {
-      put_field(n.w, w);
-      ck->late.push((u32)ie);
+    put_field(n.w, w);
+    const u32 tag = w & 15u;
+    if (tag == T_APP || tag == T_LAM || tag == T_PI) {
+      __builtin_prefetch(&G.nodes[a]);
+      __builtin_prefetch(&G.nodes[b]);
     }
+  }
+  void finish_rows() {
+    if (!ck->known[2]) return;
+    const u32 end = ck->next[2];
+    for (u32 id = unfinished; id < end; id++) {
+      const Row& n = G.nodes[id];
+      const u32 w = get_field(n.w);
+      const bool done = LIKELY(w == T_APP) ? finish_row(id, T_APP, n.a, n.b, 0) : finish_row(id, w, n.a, n.b, n.c);
+      if (UNLIKELY(!done)) ck->late.push(id);
+    }
+    unfinished = end;
   }
   FORCE_INLINE void put_ptr(u64 ie, u32 w, const void* p, u32 c) {
     u64 v = (u64)(uintptr_t)p;
     put(ie, w, (u32)v, (u32)(v >> 32), c);
   }
   void put_const(u64 ie, u32 name, const u32* us, size_t n) {
-    static const u32 EMPTY[1] = {0};
-    const u32* l = n ? keep_list(us, n) : EMPTY;
+    const u32* l = n ? keep_levels(us, n) : NO_LEVELS;
     u64 v = (u64)(uintptr_t)l;
     put(ie, T_CONST, name, (u32)v, (u32)(v >> 32));
     ck->crefs.push((ie << 32) | name);
@@ -1888,12 +1942,15 @@ void Worker::parse(const u8* begin, const u8* limit, bool first_chunk) {
     lines++;
   }
   while (q < limit) {
-    lines++;
-    if (LIKELY(!g_general_only) && LIKELY(fast_line(q))) continue;
-    const u8* nl = (const u8*)memchr(q, '\n', (size_t)(data_end - q));
-    const u8* end = nl ? nl : data_end;
-    if (general_line(q, end)) bad();   // a header after the first line
-    q = nl ? nl + 1 : data_end;
+    for (u32 k = 0; k < BATCH && q < limit; k++) {
+      lines++;
+      if (LIKELY(!g_general_only) && LIKELY(fast_line(q))) continue;
+      const u8* nl = (const u8*)memchr(q, '\n', (size_t)(data_end - q));
+      const u8* end = nl ? nl : data_end;
+      if (general_line(q, end)) bad();   // a header after the first line
+      q = nl ? nl + 1 : data_end;
+    }
+    finish_rows();
   }
   ck->lines = lines;
 }
@@ -2337,6 +2394,7 @@ struct Reader {
         ck.first[0] = ck.next[0] = 1;
         ck.first[1] = ck.next[1] = 1;
         ck.first[2] = ck.next[2] = 0;
+        w.unfinished = 0;
       }
       u64 start = ci * CHUNK;
       u64 stop = start + CHUNK < size ? start + CHUNK : size;
@@ -2405,6 +2463,7 @@ int read_export(const char* path, int threads, bool verbose) {
   G.levels = (LevelEnt*)reserve_pages((size_t)lcap * sizeof(LevelEnt));
   G.nodes = (Row*)reserve_pages((size_t)ecap * sizeof(Row));
   g_copies.open(R.size);
+  g_lists.open(R.size);
   G.names[0].pre = 0;
   G.names[0].len_kind = 0;
   G.names[0].str = (const u8*)"";
@@ -2448,6 +2507,7 @@ int read_export(const char* path, int threads, bool verbose) {
   if (R.nchunks > 1) R.plan_memory(*R.workers[0]);
   run_parallel(threads, [&](int t) { R.work(t); });
   close(R.fd);
+  g_lists.close();
   double t1 = now_seconds();
 
   if (R.misfit || R.failed.load()) {

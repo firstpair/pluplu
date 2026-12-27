@@ -213,7 +213,7 @@ static u32 native_op(u32 name) {
 
 // A constant carries its declaration, and what it may do in its first word:
 // both follow from the name and the levels.
-V FK::mk_const(u32 name, u32 list) {
+V FK::mk_const_miss(u32 name, u32 list) {
   const Decl* d = find(name);
   u32 f = 0;
   if (LIKELY(d != nullptr)) {
@@ -228,6 +228,7 @@ V FK::mk_const(u32 name, u32 list) {
   memcpy(p, &ci, 8);
   V v = intern(V_CONST | f, two(name, list), p, 2, 0);
   if (d) at(v).decl = (u32)(d - G.decls) + 1;
+  const_place(name, list) = ConstSlot{name, list, v, 0};
   return v;
 }
 
@@ -429,7 +430,7 @@ Lv FK::lvl(u32 gid, u32 sub) {
   return r;
 }
 
-u32 FK::lvl_list(const u32* gl, u32 sub) {
+NOINLINE u32 FK::lvl_list_miss(const u32* gl, u32 sub) {
   u32 n = gl[0];
   if (n == 0) return 0;
   Lv tmp[8];
@@ -440,7 +441,9 @@ u32 FK::lvl_list(const u32* gl, u32 sub) {
     out = big.d;
   }
   for (u32 i = 0; i < n; i++) out[i] = lvl(gl[1 + i], sub);
-  return mk_levels(out, n);
+  const u32 list = mk_levels(out, n);
+  list_place(gl, sub) = ListSlot{gl, sub, list};
+  return list;
 }
 
 u32 FK::sub_of(V c) {
@@ -813,10 +816,14 @@ void FK::init() {
   shut = (Shut*)reserve_pages(sizeof(Shut) << shut_full);
   loose = (Loose*)reserve_pages(sizeof(Loose) << loose_full);
   lvc = (LvSlot*)xmalloc(sizeof(LvSlot) << LVC_BITS);
+  llc = (ListSlot*)xmalloc(sizeof(ListSlot) << LLC_BITS);
+  cvc = (ConstSlot*)xmalloc(sizeof(ConstSlot) << CVC_BITS);
   shut_bits = shut_full < k ? shut_full : k;
   loose_bits = loose_full < k ? loose_full : k;
   loose_shift = 32 - loose_bits;
   lvc_mask = (1u << (LVC_BITS < k ? LVC_BITS : k)) - 1;
+  llc_bits = LLC_BITS < k ? LLC_BITS : k;
+  cvc_bits = CVC_BITS < k ? CVC_BITS : k;
   closed_limit = 3u << 20;      // 24 MB
   open_limit = 3u << 18;        // 6 MB
   if (const char* s = getenv("PLU_VALUES")) {   // in units of 8 bytes: closed,open
@@ -847,6 +854,8 @@ void FK::full_caches() {
   loose_bits = loose_full;
   loose_shift = 32 - loose_bits;
   lvc_mask = (1u << LVC_BITS) - 1;
+  llc_bits = LLC_BITS;
+  cvc_bits = CVC_BITS;
   clear_open_caches();
   clear_closed_caches();
 }
@@ -856,6 +865,8 @@ void FK::clear_open_caches() {
 void FK::clear_closed_caches() {
   memset((void*)shut, 0xFF, sizeof(Shut) << shut_bits);
   memset((void*)lvc, 0, ((size_t)lvc_mask + 1) * sizeof(LvSlot));
+  memset((void*)llc, 0, sizeof(ListSlot) << llc_bits);
+  memset((void*)cvc, 0xFF, sizeof(ConstSlot) << cvc_bits);
 }
 
 void FK::reset_open() {
