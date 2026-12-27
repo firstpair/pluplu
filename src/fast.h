@@ -213,8 +213,9 @@ struct FK {
   HTab bigt, strt;
   // ---- caches: a row and the values that it reads -> its value or its type.
   // One place for each key, the last one stays. In a row's place TYPE_ROW is
-  // set for types, in the type's UNCHECKED if the row has only been typed.
-  static const u32 TYPE_ROW = 1u << 31, UNCHECKED = 1u << 31;
+  // set for types, in the type's UNCHECKED if the row has only been typed, in
+  // the value's PART if it does not show all of the row (see left_out).
+  static const u32 TYPE_ROW = 1u << 31, UNCHECKED = 1u << 31, PART = 1u << 31;
   struct C0 { u32 row, sub, val; };                        // rows without loose variables
   struct alignas(32) C6 { u64 q[3]; u32 row, val; };       // up to six values
   struct alignas(64) C14 { u64 q[7]; u32 row, val; };      // up to fourteen; more: V_RUN
@@ -326,7 +327,10 @@ struct FK {
     // Of a constructor's application the field itself. Proofs can wait.
     if (tag(s) == V_APP && !(at(s).w & VF_HEAD) && tag(at(s).a) == V_CONST && (info(at(s).a) & CI_DATA)) {
       V r;
-      if (reduce_proj_core(s, sname, idx, &r)) return r;
+      if (reduce_proj_core(s, sname, idx, &r)) {
+        left_out++;
+        return r;
+      }
     }
     return intern1(V_PROJ | VF_CORE | (idx << VSUB_SHIFT), sname, s, s);
   }
@@ -390,6 +394,13 @@ struct FK {
   }
 
   // ---- evaluation (fast_eval.cpp)
+  // A row's value does not always show all of the row. A function that is
+  // given its arguments drops the types of its binders and what it does not
+  // use, a let likewise, a field of a constructor's application the other
+  // fields. That a value is well typed then says nothing about the row. Each
+  // time something is dropped this goes up: a value shows all of its row if
+  // the count is the same before and after the row's evaluation.
+  u64 left_out = 0;
   FORCE_INLINE V eval(u32 row, const V* top, u64 cx) {
     const Row& n = G.nodes[row];
     const u32 w = n.w;
@@ -407,7 +418,8 @@ struct FK {
     const C0& s = c0[slot0(row, sub, c0_bits)];
     if (LIKELY(s.row == row && s.sub == sub)) {
       st.hits++;
-      return s.val;
+      left_out += s.val >> 31;
+      return s.val & ID_MASK;
     }
     return eval_closed_miss(row, sub);
   }
@@ -430,6 +442,10 @@ struct FK {
   template <Kind K> V cached(u32 row, const V* top, u64 cx);
   template <Kind K> V cached_more(u32 row, const V* top, u64 cx);
   template <Kind K> V miss(u32 row, const V* top, u64 cx);
+  // What a cache has to say about a result, given left_out from before.
+  template <Kind K> FORCE_INLINE u32 mark(u64 before) const {
+    return K == VALUE ? (left_out != before ? PART : 0) : K == TYPE ? UNCHECKED : 0;
+  }
 
   FORCE_INLINE V dom(V b) { return LIKELY(at(b).dom) ? at(b).dom : dom_miss(b); }
   V dom_miss(V b);
@@ -527,7 +543,7 @@ struct FK {
   void check_row(u32 row, const V* top, u64 cx, V type);
   void check_fun(u32 row, const V* top, u64 cx, V type);
   V check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need);
-  void check_dom(u32 row, const V* top, u64 cx, V val, V expected);
+  V check_dom(u32 row, const V* top, u64 cx, V D);
   void check_let(u32 row, const V* top, u64 cx);
   V ensure_sort(V t);
   V ensure_pi(V t);
@@ -653,15 +669,17 @@ template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
   if (s->row == key && s->q[0] == q0 && s->q[1] == q1 && s->q[2] == q2) {
     if (K != TYPE_CHECKED || !(s->val & UNCHECKED)) {
       st.hits++;
+      if (K == VALUE) left_out += s->val >> 31;
       return s->val & ID_MASK;
     }
   }
+  const u64 before = left_out;
   V v = miss<K>(row, top, cx);
   s->q[0] = q0;
   s->q[1] = q1;
   s->q[2] = q2;
   s->row = key;
-  s->val = K == TYPE ? v | UNCHECKED : v;
+  s->val = v | mark<K>(before);
   return v;
 }
 
@@ -684,24 +702,27 @@ template <FK::Kind K> NOINLINE V FK::cached_more(u32 row, const V* top, u64 cx) 
     if (s->row == key && memcmp(s->q, q, sizeof q) == 0) {
       if (K != TYPE_CHECKED || !(s->val & UNCHECKED)) {
         st.hits++;
+        if (K == VALUE) left_out += s->val >> 31;
         return s->val & ID_MASK;
       }
     }
+    const u64 before = left_out;
     V v = miss<K>(row, top, cx);
     memcpy(s->q, q, sizeof q);
     s->row = key;
-    s->val = K == TYPE ? v | UNCHECKED : v;
+    s->val = v | mark<K>(before);
     return v;
   }
   const V r = mk_closure(V_RUN, row, top, cx);
-  // Here UNCHECKED marks the type as elsewhere in these caches.
+  // The marks are the same as in these caches.
   const u32 had = K == VALUE ? at(r).core : at(r).ty;
   if (had && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
     st.hits++;
+    if (K == VALUE) left_out += had >> 31;
     return had & ID_MASK;
   }
+  const u64 before = left_out;
   V v = keep(r, miss<K>(row, top, cx));
-  if (K == VALUE) at(r).core = v;
-  else at(r).ty = K == TYPE ? v | UNCHECKED : v;
+  (K == VALUE ? at(r).core : at(r).ty) = v | mark<K>(before);
   return v;
 }

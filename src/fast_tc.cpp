@@ -450,15 +450,17 @@ V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 d
       return need ? eval(row, top, cx) : PH;
     default:
       if (need) {
+        const u64 before = left_out;
         x = eval(row, top, cx);
+        const bool all = left_out == before;
         const u32 ty = at(x).ty;
-        if ((ty & TY_CHECKED) && !(w & F_LET)) {
+        if ((ty & TY_CHECKED) && all) {
           st.hits++;
           A = ty & ID_MASK;
           break;
         }
         A = type_row<true>(row, top, cx);
-        if (!(w & F_LET) && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
+        if (all && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
       } else {
         A = type_row<true>(row, top, cx);
       }
@@ -478,11 +480,16 @@ V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 d
   return x;
 }
 
-// A binder's type: it must be a type. If its value is known to be one, and
-// shows all of the row, there is nothing to do.
-void FK::check_dom(u32 row, const V* top, u64 cx, V val, V expected) {
-  if (val == expected && !(G.nodes[row].w & F_LET)) return;
+// The type of a function's variable, which must be a type and equal to D, the
+// domain of the function type that is asked for. D is known to be a type. If
+// the row's value is the same and shows all of the row, the row is one too.
+V FK::check_dom(u32 row, const V* top, u64 cx, V D) {
+  const u64 before = left_out;
+  const V A = eval(row, top, cx);
+  if (A == D && left_out == before) return A;
   ensure_sort(type_row<true>(row, top, cx));
+  if (!def_eq(A, D)) fast_fail("function type mismatch");
+  return A;
 }
 
 template <bool CHK> V FK::type_lam(u32 row, const V* top, u64 cx) {
@@ -626,9 +633,7 @@ void FK::check_fun(u32 row, const V* top, u64 cx, V type) {
       for (u32 k = 0; k < depth; k++) {
         const Row& b = G.nodes[row];
         const Row& e = G.nodes[tr];
-        const V D = eval(e.a, t, tcx), A = eval(b.a, f, cx);
-        check_dom(b.a, f, cx, A, D);
-        if (A != D && !def_eq(A, D)) fast_fail("function type mismatch");
+        const V A = check_dom(b.a, f, cx, eval(e.a, t, tcx));
         const V x = reads0(b.b) || reads0(e.b) ? open_local(A) : PH;
         *--f = x;
         *--t = x;
@@ -1457,12 +1462,7 @@ bool FK::check_decl(const Decl* d) {
         const Row& b = G.nodes[v];
         const Row& e = G.nodes[t];
         V A = eval(e.a, fsp, cx);
-        if (b.a != e.a) {
-          const V D = A;
-          A = eval(b.a, fsp, cx);
-          check_dom(b.a, fsp, cx, A, D);
-          if (A != D && !def_eq(A, D)) fast_fail("the value's type does not match the declared type");
-        }
+        if (b.a != e.a) A = check_dom(b.a, fsp, cx, A);
         const V x = reads0(b.b) || reads0(e.b) ? open_local(A) : PH;
         need_cells(1);
         *--fsp = x;

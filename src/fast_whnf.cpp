@@ -282,6 +282,7 @@ bool FK::reduce_proj_core(V c, u32 sname, u32 idx, V* out) {
 // The body with the arguments in place, for as many as f takes.
 V FK::apply(V f, const V* as, u32 n) {
   tick();
+  left_out++;
   u32 row = at(f).a, k = 0;
   do {
     row = G.nodes[row].b;

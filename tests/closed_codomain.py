@@ -105,16 +105,16 @@ def main():
                       dict(env, PLU_BOTH="1", PLU_FAST="1", **extra), both=True)
             print("ok", case)
 
-    # Bound allocated values rather than elapsed time so a slow runner can
+    # Bound the steps taken rather than elapsed time so a slow runner can
     # still catch quadratic re-inference. A fallback would hide the regression.
     ladder = Path(".data/arena/good/perf/beta-ladder.ndjson")
     if ladder.exists():
         p = subprocess.run([binary, "-j", "1", "-v", ladder], capture_output=True,
-                           env=dict(env, PLU_FAST="1", PLU_VALUE_CAP="50000"),
+                           env=dict(env, PLU_FAST="1", PLU_STEPS="50000"),
                            text=True, timeout=30)
         if p.returncode or "fast kernel: 8 accepted, 0 given up" not in p.stderr:
-            raise SystemExit(f"beta-ladder missed its value budget\n{p.stderr}")
-        print("ok beta-ladder within 50,000 values")
+            raise SystemExit(f"beta-ladder missed its budget of steps\n{p.stderr}")
+        print("ok beta-ladder within 50,000 steps")
     else:
         print("skip beta-ladder (Arena data unavailable)")
 

@@ -30,7 +30,6 @@ enum Tag : u32 {
 static const u32 F_READY = 1u << 4;    // the flags and the field above bit 8 are there (the reader's concern)
 static const u32 F_LPARAM = 1u << 5;   // mentions a universe parameter
 static const u32 F_FVAR = 1u << 6;     // mentions a free variable (local stores only)
-static const u32 F_LET = 1u << 6;      // is or contains a let (rows of the export only)
 static const u32 F_X = 1u << 7;        // tag-specific
 static const u32 F_COPY = 1u << 8;     // Row::rep is the row's first copy (rows of the export only)
 // Local stores keep the loose bound variable range above bit 8.

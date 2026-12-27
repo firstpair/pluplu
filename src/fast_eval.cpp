@@ -562,11 +562,12 @@ V* FK::open_frame(V v, u32 more, u64* cx) {
 // exception is a let, whose variable is its value.
 
 NOINLINE V FK::eval_closed_miss(u32 row, u32 sub) {
+  const u64 before = left_out;
   V v = eval_miss(row, nullptr, sub);
   C0& s = c0[slot0(row, sub, c0_bits)];
   s.row = row;
   s.sub = sub;
-  s.val = v;
+  s.val = v | mark<VALUE>(before);
   return v;
 }
 
@@ -639,6 +640,7 @@ NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
 }
 
 V FK::eval_let(u32 row, const V* top, u64 cx) {
+  left_out++;
   u32 depth = 0;
   for (u32 r = row; node_tag(G.nodes[r].w) == T_LET; r = G.nodes[r].c) depth++;
   V* const save = fsp;

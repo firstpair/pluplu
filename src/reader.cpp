@@ -345,7 +345,7 @@ FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
     case T_APP: {
       const u32 x = row_word(a), y = row_word(b);
       if (UNLIKELY(!(x & y & F_READY))) return false;
-      const u32 at = (x | y) & (F_LPARAM | F_LET | MASK);
+      const u32 at = (x | y) & (F_LPARAM | MASK);
       if (at < (1u << SUP_SHIFT)) return done(at);
       if (UNLIKELY(at >> 31)) {
         hi = get_field(nodes[a].hi) | get_field(nodes[b].hi);
@@ -358,7 +358,7 @@ FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
       const u32 x = row_word(a), y = row_word(b);
       if (UNLIKELY(!(x & y & F_READY))) return false;
       const u64 mx = mask_of(a, x), my = mask_of(b, y);
-      const u32 flags = (x | y) & (F_LPARAM | F_LET);
+      const u32 flags = (x | y) & F_LPARAM;
       const u64 more = (u64)HI_MORE << SUP_BITS;
       if (UNLIKELY((mx | my) & more)) {
         // The body may read the first variable beyond the known ones.
@@ -378,7 +378,7 @@ FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
       const u32 x = row_word(a), y = row_word(b), z = row_word(c);
       if (UNLIKELY(!(x & y & z & F_READY))) return false;
       const u64 mx = mask_of(a, x), my = mask_of(b, y), mz = mask_of(c, z);
-      const u32 flags = ((x | y | z) & F_LPARAM) | F_LET;
+      const u32 flags = (x | y | z) & F_LPARAM;
       const u64 more = (u64)HI_MORE << SUP_BITS;
       if (UNLIKELY((mx | my | mz) & more)) {
         const u64 m = mx | my | ((mz & ~more) >> 1) | more | ((mz & more) >> 1);
@@ -396,7 +396,7 @@ FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
     case T_PROJ: {
       const u32 x = row_word(c);
       if (UNLIKELY(!(x & F_READY))) return false;
-      const u32 at = x & (F_LPARAM | F_LET | MASK);
+      const u32 at = x & (F_LPARAM | MASK);
       hi = get_field(nodes[c].hi);
       if (at < (1u << SUP_SHIFT) || (hi & HI_MORE)) return done(at);
       const u32 cc = class_of(c, x);
@@ -405,7 +405,7 @@ FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
     case T_MDATA: {
       const u32 x = row_word(a);
       if (UNLIKELY(!(x & F_READY))) return false;
-      const u32 at = x & (F_LPARAM | F_LET | MASK);
+      const u32 at = x & (F_LPARAM | MASK);
       hi = get_field(nodes[a].hi);
       if (at < (1u << SUP_SHIFT) || (hi & HI_MORE)) return done(at);
       const u32 ca = class_of(a, x);
