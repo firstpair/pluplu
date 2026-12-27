@@ -17,8 +17,14 @@
 #include "store.h"
 #include "vec.h"
 #include "wk.h"
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 #include <thread>
 #include <vector>
@@ -149,9 +155,6 @@ template <class T, class U> FORCE_INLINE void put_field(T& dst, U v) {
   __atomic_store_n(&dst, (T)v, __ATOMIC_RELAXED);
 }
 template <class T> FORCE_INLINE T get_field(const T& src) { return __atomic_load_n(&src, __ATOMIC_RELAXED); }
-
-// Store::level_flags while reading: LV_READY says that LV_PARAM is known.
-const u8 LV_PARAM = 1, LV_READY = 2;
 
 // ---------------------------------------------------------------------------
 // What a row's parts tell about it: its attributes, the variables that it
@@ -527,7 +530,7 @@ FORCE_INLINE bool finish(const Rows nodes, u32 id) {
       return true;
     }
   }
-  return finish_other(id, kind, a, b, n.c);
+  return finish_other(id, kind, a, b, get_field(n.c));
 }
 // The same for a list of rows, the oldest first. What is not ready even then is
 // left to `rest`.
@@ -586,6 +589,7 @@ struct Chunk {
   u64 lines = 0;
   bool failed = false;
   bool bare = false;          // is there a block without recursors?
+  bool quot = false;          // is there a safe quotient constant?
 };
 
 #if VEC_TEXT
@@ -1687,6 +1691,7 @@ struct Worker {
     t.kind = TK_DECL;
     t.rows_end = ck->known[2] ? ck->next[2] : NONE;
     d.task = ck->tasks.n;
+    ck->quot |= d.kind == DK_QUOT && d.safety == SAFE;
     ck->decls.push(d);
     ck->tasks.push(t);
   }
@@ -2573,36 +2578,52 @@ void make_name_index(u64 n) {
   G.name_index_mask = (u32)(cap - 1);
 }
 
-// Give every well-known name an id, adding the ones the export lacks.
-void add_wellknown_names() {
-  auto intern = [](const char* dotted) -> u32 {
-    u32 cur = 0;
-    const char* p = dotted;
-    while (*p) {
-      const char* q = p;
-      while (*q && *q != '.') q++;
-      size_t len = (size_t)(q - p);
-      u32 found = find_name_str(cur, (const u8*)p, len);
-      if (found == NONE) {
-        if (G.nnames >= G.name_cap) decline("name table full");
-        NameEnt& e = G.names[G.nnames];
-        e.pre = cur;
-        e.len_kind = (u32)len | (NK_STR << 30);
-        u8* k = (u8*)xmalloc(len + 1);
-        memcpy(k, p, len);
-        k[len] = 0;
-        e.str = k;
-        found = G.nnames++;
-        name_index_insert(found);
+// The well-known names have an id each: the one in the file, or if they are not
+// there the one that is kept for them, from `base` on.
+const u32 WK_ROOM = WKI_COUNT + 1;
+void name_wellknown(u32 base, bool all_read) {
+  static const char* const names[WK_ROOM] = {
+#define X(id, str) str,
+      WK_NAMES(X)
+#undef X
+      "Decidable"};   // the one prefix that is not well known itself
+  u32 id[WK_ROOM];
+  // First those of one component: the others have one of them before the dot.
+  for (const bool two : {false, true}) {
+    for (u32 i = 0; i < WK_ROOM; i++) {
+      const char* s = names[i];
+      const char* const dot = strchr(s, '.');
+      if ((dot != nullptr) != two) continue;
+      u32 pre = 0;
+      if (two) {
+        u32 k = 0;
+        while (strlen(names[k]) != (size_t)(dot - s) || memcmp(names[k], s, (size_t)(dot - s)) != 0) k++;
+        pre = id[k];
+        s = dot + 1;
       }
-      cur = found;
-      p = *q ? q + 1 : q;
+      const u32 len = (u32)strlen(s);
+      NameEnt& e = G.names[base + i];
+      e = G.names[0];
+      id[i] = find_name_str(pre, (const u8*)s, len);
+      if (id[i] != NONE) continue;
+      id[i] = base + i;
+      e.pre = pre;
+      e.len_kind = len | (NK_STR << 30);
+      e.str = (const u8*)s;
+      if (all_read) name_index_insert(base + i);
     }
-    return cur;
-  };
-#define X(id, str) WK.id = intern(str);
+  }
+  u32 i = 0;
+#define X(wk, str) WK.wk = id[i++];
   WK_NAMES(X)
 #undef X
+}
+
+// Give every well-known name an id. All names are there.
+void add_wellknown_names() {
+  if ((u64)G.nnames + WK_ROOM > G.name_cap) decline("name table full");
+  G.nnames += WK_ROOM;
+  name_wellknown(G.nnames - WK_ROOM, true);
 }
 
 template <class F> void run_parallel(int threads, F&& f) {
@@ -2622,7 +2643,7 @@ u32 find_name_str(u32 pre, const u8* s, size_t len) {
   if (!G.name_index) return NONE;
   const u64 h = name_key_hash(pre, NK_STR, s, len, 0);
   for (u32 i = (u32)h;; i++) {
-    const u64 x = G.name_index[i & G.name_index_mask];
+    const u64 x = __atomic_load_n(&G.name_index[i & G.name_index_mask], __ATOMIC_ACQUIRE);
     if (!x) return NONE;
     if (x >> 32 != h >> 32) continue;
     const NameEnt& en = G.names[(u32)x - 1];
@@ -2634,13 +2655,16 @@ u32 find_name_num(u32 pre, u64 v) {
   if (!G.name_index) return NONE;
   const u64 h = name_key_hash(pre, NK_NUM, nullptr, 0, v);
   for (u32 i = (u32)h;; i++) {
-    const u64 x = G.name_index[i & G.name_index_mask];
+    const u64 x = __atomic_load_n(&G.name_index[i & G.name_index_mask], __ATOMIC_ACQUIRE);
     if (!x) return NONE;
     if (x >> 32 != h >> 32) continue;
     const NameEnt& en = G.names[(u32)x - 1];
     if (en.pre == pre && en.len_kind == (NK_NUM << 30) && en.num == v) return (u32)x - 1;
   }
 }
+
+// While the file is read: beyond all names that it can have.
+void find_wellknown_names() { name_wellknown(G.name_cap - WK_ROOM, false); }
 
 u32 export_let_name(u32 gid) {
   u32 lo = 0, hi = G.nlets;
@@ -2725,7 +2749,7 @@ void settle_row(u32 root, Vec<u32>& stack) {
     u32 id = stack.back();
     const Row& n = G.nodes[id];
     u32 w = row_word(id);
-    if ((w & F_READY) || finish_other(id, w, n.a, n.b, n.c)) {
+    if ((w & F_READY) || finish_other(id, w, n.a, n.b, get_field(n.c))) {
       stack.n--;
       continue;
     }
@@ -2749,7 +2773,7 @@ void settle_row(u32 root, Vec<u32>& stack) {
 
 namespace {
 
-const size_t CHUNK = (size_t)2 << 20;
+static const size_t CHUNK = getenv("PLU_CHUNK") ? strtoull(getenv("PLU_CHUNK"), nullptr, 10) : (size_t)2 << 20;
 // The text comes in pieces small enough to stay in the processor's own cache
 // together with the rows that are made of them.
 static const size_t PIECE = getenv("PLU_PIECE") ? strtoull(getenv("PLU_PIECE"), nullptr, 10) : (size_t)128 << 10;
@@ -2774,6 +2798,171 @@ struct Spare {
   }
 };
 
+// ---------------------------------------------------------------------------
+// An export that is not in memory.
+//
+// A disk that is asked for little at a time does a fraction of what it could,
+// and who asked can do nothing but wait. So threads that do nothing else ask for
+// the chunks ahead, many at the same time. They have them put where they are to
+// be parsed, and not into the system's memory first: nobody needs them twice.
+struct Feed {
+  static const u32 MOST = 256;
+  static const u64 NOT_YET = ~0ull, END = ~0ull - 1;
+  // What comes with a chunk from before and after it. (Reading past the
+  // system's memory goes by whole blocks of the disk.)
+  static const size_t EDGE = 4096;
+  struct alignas(64) Slot {
+    u8* text = nullptr;
+    u64 from = 0;                     // where in the file it starts
+    size_t have = 0;
+    std::atomic<u64> holds{NOT_YET};  // the chunk that is here to be parsed
+    u64 next = 0;                     // the chunk that may come here now
+    pthread_cond_t vacant = PTHREAD_COND_INITIALIZER;
+  };
+
+  int fd = -1, direct = -1;
+  u64 size = 0, nchunks = 0;
+  u32 nthreads = 16, nslots = 48;
+  Slot* slots = nullptr;
+  std::atomic<u64> next_read{0}, next_take{0};
+  pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t news = PTHREAD_COND_INITIALIZER;
+  u32 waiting = 0;
+  double waited = 0;   // seconds, all threads together
+  bool stopped = false;
+  std::vector<pthread_t> threads;
+
+  Slot& slot(u64 chunk) { return slots[chunk % nslots]; }
+
+  void open(const char* path, int fd_, u64 size_) {
+    fd = fd_;
+    size = size_;
+    nchunks = (size + CHUNK - 1) / CHUNK;
+    if (const char* s = getenv("PLU_FEED")) {   // tuning: THREADS,SLOTS
+      unsigned x, y;
+      if (sscanf(s, "%u,%u", &x, &y) == 2 && x && x <= y && y <= MOST) nthreads = x, nslots = y;
+    }
+    if (nslots > nchunks) nslots = (u32)nchunks;
+    if (nthreads > nslots) nthreads = nslots;
+#ifdef O_DIRECT
+    if (CHUNK % EDGE == 0) direct = ::open(path, O_RDONLY | O_DIRECT);
+#else
+    (void)path;
+#endif
+    // One block more before each text, which may be looked at, and one after.
+    const size_t each = (CHUNK + EDGE - 1) / EDGE * EDGE + 4 * EDGE;
+    u8* const mem = (u8*)reserve_pages(each * nslots + EDGE);
+    u8* const first = (u8*)(((uintptr_t)mem + EDGE - 1) & ~(uintptr_t)(EDGE - 1));
+    slots = new Slot[nslots];
+    for (u32 i = 0; i < nslots; i++) {
+      slots[i].text = first + each * i + EDGE;
+      slots[i].next = i;
+    }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, (size_t)256 << 10);
+    for (u32 i = 0; i < nthreads; i++) {
+      pthread_t th;
+      if (pthread_create(&th, &attr, [](void* p) -> void* { ((Feed*)p)->read_ahead(); return nullptr; }, this) != 0) break;
+      threads.push_back(th);
+    }
+    if (threads.empty()) decline("cannot start a thread");
+  }
+
+  void read(u64 chunk, Slot& s) {
+    const u64 lo = chunk * CHUNK, from = lo > EDGE ? lo - EDGE : 0;
+    const u64 to = lo + CHUNK + EDGE < size ? lo + CHUNK + EDGE : size;
+    const size_t want = (size_t)(to - from);
+    size_t got = 0;
+    while (got < want) {
+      ssize_t r = -1;
+      if (direct >= 0 && got % EDGE == 0)
+        r = pread(direct, s.text + got, (want - got + EDGE - 1) & ~(EDGE - 1), (off_t)(from + got));
+      if (r < 0) {
+#ifdef __linux__
+        // Through the system's memory after all. It would ask for one piece
+        // after the other; this makes it ask for all of them.
+        const size_t STEP = (size_t)128 << 10;
+        for (size_t at = got; at < want; at += STEP) posix_fadvise(fd, (off_t)(from + at), (off_t)STEP, POSIX_FADV_WILLNEED);
+#endif
+        r = pread(fd, s.text + got, want - got, (off_t)(from + got));
+      }
+      if (r < 0) decline("cannot read the export");
+      if (r == 0) break;
+      got += (size_t)r;
+    }
+    s.from = from;
+    s.have = got < want ? got : want;
+    memset(s.text + s.have, 0, PAD);
+  }
+
+  void read_ahead() {
+    for (;;) {
+      const u64 chunk = next_read.fetch_add(1);
+      if (chunk >= nchunks) return;
+      Slot& s = slot(chunk);
+      pthread_mutex_lock(&mutex);
+      while (s.next != chunk && !stopped) pthread_cond_wait(&s.vacant, &mutex);
+      const bool stop = stopped;
+      pthread_mutex_unlock(&mutex);
+      if (stop) return;
+      read(chunk, s);
+      s.holds.store(chunk, std::memory_order_release);
+      wake();
+    }
+  }
+
+  // The next chunk to parse, if it is here.
+  u64 take() {
+    u64 chunk = next_take.load(std::memory_order_relaxed);
+    for (;;) {
+      if (chunk >= nchunks) return END;
+      if (slot(chunk).holds.load(std::memory_order_acquire) != chunk) return NOT_YET;
+      if (next_take.compare_exchange_weak(chunk, chunk + 1)) return chunk;
+    }
+  }
+  void give_back(u64 chunk) {
+    Slot& s = slot(chunk);
+    pthread_mutex_lock(&mutex);
+    s.next = chunk + nslots;
+    pthread_cond_broadcast(&s.vacant);
+    pthread_mutex_unlock(&mutex);
+  }
+
+  // Wait until something may have changed.
+  void wait() {
+    const double t0 = now_seconds();
+    struct timespec to;
+    clock_gettime(CLOCK_REALTIME, &to);
+    to.tv_nsec += 1000000;
+    if (to.tv_nsec >= 1000000000) to.tv_nsec -= 1000000000, to.tv_sec++;
+    pthread_mutex_lock(&mutex);
+    const u64 chunk = next_take.load();
+    if (chunk >= nchunks || slot(chunk).holds.load() != chunk) {
+      waiting++;
+      pthread_cond_timedwait(&news, &mutex, &to);
+      waiting--;
+    }
+    waited += now_seconds() - t0;
+    pthread_mutex_unlock(&mutex);
+  }
+  void wake() {
+    pthread_mutex_lock(&mutex);
+    if (waiting) pthread_cond_broadcast(&news);
+    pthread_mutex_unlock(&mutex);
+  }
+
+  void close() {
+    if (threads.empty()) return;
+    pthread_mutex_lock(&mutex);
+    stopped = true;
+    for (u32 i = 0; i < nslots; i++) pthread_cond_broadcast(&slots[i].vacant);
+    pthread_mutex_unlock(&mutex);
+    for (pthread_t th : threads) pthread_join(th, nullptr);
+    if (direct >= 0) ::close(direct);
+  }
+};
+
 struct Reader {
   int fd = -1;
   u64 size = 0;
@@ -2787,6 +2976,7 @@ struct Reader {
   // from then on it is certain that what they mention is there. Then the rows
   // that had to wait for another chunk are finished, soon, since every row made
   // of one that waits has to wait as well.
+  enum : u8 { PARSED = 1, SETTLED = 2 };
   std::atomic<u8>* parsed = nullptr;
   std::atomic<u64> nfit{0};           // chunks fitted
   std::atomic<u64> next_settle{0};    // the next chunk whose late rows nobody has taken
@@ -2837,6 +3027,7 @@ struct Reader {
       nlate.fetch_add(late.n, std::memory_order_relaxed);
       finish_list(late.d, late.n, [&](u32 id) { settle_row(id, stack); });
       late.release();
+      parsed[i].store(SETTLED);
     }
   }
 
@@ -2860,8 +3051,24 @@ struct Reader {
   // last row and the last name of the file say how many there will be. This is
   // only to have the memory ready: nothing depends on it.
   struct Piece { u8* p; size_t bytes; };
-  Vec<Piece> pieces;
-  std::atomic<u32> next_piece{0};
+  struct Pieces : Vec<Piece> {
+    std::atomic<u32> next{0};
+    static const size_t STEP = (size_t)16 << 20;
+    void add(void* p, size_t bytes) {
+      for (size_t at = 0; at < bytes; at += STEP) push(Piece{(u8*)p + at, bytes - at < STEP ? bytes - at : STEP});
+    }
+    // The pages of one more; false if all are made or being made.
+    bool make_one() {
+      if (next.load(std::memory_order_relaxed) >= n) return false;
+      const u32 i = next.fetch_add(1);
+      if (i >= n) return false;
+      populate_pages(d[i].p, d[i].bytes);
+      return true;
+    }
+  };
+  Pieces tables, rows;     // what is written all over from the start; and what is filled from one end
+  u64 names_there = 0;     // names in the file, if they are known
+  u64 rows_there = 0;
   void plan_memory(Worker& w) {
     const size_t tail = 65536;
     const u64 from = size > tail ? size - tail : 0;
@@ -2875,101 +3082,261 @@ struct Reader {
       }
       return other;
     };
-    const u64 rows = last("\"ie\":", 5, size / 60, G.node_cap), names = last("{\"in\":", 6, 0, G.name_cap);
-    auto add = [&](void* p, size_t bytes) {
-      const size_t step = (size_t)16 << 20;
-      for (size_t at = 0; at < bytes; at += step) pieces.push(Piece{(u8*)p + at, bytes - at < step ? bytes - at : step});
-    };
-    add((void*)g_copies.slot, g_copies.bytes);
-    add((void*)G.nodes.p, (size_t)rows * sizeof(Row));
-    if (!names) return;
-    make_name_index(names);
+    rows_there = last("\"ie\":", 5, size / 60, G.node_cap);
+    names_there = last("{\"in\":", 6, 0, G.name_cap);
+    tables.add((void*)g_copies.slot, g_copies.bytes);
+    rows.add((void*)G.nodes.p, (size_t)rows_there * sizeof(Row));
+    if (!names_there) return;
+    make_name_index(names_there);
     g_name_room = (G.name_index_mask >> 2) * 3;
-    add((void*)G.name_index, ((size_t)G.name_index_mask + 1) * 8);
-    add((void*)G.names, (size_t)names * sizeof(NameEnt));
+    tables.add((void*)G.name_index, ((size_t)G.name_index_mask + 1) * 8);
+    tables.add((void*)G.names, (size_t)names_there * sizeof(NameEnt));
   }
 
-  void work(int t) {
-    Worker& w = *workers[t];
-    for (;;) {
-      const u32 i = next_piece.fetch_add(1);
-      if (i >= pieces.n) break;
-      populate_pages(pieces[i].p, pieces[i].bytes);
+  // ---- a file on a disk (see Feed) ------------------------------------------
+  // Is most of it there only, and not in the system's memory?
+  bool on_disk() const {
+    const u32 LOOKS = 64;
+    auto place = [&](u32 i) { return size / LOOKS * i & ~(u64)65535; };
+    void* const m = mmap(nullptr, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) return false;
+    u32 there = 0;
+    for (u32 i = 0; i < LOOKS; i++) {
+#ifdef __APPLE__
+      char in = 1;
+#else
+      unsigned char in = 1;
+#endif
+      if (mincore((char*)m + place(i), 1, &in) != 0 || (in & 1)) there++;
     }
+    munmap(m, (size_t)size);
+#ifdef __linux__
+    // Linux says "all of it" to who may not write to the file. Then ask for a
+    // byte, but only if it can be had without waiting. (Not all file systems
+    // know that question.)
+    if (there == LOOKS) {
+#ifdef __aarch64__
+      const long PREADV2 = 287;
+#else
+      const long PREADV2 = 327;
+#endif
+      const int NOWAIT = 8;
+      for (u32 i = 0; i < LOOKS; i++) {
+        char byte;
+        struct iovec io = {&byte, 1};
+        if (syscall(PREADV2, fd, &io, 1L, (long)place(i), 0L, NOWAIT) < 0 && errno == EAGAIN) there--;
+      }
+    }
+#endif
+    return there * 2 < LOOKS;
+  }
+
+  bool cold = false;
+  bool look_first = false;            // testing: check all that is there, and then parse
+  Feed feed;
+  const Meanwhile* meanwhile = nullptr;
+  bool in_table = false;              // G.decl_of_name has room for every name so far
+  std::atomic<u64> nplaced{0};        // chunks whose declarations are in their places
+  std::atomic_flag placing = ATOMIC_FLAG_INIT;
+  u32 ndecls = 0, ntasks = 0;         // of these chunks
+  std::atomic<u32> ready{0};          // records that may be checked
+
+  void open_cold(const char* path) {
+    // No declaration has less text than this.
+    const u64 most = size / 50 + 16;
+    if (most >= 0x7FFFFFFFull) decline("too many declarations");
+    G.decl_cap = (u32)most;
+    G.decls = (Decl*)reserve_pages((size_t)most * sizeof(Decl));
+    G.tasks = (Task*)reserve_pages((size_t)most * sizeof(Task));
+    feed.open(path, fd, size);
+  }
+  // What is checked meanwhile needs to know which names there are.
+  void begin_checking(const Meanwhile* m) {
+    if (!m || !names_there) return;
+    meanwhile = m;
+    in_table = true;
+    G.nnames = G.name_cap;
+    G.nlevels = G.level_cap;
+    G.nnodes = (u32)rows_there;
+    G.decl_of_name = (u32*)reserve_pages((size_t)G.name_cap * 4);
+    memset(G.decl_of_name, 0xFF, (size_t)names_there * 4);
+    memset(G.decl_of_name + (G.name_cap - WK_ROOM), 0xFF, (size_t)WK_ROOM * 4);
+  }
+  void place(Chunk& ck) {
+    if ((u64)ndecls + ck.decls.n > G.decl_cap || (u64)ntasks + ck.tasks.n > G.decl_cap) decline("too many declarations");
+    // If what was taken for the file's last name is not, nothing more is checked
+    // meanwhile.
+    if (ck.known[0] && ck.next[0] > names_there) in_table = false;
+    for (u32 i = 0; i < ck.decls.n; i++) {
+      Decl& d = G.decls[ndecls + i];
+      d = ck.decls[i];
+      d.task += ntasks;
+      if (G.format < 32) derive_classic_flags(d);
+      if (!in_table || G.decl_of_name[d.name] != NONE) continue;
+      __atomic_store_n(&G.decl_of_name[d.name], ndecls + i, __ATOMIC_RELEASE);
+    }
+    for (u32 i = 0; i < ck.tasks.n; i++) {
+      Task& t = G.tasks[ntasks + i];
+      t = ck.tasks[i];
+      t.first += ndecls;
+      if (t.rows_end == NONE) t.rows_end = ck.row_base;
+    }
+    if (ck.quot) G.has_quot.store(true);
+    ndecls += ck.decls.n;
+    ntasks += ck.tasks.n;
+    ck.decls.release();
+    ck.tasks.release();
+    if (in_table) ready.store(ntasks, std::memory_order_release);
+  }
+  // Put what the chunks declare in its place, in order, as soon as all rows
+  // before are finished.
+  void place() {
+    while (nplaced.load() < nchunks && parsed[nplaced.load()].load() == SETTLED) {
+      if (placing.test_and_set(std::memory_order_acquire)) return;   // whoever is at it looks again
+      while (nplaced.load() < nchunks && parsed[nplaced.load()].load() == SETTLED) {
+        place(chunks[nplaced.load()]);
+        nplaced.fetch_add(1);
+      }
+      placing.clear(std::memory_order_release);
+      feed.wake();
+    }
+  }
+  bool check_some(u32 t) {
+    const u32 n = ready.load(std::memory_order_acquire);
+    return n && meanwhile->step(t, n);
+  }
+
+  void work_cold(u32 t) {
+    Worker& w = *workers[t];
+    while (tables.make_one()) {}
+    Vec<u32> stack;
+    while (!failed.load(std::memory_order_relaxed)) {
+      settle(stack);
+      place();
+      if (look_first && check_some(t)) continue;
+      const u64 ci = feed.take();
+      if (ci < nchunks) {
+        // The rows of this chunk and of the next few.
+        while ((u64)rows.next.load(std::memory_order_relaxed) * Pieces::STEP <
+                   (ci + 8) * (rows_there / nchunks + 1) * sizeof(Row) &&
+               rows.make_one()) {}
+        parse_chunk(w, ci, &feed.slot(ci));
+        feed.give_back(ci);
+      } else if (nplaced.load() == nchunks) {
+        break;
+      } else if (look_first || !check_some(t)) {
+        feed.wait();
+      }
+    }
+    feed.wake();
+  }
+
+  void work(u32 t) {
+    Worker& w = *workers[t];
+    while (tables.make_one()) {}
+    while (rows.make_one()) {}
     Vec<u32> stack;
     for (;;) {
       settle(stack);
-      u64 ci = next_chunk.fetch_add(1);
+      const u64 ci = next_chunk.fetch_add(1);
       if (ci >= nchunks || failed.load(std::memory_order_relaxed)) break;
-      Chunk& ck = chunks[ci];
-      struct Done {   // however the chunk is left
-        Reader& r;
-        u64 ci;
-        ~Done() {
-          if (r.failed.load()) return;
-          r.parsed[ci].store(1);
-          r.fit();
-        }
-      } done{*this, ci};
-      w.ck = &ck;
-      if (ci == 0) {
-        ck.known[0] = ck.known[1] = ck.known[2] = true;
-        ck.first[0] = ck.next[0] = 1;
-        ck.first[1] = ck.next[1] = 1;
-        ck.first[2] = ck.next[2] = 0;
-        w.unfinished = 0;
+      parse_chunk(w, ci, nullptr);
+    }
+  }
+
+  // The lines that start in the chunk. `held`: where its text is, if it is there already.
+  void parse_chunk(Worker& w, u64 ci, const Feed::Slot* held) {
+    Chunk& ck = chunks[ci];
+    struct Done {   // however the chunk is left
+      Reader& r;
+      u64 ci;
+      ~Done() {
+        if (r.failed.load()) return;
+        r.parsed[ci].store(PARSED);
+        r.fit();
       }
-      const u64 stop = (ci + 1) * CHUNK < size ? (ci + 1) * CHUNK : size;
-      // One byte before the chunk tells whether a line starts at its start.
-      u64 to = ci == 0 ? 0 : ci * CHUNK - 1;   // the file has been read up to here,
-      size_t have = 0;                         // the last bytes of it are in the buffer,
-      bool found = ci == 0;                    // and there is the chunk's first line
-      bool header = ci == 0;
-      size_t want = PIECE;
-      try {
-        for (;;) {
-          const size_t got = fill(w, to, want, FRONT + have);
-          to += got;
-          have += got;
-          u8* const text = w.buf.d + FRONT;
-          const bool all = got == 0 || to >= size;
-          // Lines that start before `own` are the chunk's.
-          const size_t own = (size_t)(stop - (to - have));
-          size_t at = 0;
-          if (!found) {
-            const u8* nl = (const u8*)memchr(text, '\n', have < own ? have : own);
-            if (!nl) {
-              if (all || have >= own) break;   // no line starts in this chunk
-              have = 0;
-              continue;
-            }
-            found = true;
-            at = (size_t)(nl + 1 - text);
-          }
-          size_t whole = have;   // the end of the last line that is here to its end
-          if (!all) while (whole > at && text[whole - 1] != '\n') whole--;
-          if (at < whole && at < own) {
-            w.data_end = text + whole;
-            w.at_file_end = all;
-            w.parse(text + at, text + (whole < own ? whole : own), header);
-            header = false;
-          }
-          if (all || whole >= own) break;
-          have -= whole;
-          memmove(text, text + whole, have);
-          want = have > PIECE ? have : PIECE;   // a long line is not to be looked through many times
+    } done{*this, ci};
+    w.ck = &ck;
+    if (ci == 0) {
+      ck.known[0] = ck.known[1] = ck.known[2] = true;
+      ck.first[0] = ck.next[0] = 1;
+      ck.first[1] = ck.next[1] = 1;
+      ck.first[2] = ck.next[2] = 0;
+      w.unfinished = 0;
+    }
+    const u64 stop = (ci + 1) * CHUNK < size ? (ci + 1) * CHUNK : size;
+    // One byte before the chunk tells whether a line starts at its start.
+    u64 to = ci == 0 ? 0 : ci * CHUNK - 1;   // the file has been read up to here,
+    size_t have = 0;                         // the last bytes of it are in the buffer,
+    bool found = ci == 0;                    // and there is the chunk's first line
+    bool header = ci == 0;
+    size_t want = PIECE;
+    try {
+      if (held) {
+        // All is here, but for the end of a long last line.
+        const u8* const text = held->text;
+        const u64 from = held->from, end = from + held->have;
+        const bool all = end >= size;
+        if (!found) {
+          const u64 last = stop < end ? stop : end;
+          const u8* nl = to < last ? (const u8*)memchr(text + (to - from), '\n', (size_t)(last - to)) : nullptr;
+          if (!nl) return;
+          found = true;
+          to = from + (u64)(nl + 1 - text);
         }
-      } catch (const ParseError&) {
-        ck.failed = true;
-        failed.store(true);
+        u64 whole = end;
+        if (!all) while (whole > to && text[whole - from - 1] != '\n') whole--;
+        if (to < whole && to < stop) {
+          w.data_end = text + (whole - from);
+          w.at_file_end = all;
+          w.parse(text + (to - from), text + ((whole < stop ? whole : stop) - from), header);
+          header = false;
+        }
+        if (all || whole >= stop) return;
+        to = whole;   // that line starts here
       }
+      for (;;) {
+        const size_t got = fill(w, to, want, FRONT + have);
+        to += got;
+        have += got;
+        u8* const text = w.buf.d + FRONT;
+        const bool all = got == 0 || to >= size;
+        // Lines that start before `own` are the chunk's.
+        const size_t own = (size_t)(stop - (to - have));
+        size_t at = 0;
+        if (!found) {
+          const u8* nl = (const u8*)memchr(text, '\n', have < own ? have : own);
+          if (!nl) {
+            if (all || have >= own) break;   // no line starts in this chunk
+            have = 0;
+            continue;
+          }
+          found = true;
+          at = (size_t)(nl + 1 - text);
+        }
+        size_t whole = have;   // the end of the last line that is here to its end
+        if (!all) while (whole > at && text[whole - 1] != '\n') whole--;
+        if (at < whole && at < own) {
+          w.data_end = text + whole;
+          w.at_file_end = all;
+          w.parse(text + at, text + (whole < own ? whole : own), header);
+          header = false;
+        }
+        if (all || whole >= own) break;
+        have -= whole;
+        memmove(text, text + whole, have);
+        want = have > PIECE ? have : PIECE;   // a long line is not to be looked through many times
+      }
+    } catch (const ParseError&) {
+      ck.failed = true;
+      failed.store(true);
     }
   }
 };
 
 }  // namespace
 
-int read_export(const char* path, int threads, bool verbose) {
+int read_export(const char* path, int threads, bool verbose, const Meanwhile* meanwhile) {
   double t0 = now_seconds();
   Reader R;
   R.fd = open(path, O_RDONLY);
@@ -3034,8 +3401,25 @@ int read_export(const char* path, int threads, bool verbose) {
     G.format = fmt;
   }
 
+  if (R.nchunks > 1) {
+    // PLU_COLD: 0 never read as from a disk, 1 always; testing: 2 and 3 check
+    // all records that are there before more is parsed.
+    const char* const how = getenv("PLU_COLD");
+    const u64 LEAST = (u64)32 << 20;
+    R.cold = how ? how[0] != '0' : R.size >= LEAST && R.on_disk();
+    R.look_first = how && how[0] > '1';
+  }
+  if (R.cold) R.open_cold(path);
   if (R.nchunks > 1) R.plan_memory(*R.workers[0]);
-  run_parallel(threads, [&](int t) { R.work(t); });
+  if (R.cold) {
+    R.begin_checking(meanwhile);
+    auto work = [&](u32 t) { R.work_cold(t); };
+    if (meanwhile) meanwhile->run((u32)threads, [](void* f, u32 t) { (*(decltype(work)*)f)(t); }, &work);
+    else run_parallel(threads, work);
+    R.feed.close();
+  } else {
+    run_parallel(threads, [&](int t) { R.work((u32)t); });
+  }
   close(R.fd);
   g_lists.close();
   double t1 = now_seconds();
@@ -3052,7 +3436,9 @@ int read_export(const char* path, int threads, bool verbose) {
     ntasks += ck.tasks.n;
     lines += ck.lines;
     G.bare_blocks |= ck.bare;
+    if (ck.quot) G.has_quot.store(true);
   }
+  if (R.cold) ndecls = R.ndecls, ntasks = R.ntasks;
   if (ndecls >= 0x7FFFFFFFull) decline("too many declarations");
   G.nnames = run[0];
   G.nlevels = run[1];
@@ -3069,9 +3455,9 @@ int read_export(const char* path, int threads, bool verbose) {
   const u64 nlate = R.nlate.load();
   for (u32 i = 0; i < G.nlevels; i++) G.level_flags[i] &= LV_PARAM;
   Spare spare((u8*)g_copies.slot, g_copies.bytes);
-  G.decls = (Decl*)spare.take((size_t)ndecls * sizeof(Decl));
-  G.tasks = (Task*)spare.take((size_t)ntasks * sizeof(Task));
-  {
+  if (!R.cold) {
+    G.decls = (Decl*)spare.take((size_t)ndecls * sizeof(Decl));
+    G.tasks = (Task*)spare.take((size_t)ntasks * sizeof(Task));
     std::vector<u64> dbase(R.nchunks + 1), tbase(R.nchunks + 1);
     u64 d = 0, tk = 0;
     for (u64 i = 0; i < R.nchunks; i++) {
@@ -3090,6 +3476,7 @@ int read_export(const char* path, int threads, bool verbose) {
           Decl& dd = G.decls[dbase[i] + j];
           dd = ck.decls[j];
           dd.task += (u32)tbase[i];
+          if (G.format < 32) derive_classic_flags(dd);
         }
         for (u32 j = 0; j < ck.tasks.n; j++) {
           Task& tt = G.tasks[tbase[i] + j];
@@ -3257,6 +3644,9 @@ int read_export(const char* path, int threads, bool verbose) {
             t1 - t0, t2 - t1, (unsigned long long)lines, G.nnames, G.nlevels, G.nnodes,
             (unsigned long long)nlate, G.ndecls, G.ntasks, G.format == 31 ? 1 : 2,
             G.dup_names ? ", duplicate names merged" : "");
+    if (R.cold)
+      fprintf(stderr, "read from the disk%s by %u threads into %u places; the others had nothing to do for %.3fs, all together\n",
+              R.feed.direct >= 0 ? " past the system's memory" : "", R.feed.nthreads, R.feed.nslots, R.feed.waited);
   }
   return 0;
 }

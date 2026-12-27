@@ -12,5 +12,10 @@ struct CheckOptions {
 // The two kernels gave different answers (PLU_BOTH=1, a testing mode).
 enum { EXIT_DISAGREE = 3 };
 
+// To be asked for before the export is read: what can be checked meanwhile
+// (store.h). Null if nothing.
+struct Meanwhile;
+const Meanwhile* check_meanwhile(const CheckOptions& opt);
+
 // Returns the exit code: EXIT_ACCEPT, EXIT_REJECT or EXIT_DECLINE.
 int check_export(const CheckOptions& opt);

@@ -47,6 +47,10 @@ struct WhyCount { const char* why; u64 n; u64 ns; };
 // totals are formed after all have ended.
 struct WorkerState {
   u32 index = 0;
+  u32 at = 0, to = 0;                // the records it checks next while the file is read
+  bool early = false;                // F was made then
+  u64 usual_steps = 0;
+  u64 early_n = 0, early_left = 0;   // records it accepted then, and gave up
   u64 records = 0, record_sum = 0;   // how many it has checked, and the sum of their numbers
   RK* K = nullptr;
   FK* F = nullptr;
@@ -83,13 +87,13 @@ static void note_why(WhyCount* tab, u32* n, const char* why, u64 k, u64 ns) {
 }
 
 // Is this record for the fast kernel to try?
-static bool fast_may_check(const WorkerState& W, u32 t) {
-  if (!W.F) return false;
+static bool for_fast_kernel(u32 t) {
   const Task& T = G.tasks[t];
   if (T.kind != TK_DECL || T.careful) return false;
   const Decl& d = G.decls[T.first];
   return d.safety == SAFE && d.kind <= DK_OPAQUE;
 }
+static bool fast_may_check(const WorkerState& W, u32 t) { return W.F && for_fast_kernel(t); }
 
 // How much of an inductive block the fast kernel finds well typed.
 static u32 fast_typed(WorkerState& W, u32 t) {
@@ -188,6 +192,7 @@ static u8 ref_answer(RK& K, u32 t, const char** msg, u32 typed = 0) {
 // The fast kernel's answer, if the record is for it to try. A block is accepted
 // if the reference kernel accepts it relying on the types found by the fast one.
 static u8 fast_answer(WorkerState& W, u32 t) {
+  if (G.tasks[t].early) return R_ACCEPT;
   if (fast_may_check(W, t)) return W.F->check_decl(&G.decls[G.tasks[t].first]) ? R_ACCEPT : R_GAVE_UP;
   const u32 typed = fast_typed(W, t);
   const char* msg;
@@ -233,16 +238,23 @@ static bool stands_on_rejected(u32 t, bool direct) {
   return false;
 }
 
+static void new_fast_kernel(WorkerState& W) {
+  W.F = new FK();
+  W.F->init();
+  W.F->format = G.format;
+  W.F->quot_init = g_quot_init;
+}
 static void new_kernels(WorkerState& W) {
   W.K = new RK();
   W.K->init();
   W.K->format = G.format;
   W.K->quot_init = g_quot_init;
-  if (g_fast) {
-    W.F = new FK();
-    W.F->init();
-    W.F->format = G.format;
+  if (W.F) {   // from the time when the file was read
+    W.F->step_limit = W.usual_steps;
     W.F->quot_init = g_quot_init;
+    W.F->start_over();
+  } else if (g_fast) {
+    new_fast_kernel(W);
   }
 }
 
@@ -336,6 +348,8 @@ struct alignas(64) Run {
 static Run* g_runs = nullptr;
 static u32 g_nruns = 0;
 
+static const u32 LARGE_ROWS = 1u << 14;   // so many rows make a record large
+
 static void share_out(u32 threads) {
   g_shares = 8 * threads;
   g_runs = new Run[threads];
@@ -343,7 +357,7 @@ static void share_out(u32 threads) {
   // Testing: PLU_LARGE=1 has all but one worker check the records by size, and
   // PLU_LARGE=0 every worker from the last one to the first.
   const char* s = getenv("PLU_LARGE");
-  const u32 large = s ? (u32)strtoul(s, nullptr, 10) : 1u << 14;
+  const u32 large = s ? (u32)strtoul(s, nullptr, 10) : LARGE_ROWS;
   g_backwards = !large;
   if (!g_backwards && (threads == 1 || (g_both && !s))) return;
   for (u32 t = 0; t < G.ntasks; t++) {
@@ -422,23 +436,23 @@ static u32 next_record(Run& mine) {
 // one record ahead what they are made of, which may be anywhere. Of very many
 // only the last, which are read first.
 static const u32 AHEAD_ROWS = 512;
-static FORCE_INLINE bool rows_ahead(u32 t, u32* from, u32* to) {
-  if (t >= G.ntasks || G.tasks[t].rows_end > G.nnodes) return false;
+static FORCE_INLINE bool rows_ahead(u32 t, u32 ntasks, u32* from, u32* to) {
+  if (t >= ntasks || G.tasks[t].rows_end > G.nnodes || G.tasks[t].early) return false;
   *to = G.tasks[t].rows_end;
   *from = rows_before(t);
   if (*to - *from > AHEAD_ROWS) *from = *to - AHEAD_ROWS;
   return true;
 }
-static void fetch_rows(u32 t) {
+static void fetch_rows(u32 t, u32 ntasks) {
   u32 from, to;
-  if (!rows_ahead(t, &from, &to)) return;
+  if (!rows_ahead(t, ntasks, &from, &to)) return;
   for (const char *p = (const char*)&G.nodes[to], *e = (const char*)&G.nodes[from]; p > e; p -= 64)
     __builtin_prefetch(p - 1);
   __builtin_prefetch(&G.decls[G.tasks[t].first]);
 }
-static void fetch_parts(u32 t) {
+static void fetch_parts(u32 t, u32 ntasks) {
   u32 from, to;
-  if (!rows_ahead(t, &from, &to)) return;
+  if (!rows_ahead(t, ntasks, &from, &to)) return;
   const Rows nodes = G.nodes;
   for (u32 i = to; i-- > from;) {
     const Row& r = nodes[i];
@@ -450,11 +464,12 @@ static void fetch_parts(u32 t) {
 static void worker(void* arg) {
   WorkerState& W = *(WorkerState*)arg;
   auto run = [&](u32 t) {
+    W.records++;
+    W.record_sum += t;
+    if (G.tasks[t].early && !g_both) return;
     if (UNLIKELY(!W.K)) new_kernels(W);
     if (g_both) run_both(W, t);
     else run_task(W, t);
-    W.records++;
-    W.record_sum += t;
   };
   if (g_only_task != NONE) {
     run(g_only_task);
@@ -465,8 +480,8 @@ static void worker(void* arg) {
       if (begin_large(g_large[i])) run(g_large[i]);
   Run& mine = g_runs[W.index];
   for (u32 t; (t = next_record(mine)) != NONE;) {
-    fetch_rows(t + 2);
-    fetch_parts(t + 1);
+    fetch_rows(t + 2, G.ntasks);
+    fetch_parts(t + 1, G.ntasks);
     if (UNLIKELY(G.tasks[t].large) && !begin_large(t)) continue;
     run(t);
   }
@@ -521,22 +536,6 @@ static void print_totals(WorkerState* ws, int n) {
 
 // ---------------------------------------------------------------------------
 
-// Format 3.1 does not state what Lean 4.37 works out where it needs it: a
-// projection wants a one-constructor type, eta a non-recursive structure
-// without indices. Noted on each stored type once, for the kernel to read.
-static void derive_classic_flags() {
-  for (u32 i = 0; i < G.ndecls; i++) {
-    Decl& d = G.decls[i];
-    if (d.kind != DK_INDUCT) continue;
-    const u32* ctors = d.ext + 1 + d.ext[0];
-    d.flags &= (u8)(IF_REC | IF_REFLEXIVE);
-    if (ctors[0] == 1) {
-      d.flags |= IF_PROJECTIONS;
-      if (d.n2 == 0 && !(d.flags & IF_REC)) d.flags |= IF_ETA;
-    }
-  }
-}
-
 // Threads say when they are done, so that nobody waits for more than that:
 // giving a deep stack back takes time, and the program is about to end.
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -586,6 +585,141 @@ static bool all_done(u64 at_most_ns = ~0ull) {
   return done;
 }
 
+// ---------------------------------------------------------------------------
+// While the file is read.
+//
+// From a disk an export comes slower than eight processors can parse it. In the
+// meantime the fast kernel checks records that are there. Of the declarations
+// it finds those that the file has before the record and no others, as if they
+// were replayed one after the other. The prelude may not be complete yet; then
+// fewer operations are native, so that the kernel accepts less, never more. So
+// what it accepts stands, if in the end the file turns out to be one in good
+// order, with each name there once, and with all its recursors. Whatever it
+// does not accept has its turn later, as if nobody had looked at it, and so has
+// all that is not for the fast kernel alone.
+
+enum : u32 { EARLY_NOT_YET, EARLY_SOON, EARLY_ON };
+static std::atomic<u32> g_early{EARLY_NOT_YET};
+static std::atomic<u32> g_early_next{0};     // records from here on nobody has looked at
+static WorkerState* g_early_ws = nullptr;
+static u32 g_early_threads = 1;
+static WellKnown g_early_names;
+// A record is not to keep a thread from parsing for long, and without all native
+// operations one could take for ever.
+static const u64 EARLY_STEPS = 1u << 17;
+
+// Is the prelude there that nearly every record stands on? If so, find out what
+// it lets the kernel compute.
+static bool early_begin(u32 records) {
+  static std::atomic<u32> seen{0};
+  if (seen.load(std::memory_order_relaxed) == records) return false;
+  u32 state = EARLY_NOT_YET;
+  if (!g_early.compare_exchange_strong(state, EARLY_SOON)) return false;
+  seen.store(records);
+  const char* const how = getenv("PLU_COLD");
+  static const char* const needed[] = {
+      "Nat.land", "Nat.shiftRight", "Nat.shiftLeft", "Nat.gcd", "Nat.mod", "Nat.div", "Nat.pow", "Nat.mul", "Nat.sub",
+      "Nat.add", "Nat.beq", "Nat.ble", "Quot.lift", "Quot.ind", "String", "List.cons", "Decidable.decide"};
+  if (!how || how[0] != '2') {
+    for (const char* s : needed) {
+      const u32 name = find_name_path(s);
+      if (name != NONE && G.decl_at(name) != NONE) continue;
+      g_early.store(EARLY_NOT_YET);
+      return false;
+    }
+  }
+  const Task& last = G.tasks[records - 1];
+  G.ndecls = last.first + (last.kind == TK_DECL ? 1 : last.ntypes + last.nctors + last.nrecs);
+  find_wellknown_names();
+  g_early_names = WK;
+  g_quot_init = G.has_quot.load();
+  if (g_verbose) fprintf(stderr, "checking while reading, from record %u on; ", records);
+  prelude_admit(g_verbose);
+  g_early.store(EARLY_ON, std::memory_order_release);
+  return true;
+}
+
+static bool early_step(u32 thread, u32 records) {
+  const u32 state = g_early.load(std::memory_order_acquire);
+  if (state != EARLY_ON) return state == EARLY_NOT_YET && early_begin(records);
+  WorkerState& W = g_early_ws[thread];
+  if (W.at == W.to) {
+    // Here too records that stand together are for one thread, as far as there
+    // are enough for all.
+    u32 lo = g_early_next.load(std::memory_order_relaxed), hi;
+    do {
+      if (lo >= records) return false;
+      const u32 there = records - lo, share = there / (2 * g_early_threads);
+      hi = lo + (there < 32 ? there : share < 32 ? 32 : share > 4096 ? 4096 : share);
+    } while (!g_early_next.compare_exchange_weak(lo, hi));
+    W.at = lo;
+    W.to = hi;
+  }
+  const u32 t = W.at++;
+  fetch_rows(t + 2, W.to);
+  fetch_parts(t + 1, W.to);
+  Task& T = G.tasks[t];
+  if (!for_fast_kernel(t) || rows_of(t) >= LARGE_ROWS) return true;
+  if (!W.F) {
+    new_fast_kernel(W);
+    W.usual_steps = W.F->step_limit;
+    if (W.F->step_limit > EARLY_STEPS) W.F->step_limit = EARLY_STEPS;
+  }
+  W.F->hidden_at = T.first;
+  W.F->hidden_n = NONE - T.first;
+  T.early = W.F->check_decl(&G.decls[T.first]);
+  W.early_n += T.early;
+  W.early_left += !T.early;
+  return true;
+}
+
+// The whole file is known now. Does what was accepted stand?
+static void confirm_early(WorkerState* ws, int threads) {
+  if (g_early.load() != EARLY_ON) return;
+  const bool stands = g_ordered && !G.dup_names && !G.bare_blocks;
+  u32 dropped = 0;
+  for (u32 t = 0; t < g_early_next.load(); t++) {
+    if (!G.tasks[t].early || (stands && for_fast_kernel(t))) continue;
+    G.tasks[t].early = 0;
+    dropped++;
+  }
+  if (stands) {
+    // A name that the kernel knows may have turned up only later.
+    const u32 *const was = (const u32*)&g_early_names, *const is = (const u32*)&WK;
+    for (u32 i = 0; i < WKI_COUNT; i++)
+      if (was[i] != is[i] && G.decl_of_name[is[i]] != NONE) forget_const_info(&G.decls[G.decl_of_name[is[i]]]);
+  } else {
+    forget_const_infos();
+  }
+  if (g_verbose) {
+    u64 n = 0, left = 0;
+    for (int i = 0; i < threads; i++) n += ws[i].early_n, left += ws[i].early_left;
+    fprintf(stderr, "while reading: %llu records accepted, %llu given up; %u have to be checked again\n",
+            (unsigned long long)n, (unsigned long long)left, dropped);
+  }
+}
+
+// Run f for each of n threads that have stacks like the workers'.
+static void run_deep(u32 n, void (*f)(void*, u32), void* arg) {
+  struct One { void (*f)(void*, u32); void* arg; u32 t; };
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  if (pthread_attr_setstacksize(&attr, g_stack_bytes) != 0) decline("cannot set the thread stack size");
+  for (u32 t = 0; t < n; t++) {
+    auto go = [](void* p) {
+      const One one = *(One*)p;
+      delete (One*)p;
+      one.f(one.arg, one.t);
+    };
+    One* const one = new One{f, arg, t};
+    if (start_thread(&attr, go, one)) continue;
+    delete one;
+    if (!t) decline("cannot start a thread");
+    break;
+  }
+  all_done();
+}
+
 // The first thread finds out what there is to know before any record is checked,
 // on a stack as deep as a worker's, and then is a worker itself.
 struct First {
@@ -606,6 +740,7 @@ static void first_thread(void* p) {
   double t0 = now_seconds();
   const bool ordered = g_ordered = file_order_is_replayable(F.threads);
   double t1 = now_seconds();
+  confirm_early(F.ws, F.threads);
   if (!ordered || getenv("PLU_SEARCH")) {
     F.searched = true;
     if (g_only_task == NONE && has_cycle()) {
@@ -636,16 +771,31 @@ static void first_thread(void* p) {
   worker(&F.ws[0]);
 }
 
-int check_export(const CheckOptions& opt) {
+static void take_options(const CheckOptions& opt) {
   g_verbose = opt.verbose;
   g_trace = getenv("PLU_TRACE") != nullptr;
   g_stack_bytes = opt.stack_bytes;
   if (const char* f = getenv("PLU_FAST")) g_fast = f[0] != '0';
   if (const char* f = getenv("PLU_BOTH")) g_both = f[0] != '0';
   if (g_both && !g_fast) decline("PLU_BOTH compares the two kernels: PLU_FAST=0 leaves only one");
-  for (u32 i = 0; i < G.ndecls; i++)
-    if (G.decls[i].kind == DK_QUOT && G.decls[i].safety == SAFE) g_quot_init = true;
-  if (G.format < 32) derive_classic_flags();
+}
+
+const Meanwhile* check_meanwhile(const CheckOptions& opt) {
+  take_options(opt);
+  if (!g_fast || opt.only) return nullptr;
+  const int threads = opt.threads < 1 ? 1 : opt.threads;
+  g_early_threads = (u32)threads;
+  g_early_ws = new WorkerState[threads];
+  for (int i = 0; i < threads; i++) g_early_ws[i].index = (u32)i;
+  static Meanwhile m;
+  m.run = run_deep;
+  m.step = early_step;
+  return &m;
+}
+
+int check_export(const CheckOptions& opt) {
+  take_options(opt);
+  g_quot_init = G.has_quot.load();
   int threads = opt.threads < 1 ? 1 : opt.threads;
   if (opt.only) {
     u32 name = find_name_path(opt.only);
@@ -662,8 +812,11 @@ int check_export(const CheckOptions& opt) {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   if (pthread_attr_setstacksize(&attr, opt.stack_bytes) != 0) decline("cannot set the thread stack size");
-  WorkerState* ws = new WorkerState[threads];
-  for (int i = 0; i < threads; i++) ws[i].index = (u32)i;
+  WorkerState* ws = g_early_ws;
+  if (!ws) {
+    ws = new WorkerState[threads];
+    for (int i = 0; i < threads; i++) ws[i].index = (u32)i;
+  }
   First F{threads, ws};
   if (!start_thread(&attr, first_thread, &F)) decline("cannot start a thread");
   pthread_mutex_lock(&g_mutex);

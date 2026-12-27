@@ -11,7 +11,7 @@ Prelude P;
 
 static const Decl* safe_decl(u32 name) {
   if (name == NONE || name >= G.nnames) return nullptr;
-  u32 di = G.decl_of_name[name];
+  u32 di = G.decl_at(name);
   if (di == NONE) return nullptr;
   const Decl* d = &G.decls[di];
   return d->safety == SAFE ? d : nullptr;
@@ -671,8 +671,7 @@ struct Equations {
   void start() {
     K.init();
     K.format = G.format;
-    for (u32 i = 0; i < G.ndecls; i++)
-      if (G.decls[i].kind == DK_QUOT && G.decls[i].safety == SAFE) K.quot_init = true;
+    K.quot_init = G.has_quot.load();
     K.begin_task(NONE, false);
     K.cur_is_block = false;
     RStore& S = K.S;

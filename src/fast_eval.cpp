@@ -532,7 +532,7 @@ u32 FK::mk_sub(const u32* pnames, u32 n, u32 list) {
 }
 
 Lv FK::lvl(u32 gid, u32 sub) {
-  if (!G.level_flags[gid]) return L.normalize(L.import(gid));
+  if (!(G.level_flags[gid] & LV_PARAM)) return L.normalize(L.import(gid));
   if (sub == 0) fast_fail("universe parameter where none is declared");
   LvSlot& s = lvc[spot((u64)sub << 32 | gid, drop.level)];
   if (s.used && s.gid == gid && s.sub == sub) return s.lv;
@@ -1023,6 +1023,12 @@ void FK::init() {
   }
   step_limit = ~0ull;
   if (const char* s = getenv("PLU_STEPS")) step_limit = strtoull(s, nullptr, 10);
+  reset_session();
+}
+
+void FK::start_over() {
+  stack_limit = g_stack_limit;
+  hidden_at = hidden_n = 0;
   reset_session();
 }
 

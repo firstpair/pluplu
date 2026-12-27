@@ -62,7 +62,7 @@ E RK::wk_const(u32 which, u32 name) {
 const Decl* RK::find(u32 name) {
   if (const Decl* d = env->find(name)) return d;
   if (name >= G.nnames) return nullptr;
-  u32 di = G.decl_of_name[name];
+  u32 di = G.decl_at(name);
   if (di == NONE) return nullptr;
   const Decl* d = &G.decls[di];
   if (d->safety != SAFE) return nullptr;       // unsafe and partial constants are never replayed

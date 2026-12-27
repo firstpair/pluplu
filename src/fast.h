@@ -122,6 +122,8 @@ static const u64 CI_TYPE = 1ull << 59;                // applications that are t
 static const u64 CI_NATIVE = 1ull << 60;              // without universe levels it may be a native function
 static const u64 CI_KNOWN = 1ull << 63;
 u64 const_info(const Decl* d);
+void forget_const_info(const Decl* d);   // since what the kernel knows by name has changed
+void forget_const_infos();               // since the declarations are others
 // The same of a type as the file wrote it: 1 if it is a proposition, 0 if not, 2 if that does not show.
 int row_is_prop(u32 row);
 bool may_be_native(u32 name);
@@ -314,6 +316,9 @@ struct FK {
   FastStats st;
 
   void init();
+  // As if it were new: on another thread, and after what is known of the export
+  // as a whole has changed.
+  void start_over();
   void reset_open();
   void reset_session();
   void set_places(u32 most);
@@ -587,7 +592,7 @@ struct FK {
   // ---- reduction (fast_whnf.cpp)
   const Decl* find(u32 name) {
     if (name >= G.nnames) return nullptr;
-    u32 di = G.decl_of_name[name];
+    u32 di = G.decl_at(name);
     if (di == NONE || UNLIKELY(di - hidden_at < hidden_n)) return nullptr;
     const Decl* d = &G.decls[di];
     return d->safety == SAFE ? d : nullptr;

@@ -179,7 +179,9 @@ static const u32 MAX_DEPTH = 16777215;   // Lean panics beyond this
 void Levels::init(Names* nm) {
   names = nm;
   imp = (u32*)reserve_pages((size_t)(G.nlevels + 1) * 4);
-  populate_pages(imp, (size_t)(G.nlevels + 1) * 4);
+  // While the file is read nobody knows how many there will be.
+  const u32 most = 1u << 18;
+  populate_pages(imp, (size_t)((G.nlevels < most ? G.nlevels : most) + 1) * 4);
   reset();
 }
 

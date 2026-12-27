@@ -33,8 +33,9 @@ u32 strip(u32 row) {
 }
 
 const Decl* safe_decl(u32 name) {
-  if (name >= G.nnames || G.decl_of_name[name] == NONE) return nullptr;
-  const Decl* d = &G.decls[G.decl_of_name[name]];
+  const u32 di = name < G.nnames ? G.decl_at(name) : NONE;
+  if (di == NONE) return nullptr;
+  const Decl* d = &G.decls[di];
   return d->safety == SAFE ? d : nullptr;
 }
 
@@ -184,13 +185,21 @@ static u64 read_const_info(const Decl* d) {
 
 // Worked out when first asked for and kept for all workers. Two may find it out
 // at once: they find the same.
-u64 const_info(const Decl* d) {
+static u64* info_table() {
   static u64* const table = [] {
+    // While the file is read nobody knows how many there will be.
+    if (G.decl_cap) return (u64*)reserve_pages((size_t)G.decl_cap * 8);
     const size_t bytes = (size_t)(G.ndecls + 1) * 8;
     void* p = reserve_pages(bytes);
     populate_pages(p, bytes);
     return (u64*)p;
   }();
+  return table;
+}
+void forget_const_info(const Decl* d) { info_table()[d - G.decls] = 0; }
+void forget_const_infos() { renew_pages(info_table(), (size_t)G.decl_cap * 8); }
+u64 const_info(const Decl* d) {
+  static u64* const table = info_table();
   u64* p = &table[d - G.decls];
   u64 r = __atomic_load_n(p, __ATOMIC_RELAXED);
   if (!r) {

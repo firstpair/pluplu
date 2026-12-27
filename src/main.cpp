@@ -31,7 +31,13 @@ int main(int argc, char** argv) {
   }
   if (!path) { fprintf(stderr, "usage: pluplu [-j N] [-v] FILE\n"); return EXIT_DECLINE; }
   if (threads < 1) threads = 1;
-  int rc = read_export(path, threads, verbose);
+  CheckOptions opt;
+  opt.threads = threads;
+  opt.verbose = verbose;
+  opt.stack_bytes = stack_mb << 20;
+  opt.only = only;
+  const bool check = !show && !print_closure && !print_pins && !digest && !read_only;
+  int rc = read_export(path, threads, verbose, check ? check_meanwhile(opt) : nullptr);
   if (rc) return rc;
   if (show) {
     // Debugging: a declaration's type, value and rules.
@@ -66,11 +72,6 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (read_only) return 0;
-  CheckOptions opt;
-  opt.threads = threads;
-  opt.verbose = verbose;
-  opt.stack_bytes = stack_mb << 20;
-  opt.only = only;
   double t0 = now_seconds();
   rc = check_export(opt);
   if (verbose) fprintf(stderr, "check %.3fs: %s\n", now_seconds() - t0, rc == 0 ? "accepted" : rc == 1 ? "rejected" : "declined");

@@ -7,6 +7,7 @@
 #pragma once
 #include "base.h"
 #include "bignum.h"
+#include <atomic>
 
 // ---------------------------------------------------------------------------
 // Expressions. One 24-byte record per row of the export, at the row's own id;
@@ -60,7 +61,8 @@ struct Row {
   u32 w, a, b, c;
   u32 hi;
   u32 rep;        // F_COPY: the first copy; otherwise the reader's concern
-  operator Node() const { return Node{w, a, b, c}; }
+  // The reader may be putting a link into `c` of an application meanwhile.
+  operator Node() const { return Node{w, a, b, __atomic_load_n(&c, __ATOMIC_RELAXED)}; }
 };
 static_assert(sizeof(Row) == 24, "rows are packed");
 
@@ -134,6 +136,19 @@ struct Decl {
   const u32* ext;
 };
 
+// Format 3.1 does not state what Lean 4.37 works out where it needs it: a
+// projection wants a one-constructor type, eta a non-recursive structure
+// without indices. Noted on each stored type once, for the kernels to read.
+inline void derive_classic_flags(Decl& d) {
+  if (d.kind != DK_INDUCT) return;
+  const u32* ctors = d.ext + 1 + d.ext[0];
+  d.flags &= (u8)(IF_REC | IF_REFLEXIVE);
+  if (ctors[0] == 1) {
+    d.flags |= IF_PROJECTIONS;
+    if (d.n2 == 0 && !(d.flags & IF_REC)) d.flags |= IF_ETA;
+  }
+}
+
 enum TaskKind : u8 { TK_DECL = 0, TK_INDUCT = 1 };
 struct Task {
   u32 first;         // first declaration id
@@ -145,6 +160,7 @@ struct Task {
   u8 careful = 0;    // set by file_order_is_replayable: only the reference kernel may check it
   u8 large = 0;      // for check.cpp, which shares out the records
   u8 begun = 0;
+  u8 early = 0;      // accepted before the whole file was read (check.cpp)
 };
 
 // In Store::crefs, in place of a name: the row is a literal of this kind.
@@ -167,6 +183,9 @@ struct Rows {
   }
 };
 
+// Store::level_flags. While the file is read, LV_READY says that LV_PARAM is known.
+static const u8 LV_PARAM = 1, LV_READY = 2;
+
 struct Store {
   Rows nodes;
   u32 nnodes = 0;
@@ -177,13 +196,17 @@ struct Store {
   LevelEnt* levels = nullptr;
   u32 nlevels = 0;      // including level 0 (zero)
   u32 level_cap = 0;
-  u8* level_flags = nullptr;   // per level: 1 = mentions a parameter
+  u8* level_flags = nullptr;   // per level: LV_*
   Decl* decls = nullptr;
   u32 ndecls = 0;
   Task* tasks = nullptr;
   u32 ntasks = 0;
   bool bare_blocks = false;   // are there blocks without recursors? (implicit.cpp)
+  std::atomic<bool> has_quot{false};   // is there a safe quotient constant?
+  u32 decl_cap = 0;     // no more declarations than this can come
   u32* decl_of_name = nullptr; // name id -> declaration id, or NONE
+  // The same, also while the file is read and others are added.
+  FORCE_INLINE u32 decl_at(u32 name) const { return __atomic_load_n(&decl_of_name[name], __ATOMIC_ACQUIRE); }
   int format = 32;      // 31: export format 3.1 (Lean 4.37 rules); 32: format 3.2 (4.38)
   bool dup_names = false;
   // Name index: from prefix and component to id. A place in use has the upper
@@ -200,19 +223,35 @@ struct Store {
 
 extern Store G;
 
+// An export that has to come from a disk is checked while it is read. This is
+// what the reader's threads do when nothing is there yet for them to parse.
+// Meanwhile the store is not finished, but the first records are in their
+// places, with everything that they are made of, and G.decl_of_name has their
+// names. All that says how much there is of something, says how much there can
+// be; and the well-known names are not known until somebody asks for them.
+struct Meanwhile {
+  // Run f(arg, t) for all t below n, each in a thread with a stack deep enough.
+  void (*run)(u32 n, void (*f)(void* arg, u32 t), void* arg) = nullptr;
+  // Do a little of it. So many records are there. False: there is nothing to do.
+  bool (*step)(u32 thread, u32 records) = nullptr;
+};
+// Look for the well-known names among those that are there. One that the file
+// has not given yet, or never does, gets an id that is no name of the file's.
+void find_wellknown_names();
+
 // x if the word w has the flag, or else 0. What either way may need is read
 // before: then compilers choose without a branch, and nobody can foretell which
 // rows are copies or mention a parameter.
 FORCE_INLINE u32 if_flag(u32 w, u32 flag, u32 x) { return w & flag ? x : 0; }
 
 FORCE_INLINE u32 first_copy(u32 row, const Row& n) {
-  const u32 rep = n.rep;
+  const u32 rep = __atomic_load_n(&n.rep, __ATOMIC_RELAXED);   // in a row that is no copy the reader may be writing it
   return n.w & F_COPY ? rep : row;
 }
 FORCE_INLINE u32 first_copy(u32 row) { return first_copy(row, G.nodes[row]); }
 
 // Result of reading: 0 ok, EXIT_REJECT for a malformed export.
-int read_export(const char* path, int threads, bool verbose);
+int read_export(const char* path, int threads, bool verbose, const Meanwhile* meanwhile = nullptr);
 // For tests: two numbers for all that is in the store, however it came there.
 // The second is about which rows are copies of each other.
 void store_digest(u64 out[2]);
