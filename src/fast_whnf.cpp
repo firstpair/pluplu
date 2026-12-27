@@ -714,6 +714,46 @@ V FK::read_field(V s, u32 sname, u32 idx) {
 
 // Only the list operations admitted in prelude.cpp. Work on values in
 // whnf. Reducing during row evaluation could hide unchecked arguments.
+// An in-bounds set changes one head, leaving the rest of the spine
+// intact. The cons equations suffice. Nothing is assumed about set on nil.
+bool FK::reduce_length(V v, V* out) {
+  const V raw = arg(v, 1);
+  if (sized_list && list_size && P.list_set != NONE) {
+    V p = whnf_core(raw);
+    if (nargs(p) == 2 && unfold(p, &p)) p = whnf_core(p);  // e.g. Array.toList
+    if (nargs(p) == 4 && is_const(head(p), P.list_set) && lvls(head(p))[0] == 1 &&
+        arg(p, 1) == sized_list && find(P.list_set)) {
+      const u64 n = list_size;  // the index may compute another length
+      V i = whnf(arg(p, 2));
+      if (tag(i) == V_NAT && nat_small(i) && nat_u64(i) < n) {
+        sized_list = raw;
+        list_size = n;
+        *out = mk_nat(n);
+        return true;
+      }
+    }
+  }
+  V xs = raw;
+  for (u64 n = 0;; n++) {
+    tick();
+    V list = whnf(xs);
+    if (nargs(list) == 1 && is_const(head(list), WK.List_nil) && lvls(head(list))[0] == 1) {
+      sized_list = raw;
+      list_size = n;
+      *out = mk_nat(n);
+      return true;
+    }
+    if (nargs(list) != 3 || !is_const(head(list), WK.List_cons) || lvls(head(list))[0] != 1) {
+      if (!n) return false;
+      V r = mk_app2(head(v), arg(v, 0), xs);
+      while (n--) r = mk_app1(WKV(Nat_succ), r);
+      *out = r;
+      return true;
+    }
+    xs = arg(list, 2);
+  }
+}
+
 bool FK::reduce_list(V v, V* out) {
   if (tag(v) != V_APP) return false;
   V f = head(v);
@@ -748,6 +788,7 @@ bool FK::reduce_list(V v, V* out) {
     return true;
   }
   if (!P.list_op(name) || nargs(v) != P.list_arity(name) || lvls(f)[0] != 1) return false;
+  if (name == P.list_length) return reduce_length(v, out);
   V alpha = arg(v, 0);
   auto cons = [&](V h, V t) {
     V args[] = {t, h, alpha};
@@ -793,37 +834,29 @@ bool FK::reduce_list(V v, V* out) {
     return false;
   }
   V xs = whnf(arg(v, 1));
-  if (nargs(xs) == 1 && is_const(head(xs), WK.List_nil) && lvls(head(xs))[0] == 1) {
-    if (name == P.list_length) *out = mk_nat(0);
-    else return false;
-    return true;
-  }
   if (nargs(xs) != 3 || !is_const(head(xs), WK.List_cons) || lvls(head(xs))[0] != 1) return false;
-  V h = arg(xs, 1), tail = arg(xs, 2);
-  if (name == P.list_length) *out = mk_app1(WKV(Nat_succ), mk_app2(f, alpha, tail));
+  V tail = arg(xs, 2);
+  V i = arg(v, 2);
+  if (name == P.list_get_fin) {
+    V fin = whnf(i);
+    if (nargs(fin) != 3 || !is_const0(head(fin), P.fin_mk)) return false;
+    i = arg(fin, 1);
+  }
+  i = whnf(i);
+  if (tag(i) != V_NAT || !nat_small(i)) return false;
+  u64 n = nat_u64(i);
+  if (name == P.list_get_fin || name == P.list_get_d) {
+    while (n) {
+      tick();
+      xs = whnf(arg(xs, 2));
+      if (nargs(xs) != 3 || !is_const(head(xs), WK.List_cons) || lvls(head(xs))[0] != 1) return false;
+      n--;
+    }
+    *out = arg(xs, 1);
+  } else if (!n) *out = cons(arg(v, 3), tail);
   else {
-    V i = arg(v, 2);
-    if (name == P.list_get_fin) {
-      V fin = whnf(i);
-      if (nargs(fin) != 3 || !is_const0(head(fin), P.fin_mk)) return false;
-      i = arg(fin, 1);
-    }
-    i = whnf(i);
-    if (tag(i) != V_NAT || !nat_small(i)) return false;
-    u64 n = nat_u64(i);
-    if (name == P.list_get_fin || name == P.list_get_d) {
-      while (n) {
-        tick();
-        xs = whnf(arg(xs, 2));
-        if (nargs(xs) != 3 || !is_const(head(xs), WK.List_cons) || lvls(head(xs))[0] != 1) return false;
-        n--;
-      }
-      *out = arg(xs, 1);
-    } else if (!n) *out = cons(arg(v, 3), tail);
-    else {
-      V args[] = {arg(v, 3), mk_nat(n - 1), tail, alpha};
-      *out = cons(h, mk_app(f, args, 4));
-    }
+    V args[] = {arg(v, 3), mk_nat(n - 1), tail, alpha};
+    *out = cons(arg(xs, 1), mk_app(f, args, 4));
   }
   return true;
 }

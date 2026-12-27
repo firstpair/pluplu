@@ -1004,6 +1004,7 @@ void FK::clear_closed_caches() {
 
 void FK::reset_open() {
   wide_seen.clear();
+  sized_list = 0;
   Tier& T = tier[1];
   st.open_resets++;
   st.values += T.made;

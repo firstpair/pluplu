@@ -284,6 +284,8 @@ struct FK {
   // ---- open binders
   Vec<V> open_ty;             // the types of the locals in scope
   GenMap lcount;              // type -> how many locals of it are open
+  V sized_list = 0;           // last list seen all the way to nil
+  u64 list_size = 0;
   // ---- scratch
   Vec<u32> stk;               // used as a stack
   V wkv[WKI_COUNT];           // constants without levels, made once a session
@@ -687,6 +689,7 @@ struct FK {
   bool closed_bool(V v, u32 expected) noexcept;   // it catches what it throws, and FTLC wants to be told
   bool nat_translation(V fn, V a, V* out);
   bool reduce_list(V v, V* out);
+  bool reduce_length(V v, V* out);
   bool def_eq_core(V a, V b);
   int quick(V a, V b);
   bool known_eq(V a, V b);

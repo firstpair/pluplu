@@ -43,6 +43,9 @@ def export(case, wrong):
                     key = {"natVal": "0"} if arity == 2 else {"bvar": arity - 2}
                     terms[t]["lam"]["body"] = next(e["ie"] for e in terms[:t] if key.items() <= e.items())
             break
+    if case == "size extending":
+        saved = rows.pop()
+        param = saved["def"]["levelParams"][0]
     if case.startswith("elem"):
         param = rows[-1]["def"]["levelParams"][0]
     one = next(r["il"] for r in rows if r.get("succ") == 0)
@@ -74,6 +77,32 @@ def export(case, wrong):
 
     nat = call("Nat")
     result_type = nat
+    if case == "size extending":
+        # This set has the usual two cons equations, but adds a cell on
+        # nil. Only an in-bounds update is known to preserve the length.
+        u = next(r["il"] for r in rows if r.get("param") == param)
+        level = next(r["il"] for r in rows if r.get("succ") == u)
+        v = [expr(bvar=i) for i in range(9)]
+
+        def list_of(i):
+            return call("List", v[i], us=[u])
+
+        def cons(i, head, tail):
+            return call("List.cons", v[i], head, tail, us=[u])
+
+        def result(i):
+            return binder(nat, binder(v[i+1], list_of(i+2), "forallE"), "forallE")
+
+        base = binder(nat, binder(v[2], cons(3, v[0], call("List.nil", v[3], us=[u]))))
+        # From the inside out: value, index, recursive result, tail, head, list, type.
+        zero = cons(6, v[0], v[3])
+        succ = binder(nat, binder(list_of(7), cons(8, v[6], apply(v[4], v[1], v[2]))))
+        at_index = call("Nat.rec", binder(nat, list_of(7)), zero, succ, v[1], us=[level])
+        step = binder(v[1], binder(list_of(2), binder(result(3), binder(nat, binder(v[5], at_index)))))
+        body = call("List.rec", v[1], binder(list_of(1), result(2)), base, step, v[0], us=[level, u])
+        saved["def"]["value"] = binder(expr(sort=level), binder(list_of(0), body))
+        rows.append(saved)
+
     if case.startswith("elem"):
         # Give List.elem its own implementation by List.rec. Even with
         # this familiar name, the exact equations have to be checked.
@@ -171,7 +200,26 @@ def export(case, wrong):
             return call("List." + op, nat, *args, us=[0])
 
         xs = ls("cons", lit(7), ls("cons", lit(4), ls("nil")))
-        if case.startswith("concat "):
+        if case == "size opaque":
+            rows.append({"axiom": dict(type=call("List", nat, us=[0]), name=name("tail"),
+                                       levelParams=[], isUnsafe=False)})
+            tail = call("tail")
+            lhs = ls("length", ls("cons", lit(3), ls("cons", lit(7), tail)))
+            rhs = call("Nat.succ", ls("length", tail))
+            if not wrong:
+                rhs = call("Nat.succ", rhs)
+        elif case.startswith("size "):
+            # The first length warms the list, the second tests the update.
+            # In one case evaluating the index itself replaces the stored length.
+            index = lit(2)
+            if case == "size nested":
+                other = ls("length", ls("cons", lit(3), ls("nil")))
+                index = call("Nat.sub", other, lit(1))
+            ys = ls("set", xs, index, lit(9))
+            lhs = call("Nat.add", ls("length", xs), ls("length", ys))
+            expected = 5 if case == "size extending" else 4
+            rhs = lit((4 if expected == 5 else 3) if wrong else expected)
+        elif case.startswith("concat "):
             result_type = call("List", nat, us=[0])
             base = ls("nil")
             if case == "concat opaque":
@@ -222,6 +270,7 @@ def main():
         path = Path(tmp) / "test.ndjson"
         for case in ("iterate", "iterate nonlinear", "iterate dependent", "iterate once", "iterate overflow",
                      "wrap ignore", "wrap read", "wrap swap", "wrap partial",
+                     "size nested", "size outside", "size extending", "size opaque",
                      "concat empty", "concat nonempty", "concat opaque",
                      "lists", "elem hit", "elem miss", "elem nil", "elem reversed", "elem tail",
                      "replace List.length", "replace List.set", "replace List.concat", "replace List.get"):
@@ -238,6 +287,8 @@ def main():
                         admitted = case in ("elem hit", "elem miss", "elem tail")
                         if (" listElem" in p.stderr) != admitted:
                             raise SystemExit(f"{case} admission mismatch\n{p.stderr}")
+                    if case.startswith("size") and "-v" in cmd and " listSet" not in p.stderr:
+                        raise SystemExit(f"{case} set equations failed\n{p.stderr}")
                 print("ok", case, wrong, flush=True)
 
 

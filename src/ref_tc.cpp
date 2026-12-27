@@ -38,6 +38,7 @@ void RK::new_tc() {
   c_infer[1].clear();
   c_whnf_core.clear();
   c_whnf.clear();
+  sized_list = NONE;
   c_success.clear();
   c_unequal.clear();
   c_failure.clear();
@@ -1065,6 +1066,49 @@ bool RK::reduce_nat(E e, E* out) {
 
 // Leave the tail of a concat or set suspended. For List.get, walk only
 // as far as the requested index and fall back on any neutral tail.
+// The only lengths remembered here come from walking a list to nil or
+// from changing an element in one already walked. A neutral tail and
+// an out-of-bounds update have to follow their own definitions.
+bool RK::reduce_length(E e, E* out) {
+  const E raw = S.app_arg(e);
+  if (sized_list != NONE && list_size && P.list_set != NONE) {
+    E p = whnf_core(raw);
+    if (S.get_app_num_args(p) == 2 && unfold_definition(p, &p)) p = whnf_core(p);
+    E h = S.get_app_fn(p);
+    if (S.is_const(h, P.list_set) && S.const_lvls(h)[0] == 1 && S.get_app_num_args(p) == 4 &&
+        S.app_arg(S.app_fn(S.app_fn(p))) == sized_list && find(P.list_set)) {
+      const u64 n = list_size;  // the index may compute another length
+      E i = whnf(S.app_arg(S.app_fn(p)));
+      if (S.is_nat_lit(i) && S.nat_is_small(i) && S.nat_small(i) < n) {
+        sized_list = raw;
+        list_size = n;
+        *out = S.mk_nat_u64(n);
+        return true;
+      }
+    }
+  }
+  E xs = raw;
+  for (u64 n = 0;; n++) {
+    tick();
+    E list = whnf(xs);
+    E h = S.get_app_fn(list);
+    if (S.is_const(h, WK.List_nil) && S.const_lvls(h)[0] == 1 && S.get_app_num_args(list) == 1) {
+      sized_list = raw;
+      list_size = n;
+      *out = S.mk_nat_u64(n);
+      return true;
+    }
+    if (!S.is_const(h, WK.List_cons) || S.const_lvls(h)[0] != 1 || S.get_app_num_args(list) != 3) {
+      if (!n) return false;
+      E r = S.mk_app(S.app_fn(e), xs);
+      while (n--) r = S.mk_app(C_(Nat_succ), r);
+      *out = r;
+      return true;
+    }
+    xs = S.app_arg(list);
+  }
+}
+
 bool RK::reduce_list(E e, E* out) {
   if (!S.is_app(e) || cur_task == NONE || cur_is_block) return false;
   E f = S.get_app_fn(e);
@@ -1073,7 +1117,8 @@ bool RK::reduce_list(E e, E* out) {
   if (!P.list_op(name)) return false;
   u32 arity = P.list_arity(name);
   if (S.const_lvls(f)[0] != 1 || S.get_app_num_args(e) != arity || !find(name)) return false;
-  E call = arity == 2 ? e : arity == 3 ? S.app_fn(e) : S.app_fn(S.app_fn(e));
+  if (name == P.list_length) return reduce_length(e, out);
+  E call = arity == 3 ? S.app_fn(e) : S.app_fn(S.app_fn(e));
   E fa = S.app_fn(call);
   if (name == P.list_concat) {
     // A chain of calls to this same List.concat at this type. A projection
@@ -1117,39 +1162,31 @@ bool RK::reduce_list(E e, E* out) {
   if (!S.is_app(xs)) return false;
   E ctor = S.get_app_fn(xs);
   if (S.tag(ctor) != T_CONST || S.const_lvls(ctor)[0] != 1) return false;
-  if (S.is_const(ctor, WK.List_nil) && S.get_app_num_args(xs) == 1) {
-    if (name != P.list_length) return false;
-    *out = S.mk_nat_u64(0);
-    return true;
-  }
   if (!S.is_const(ctor, WK.List_cons) || S.get_app_num_args(xs) != 3) return false;
   E tail = S.app_arg(xs);
-  if (name == P.list_length) *out = S.mk_app(C_(Nat_succ), S.mk_app(fa, tail));
+  E i;
+  if (name == P.list_get_fin) {
+    E fin = whnf(S.app_arg(e));
+    if (S.get_app_num_args(fin) != 3 || !S.is_const(S.get_app_fn(fin), P.fin_mk)) return false;
+    i = whnf(S.app_arg(S.app_fn(fin)));
+  } else i = whnf(S.app_arg(S.app_fn(e)));
+  if (!is_nat_lit_ext(i) || (S.is_nat_lit(i) && !S.nat_is_small(i))) return false;
+  u64 n = S.is_nat_lit(i) ? S.nat_small(i) : 0;
+  if (name == P.list_get_fin || name == P.list_get_d) {
+    while (n) {
+      tick();
+      xs = whnf(S.app_arg(xs));
+      if (S.get_app_num_args(xs) != 3 || !S.is_const(S.get_app_fn(xs), WK.List_cons)) return false;
+      n--;
+    }
+    *out = S.app_arg(S.app_fn(xs));
+    return true;
+  }
+  E val = S.app_arg(e);
+  if (!n) *out = S.mk_app(S.mk_app(S.app_fn(S.app_fn(xs)), val), tail);
   else {
-    E i;
-    if (name == P.list_get_fin) {
-      E fin = whnf(S.app_arg(e));
-      if (S.get_app_num_args(fin) != 3 || !S.is_const(S.get_app_fn(fin), P.fin_mk)) return false;
-      i = whnf(S.app_arg(S.app_fn(fin)));
-    } else i = whnf(S.app_arg(S.app_fn(e)));
-    if (!is_nat_lit_ext(i) || (S.is_nat_lit(i) && !S.nat_is_small(i))) return false;
-    u64 n = S.is_nat_lit(i) ? S.nat_small(i) : 0;
-    if (name == P.list_get_fin || name == P.list_get_d) {
-      while (n) {
-        tick();
-        xs = whnf(S.app_arg(xs));
-        if (S.get_app_num_args(xs) != 3 || !S.is_const(S.get_app_fn(xs), WK.List_cons)) return false;
-        n--;
-      }
-      *out = S.app_arg(S.app_fn(xs));
-      return true;
-    }
-    E val = S.app_arg(e);
-    if (!n) *out = S.mk_app(S.mk_app(S.app_fn(S.app_fn(xs)), val), tail);
-    else {
-      E rest = S.mk_app(S.mk_app(S.mk_app(fa, tail), S.mk_nat_u64(n - 1)), val);
-      *out = S.mk_app(S.app_fn(xs), rest);
-    }
+    E rest = S.mk_app(S.mk_app(S.mk_app(fa, tail), S.mk_nat_u64(n - 1)), val);
+    *out = S.mk_app(S.app_fn(xs), rest);
   }
   return true;
 }

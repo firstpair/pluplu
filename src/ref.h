@@ -227,6 +227,8 @@ struct RK {
   // ---- type checker state (Lean's type_checker)
   GenMap c_infer[2], c_whnf_core, c_whnf, c_success, c_unequal, c_failure, c_unfold, c_unit_like;
   GenMap c_major;                // recursor name -> inductive type of its major premise
+  E sized_list = NONE;           // last list seen all the way to nil
+  u64 list_size = 0;
   bool eager_reduce = false;
   // Steps left before OutOfFuel; unlimited unless a caller sets a budget.
   u64 fuel = ~0ull;
@@ -296,6 +298,7 @@ struct RK {
   bool unfold_definition(E e, E* out);
   E nat_translation(E fn, E arg);
   bool reduce_list(E e, E* out);
+  bool reduce_length(E e, E* out);
   bool reduce_nat(E e, E* out);
   bool nat_arg(E e, const BN** v);
   bool is_nat_lit_ext(E e);
