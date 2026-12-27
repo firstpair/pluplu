@@ -15,29 +15,32 @@ static FORCE_INLINE u32 rotr(u32 x, u32 k) { return (x >> k) | (x << (32 - k)); 
 
 static void compress(u32 h[8], const u8* p) {
   u32 w[64];
-  for (int i = 0; i < 16; i++)
-    w[i] = ((u32)p[4 * i] << 24) | ((u32)p[4 * i + 1] << 16) | ((u32)p[4 * i + 2] << 8) | (u32)p[4 * i + 3];
-  for (int i = 16; i < 64; i++) {
-    u32 s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-    u32 s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  for (int i = 0; i < 16; i++) {
+    u32 x;
+    memcpy(&x, p + 4 * i, 4);
+    w[i] = __builtin_bswap32(x);
   }
-  u32 a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-  for (int i = 0; i < 64; i++) {
-    u32 s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-    u32 ch = (e & f) ^ (~e & g);
-    u32 t1 = hh + s1 + ch + K256[i] + w[i];
-    u32 s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-    u32 maj = (a & b) ^ (a & c) ^ (b & c);
-    u32 t2 = s0 + maj;
-    hh = g;
-    g = f;
-    f = e;
-    e = d + t1;
-    d = c;
-    c = b;
-    b = a;
-    a = t1 + t2;
+  for (int i = 16; i < 64; i++) {
+    const u32 x = w[i - 15], y = w[i - 2];
+    w[i] = w[i - 16] + (rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)) + w[i - 7] + (rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10));
+  }
+  u32 a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+  // One round. The next one has the variables' names moved on by one, so that
+  // none of the values has to move.
+  auto round = [&](u32 a, u32 b, u32 c, u32& d, u32 e, u32 f, u32 g, u32& k, int i) __attribute__((always_inline)) {
+    k += K256[i] + w[i] + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + (g ^ (e & (f ^ g)));
+    d += k;
+    k += (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) | (c & (a | b)));
+  };
+  for (int i = 0; i < 64; i += 8) {
+    round(a, b, c, d, e, f, g, k, i);
+    round(k, a, b, c, d, e, f, g, i + 1);
+    round(g, k, a, b, c, d, e, f, i + 2);
+    round(f, g, k, a, b, c, d, e, i + 3);
+    round(e, f, g, k, a, b, c, d, i + 4);
+    round(d, e, f, g, k, a, b, c, i + 5);
+    round(c, d, e, f, g, k, a, b, i + 6);
+    round(b, c, d, e, f, g, k, a, i + 7);
   }
   h[0] += a;
   h[1] += b;
@@ -46,7 +49,7 @@ static void compress(u32 h[8], const u8* p) {
   h[4] += e;
   h[5] += f;
   h[6] += g;
-  h[7] += hh;
+  h[7] += k;
 }
 
 void Sha256::reset() {
@@ -88,18 +91,18 @@ void Sha256::add(const void* pv, size_t n) {
 }
 
 void Sha256::finish(u8 out[32]) {
-  u64 bits = total * 8;
-  u8 pad = 0x80;
-  add(&pad, 1);
-  u8 zero = 0;
-  while (fill != 56) add(&zero, 1);
-  u8 len[8];
-  for (int i = 0; i < 8; i++) len[i] = (u8)(bits >> (56 - 8 * i));
-  add(len, 8);
+  const u64 bits = __builtin_bswap64(total * 8);
+  buf[fill++] = 0x80;   // there is room: a full block is not kept
+  if (fill > 56) {
+    memset(buf + fill, 0, 64 - fill);
+    compress(h, buf);
+    fill = 0;
+  }
+  memset(buf + fill, 0, 56 - fill);
+  memcpy(buf + 56, &bits, 8);
+  compress(h, buf);
   for (int i = 0; i < 8; i++) {
-    out[4 * i] = (u8)(h[i] >> 24);
-    out[4 * i + 1] = (u8)(h[i] >> 16);
-    out[4 * i + 2] = (u8)(h[i] >> 8);
-    out[4 * i + 3] = (u8)h[i];
+    const u32 x = __builtin_bswap32(h[i]);
+    memcpy(out + 4 * i, &x, 4);
   }
 }
