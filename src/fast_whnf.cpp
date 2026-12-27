@@ -677,6 +677,34 @@ bool FK::reduce_list(V v, V* out) {
   V f = head(v);
   if (tag(f) != V_CONST) return false;
   u32 name = at(f).a;
+
+  // elem a [] = false, elem a (h :: t) = (a == h) || elem a t.
+  // Compute the file's comparison in its original argument order.
+  // A neutral comparison or tail leaves exactly the remaining call.
+  if (name == P.list_elem) {
+    if (nargs(v) != 4 || lvls(f)[0] != 1 || !find(name) || !find(P.beq)) return false;
+    V alpha = arg(v, 0), inst = arg(v, 1), a = arg(v, 2);
+    V xs = arg(v, 3);
+    V cmp = mk_const(P.beq, at(f).b);
+    for (;;) {
+      tick();
+      V list = whnf(xs);
+      if (nargs(list) == 1 && is_const(head(list), WK.List_nil) && lvls(head(list))[0] == 1) {
+        *out = WKV(Bool_false);
+        return true;
+      }
+      if (nargs(list) != 3 || !is_const(head(list), WK.List_cons) || lvls(head(list))[0] != 1) break;
+      V args[4 + SPARE] = {arg(list, 1), a, inst, alpha};
+      V b = whnf(mk_app(cmp, args, 4));
+      if (is_const0(b, WK.Bool_true)) { *out = b; return true; }
+      if (!is_const0(b, WK.Bool_false)) break;
+      xs = arg(list, 2);
+    }
+    if (xs == arg(v, 3)) return false;
+    V args[4 + SPARE] = {xs, a, inst, alpha};
+    *out = mk_app(f, args, 4);
+    return true;
+  }
   if (!P.list_op(name) || nargs(v) != P.list_arity(name) || lvls(f)[0] != 1) return false;
   V alpha = arg(v, 0), xs = whnf(arg(v, 1));
   auto cons = [&](V h, V t) {

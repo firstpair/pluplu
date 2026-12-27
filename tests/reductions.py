@@ -18,6 +18,8 @@ def export(case, wrong):
     source = Path(".data/arena/bad/perf/ite-taken-branch-bad.ndjson")
     rows, names, terms = [], [""], []
     stop = case.removeprefix("replace ") if case.startswith("replace ") else "List.set"
+    if case.startswith("elem"):
+        stop = "BEq.beq"
     for line in source.open():
         r = json.loads(line)
         rows.append(r)
@@ -41,6 +43,8 @@ def export(case, wrong):
                     key = {"natVal": "0"} if arity == 2 else {"bvar": arity - 2}
                     terms[t]["lam"]["body"] = next(e["ie"] for e in terms[:t] if key.items() <= e.items())
             break
+    if case.startswith("elem"):
+        param = rows[-1]["def"]["levelParams"][0]
     one = next(r["il"] for r in rows if r.get("succ") == 0)
 
     def expr(**fields):
@@ -65,12 +69,61 @@ def export(case, wrong):
         names.append(s)
         return len(names) - 1
 
+    def binder(ty, body, kind="lam"):
+        return expr(**{kind: dict(type=ty, body=body, name=0, binderInfo="default")})
+
     nat = call("Nat")
     result_type = nat
-    if case.startswith("iterate"):
-        def binder(ty, body, kind="lam"):
-            return expr(**{kind: dict(type=ty, body=body, name=0, binderInfo="default")})
+    if case.startswith("elem"):
+        # Give List.elem its own implementation by List.rec. Even with
+        # this familiar name, the exact equations have to be checked.
+        u = next(r["il"] for r in rows if r.get("param") == param)
+        level = next(r["il"] for r in rows if r.get("succ") == u)
+        boolean, true, false = call("Bool"), call("Bool.true"), call("Bool.false")
+        v = [expr(bvar=i) for i in range(7)]
 
+        def list_of(i):
+            return call("List", v[i], us=[u])
+
+        # Inside the cons alternative the variables are, from the inside
+        # out, the recursive result, tail, head, list, needle, instance, α.
+        a, h = (v[2], v[4]) if case == "elem reversed" else (v[4], v[2])
+        test = call("BEq.beq", v[6], v[5], a, h, us=[u])
+        step = binder(v[3], binder(list_of(4), binder(boolean, call("Bool.or", test, v[0]))))
+        base = true if case == "elem nil" else false
+        body = call("List.rec", v[3], binder(list_of(3), boolean), base, step, v[0], us=[one, u])
+        ty = boolean
+        for domain in [list_of(2), v[1], call("BEq", v[0], us=[u]), expr(sort=level)]:
+            ty = binder(domain, ty, "forallE")
+            body = binder(domain, body)
+        key = len(names)
+        rows.append({"in": key, "str": dict(pre=names.index("List"), str="elem")})
+        names.append("List.elem")
+        rows.append({"def": dict(name=key, type=ty, value=body, all=[key], levelParams=[param],
+                                 safety="safe", hints="abbrev")})
+
+        # A BEq instance need not be symmetric. Looking for 6 must skip
+        # the first element, 8 must miss, and reversing 8 <= 2 changes it.
+        inst = call("BEq.mk", nat, call("Nat.ble"), us=[0])
+        if case == "elem tail":
+            # Two failed comparisons leave an unknown list to search.
+            rows.append({"axiom": dict(type=call("List", nat, us=[0]), name=name("unknownTail"),
+                                       levelParams=[], isUnsafe=False)})
+            xs = call("unknownTail")
+        else:
+            xs = call("List.nil", nat, us=[0])
+        tail = xs
+        for x in [7, 2]:
+            xs = call("List.cons", nat, lit(x), xs, us=[0])
+        needle = 6 if case == "elem hit" else 8
+        lhs = call("List.elem", nat, inst, lit(needle), xs, us=[0])
+        result_type = boolean
+        if case == "elem tail":
+            rhs = true if wrong else call("List.elem", nat, inst, lit(needle), tail, us=[0])
+        else:
+            expected = case != "elem miss"
+            rhs = true if expected != wrong else false
+    elif case.startswith("iterate"):
         x, f = expr(bvar=0), expr(bvar=1)
         fn = binder(nat, nat, "forallE")
         offset = 2**63 if case == "iterate overflow" else 3
@@ -128,7 +181,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.ndjson"
         for case in ("iterate", "iterate nonlinear", "iterate dependent", "iterate once", "iterate overflow",
-                     "lists",
+                     "lists", "elem hit", "elem miss", "elem nil", "elem reversed", "elem tail",
                      "replace List.length", "replace List.set", "replace List.concat", "replace List.get"):
             for wrong in (False, True):
                 path.write_text(export(case, wrong))
@@ -139,6 +192,10 @@ def main():
                     p = subprocess.run(cmd, env=dict(env, PLU_BOTH="1"), text=True, capture_output=True, timeout=30)
                     if p.returncode != int(wrong) or ("-v" in cmd and " 0 disagreements," not in p.stderr):
                         raise SystemExit(f"{case} {wrong=} {cmd} got {p.returncode}\n{p.stdout}\n{p.stderr}")
+                    if case.startswith("elem") and "-v" in cmd:
+                        admitted = case in ("elem hit", "elem miss", "elem tail")
+                        if (" listElem" in p.stderr) != admitted:
+                            raise SystemExit(f"{case} admission mismatch\n{p.stderr}")
                 print("ok", case, wrong, flush=True)
 
 

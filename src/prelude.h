@@ -10,8 +10,9 @@
 //   - `Nat.add`, `sub`, `mul`, `pow`, `beq`, `ble`, `shiftLeft`, `shiftRight`
 //     are computed natively once their defining equations hold by the kernel's
 //     own conversion, on variables, with the native rule off;
-//   - `List.length`, `List.concat`, `List.set`, `List.getD` and `List.get!Internal`
-//     use checked equations on constructors. The dependent `List.get`
+//   - `List.length`, `List.concat`, `List.set`, `List.getD`, `List.elem` and
+//     `List.get!Internal` use checked equations on constructors.
+//     The dependent `List.get`
 //     uses a release fingerprint that covers the Fin index as well.
 //   - `Nat.div`, `mod`, `gcd`, `land`, `lor`, `xor`, the byte array functions
 //     and the `String` type have no such equations. They are recognised by a
@@ -46,6 +47,7 @@ struct Prelude {
   bool ba_get = false;        // `ByteArray.getAsNat!` on a literal
   u32 ball_lt = NONE, dec_intro = NONE;  // bounded decisions with a Boolean field
   u32 list_length = NONE, list_concat = NONE, list_set = NONE, list_get_d = NONE;
+  u32 list_elem = NONE, beq = NONE;  // membership using the supplied BEq instance, in FK only
   u32 list_get = NONE;        // List.get!Internal, once both cons equations hold
   u32 list_get_fin = NONE, fin_mk = NONE;  // List.get with a Fin index
   bool list_op(u32 name) const {
