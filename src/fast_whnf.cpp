@@ -148,6 +148,43 @@ V FK::to_ctor_when_structure(const Decl* induct, const Decl* rec, V e) {
   return r;
 }
 
+// Only a closed lambda whose sole capture is f and whose body is
+// literally f (f x) can double an offset. Check every layer, including
+// the innermost function on a fresh local, before replacing the call.
+bool FK::nat_translation(V fn, V a, V* out) {
+  if (!P.op(::OP_ADD) || is_open(fn) || is_open(a)) return false;
+  u32 depth = 0;
+  while (tag(fn) == V_LAM) {
+    const Row& app = G.nodes[body_row(fn)];
+    if (node_tag(app.w) != T_APP) return false;
+    const Row& f = G.nodes[app.a];
+    const Row& inner = G.nodes[app.b];
+    if (node_tag(f.w) != T_BVAR || f.a != 1 || node_tag(inner.w) != T_APP || inner.a != app.a ||
+        node_tag(G.nodes[inner.b].w) != T_BVAR || G.nodes[inner.b].a != 0) break;
+    if (++depth >= 64 || reads(at(fn).a) != 1 || dom(fn) != WKV(Nat)) return false;
+    fn = whnf_core(rest(fn)[0]);
+  }
+  if (!depth || tag(fn) != V_LAM || dom(fn) != WKV(Nat)) return false;
+  u32 saved = open_ty.n;
+  V x = open_local(WKV(Nat));
+  V term = inst(fn, x);
+  bool ok = false;
+  for (u32 i = 0; i < 8; i++) {
+    V v = whnf_core(term);
+    if (nargs(v) == 2 && is_const0(head(v), WK.Nat_add)) {
+      if (arg(v, 0) != x || is_open(arg(v, 1))) break;
+      V k = whnf(arg(v, 1));
+      if (tag(k) != V_NAT || !nat_small(k) || nat_u64(k) > (~0ull >> depth)) break;
+      *out = mk_app2(head(v), a, mk_nat(nat_u64(k) << depth));
+      ok = true;
+      break;
+    }
+    if (!unfold(v, &term)) break;
+  }
+  close_locals(saved);
+  return ok;
+}
+
 bool FK::ind_reduce(V v, bool cheap_proj, V* out) {
   V rec_fn = at(v).a;
   const Decl* rec = decl_of(rec_fn);
@@ -204,6 +241,8 @@ bool FK::ind_reduce(V v, bool cheap_proj, V* out) {
   V rhs = eval_call(rule[2], sub_of(rec_fn), t, nrhs, &used);
   fsp = save;
   if (used != nrhs) fast_fail("recursor rule is not a function of its arguments");
+  if (na == major_idx + 2 && tag(rhs) == V_LAM && !cheap_proj && nat_translation(rhs, arg(v, major_idx + 1), out))
+    return true;
   *out = mk_app(rhs, rest(v), na - major_idx - 1);
   return true;
 }
@@ -608,6 +647,58 @@ V FK::read_field(V s, u32 sname, u32 idx) {
   }
 }
 
+// Only the list operations admitted in prelude.cpp. Work on values in
+// whnf. Reducing during row evaluation could hide unchecked arguments.
+bool FK::reduce_list(V v, V* out) {
+  if (tag(v) != V_APP) return false;
+  V f = head(v);
+  if (tag(f) != V_CONST) return false;
+  u32 name = at(f).a;
+  if (!P.list_op(name) || nargs(v) != P.list_arity(name) || lvls(f)[0] != 1) return false;
+  V alpha = arg(v, 0), xs = whnf(arg(v, 1));
+  auto cons = [&](V h, V t) {
+    V args[] = {t, h, alpha};
+    return mk_app(mk_const(WK.List_cons, at(f).b), args, 3);
+  };
+  if (nargs(xs) == 1 && is_const(head(xs), WK.List_nil) && lvls(head(xs))[0] == 1) {
+    if (name == P.list_length) *out = mk_nat(0);
+    else if (name == P.list_concat) *out = cons(arg(v, 2), xs);
+    else return false;
+    return true;
+  }
+  if (nargs(xs) != 3 || !is_const(head(xs), WK.List_cons) || lvls(head(xs))[0] != 1) return false;
+  V h = arg(xs, 1), tail = arg(xs, 2);
+  if (name == P.list_length) *out = mk_app1(WKV(Nat_succ), mk_app2(f, alpha, tail));
+  else if (name == P.list_concat) {
+    V args[] = {arg(v, 2), tail, alpha};
+    *out = cons(h, mk_app(f, args, 3));
+  } else {
+    V i = arg(v, 2);
+    if (name == P.list_get_fin) {
+      V fin = whnf(i);
+      if (nargs(fin) != 3 || !is_const0(head(fin), P.fin_mk)) return false;
+      i = arg(fin, 1);
+    }
+    i = whnf(i);
+    if (tag(i) != V_NAT || !nat_small(i)) return false;
+    u64 n = nat_u64(i);
+    if (name == P.list_get_fin) {
+      while (n) {
+        tick();
+        xs = whnf(arg(xs, 2));
+        if (nargs(xs) != 3 || !is_const(head(xs), WK.List_cons) || lvls(head(xs))[0] != 1) return false;
+        n--;
+      }
+      *out = arg(xs, 1);
+    } else if (!n) *out = cons(arg(v, 3), tail);
+    else {
+      V args[] = {arg(v, 3), mk_nat(n - 1), tail, alpha};
+      *out = cons(h, mk_app(f, args, 4));
+    }
+  }
+  return true;
+}
+
 V FK::whnf_miss(V v) {
   FK_CHECK_STACK();
   V t = v;
@@ -617,7 +708,7 @@ V FK::whnf_miss(V v) {
     V t1 = whnf_core(t);
     if (reduce_nat(t1, &r)) break;
     V next;
-    if (!unfold(t1, &next)) {
+    if (!reduce_list(t1, &next) && !unfold(t1, &next)) {
       r = t1;
       break;
     }

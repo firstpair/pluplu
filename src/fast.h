@@ -632,6 +632,8 @@ struct FK {
   // ---- conversion (fast_tc.cpp)
   bool def_eq(V a, V b);
   bool closed_bool(V v, u32 expected);
+  bool nat_translation(V fn, V a, V* out);
+  bool reduce_list(V v, V* out);
   bool def_eq_core(V a, V b);
   int quick(V a, V b);
   bool known_eq(V a, V b);

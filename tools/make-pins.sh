@@ -11,7 +11,7 @@
 #   tools/make-pins.sh PLUPLU OUTDIR EXPORTER_DIR... > src/pins.inc
 set -eu
 PLUPLU=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); OUT=$2; shift 2
-ROOTS="Nat.div Nat.mod Nat.gcd Nat.land Nat.lor Nat.xor Nat.shiftLeft Nat.shiftRight Nat.pred String ByteArray UInt8.ofNat ByteArray.size ByteArray.getAsNat! String.ofList Char.ofNat"
+ROOTS="Nat.div Nat.mod Nat.gcd Nat.land Nat.lor Nat.xor Nat.shiftLeft Nat.shiftRight Nat.pred List.get String ByteArray UInt8.ofNat ByteArray.size ByteArray.getAsNat! String.ofList Char.ofNat"
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 echo "// Fingerprints of built-in definitions in Lean releases, made by tools/make-pins.sh"

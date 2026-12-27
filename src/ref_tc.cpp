@@ -39,6 +39,7 @@ void RK::new_tc() {
   c_whnf_core.clear();
   c_whnf.clear();
   c_success.clear();
+  c_unequal.clear();
   c_failure.clear();
   c_unfold.clear();
   c_unit_like.clear();
@@ -713,6 +714,43 @@ bool RK::reduce_proj(E e, bool cheap_rec, bool cheap_proj, E* out) {
 // ---------------------------------------------------------------------------
 // Weak head normal form.
 
+// A tower of (fun x : Nat => f (f x)) doubles the offset at each
+// layer if the bottom function is a translation. Inspect each lambda,
+// then expose Nat.add on a fresh variable. Evaluating f at zero alone
+// would give no information about its value on other arguments.
+E RK::nat_translation(E fn, E arg) {
+  if (S.has_fvar(fn) || S.has_loose_bvars(fn) || S.has_fvar(arg)) return NONE;
+  u32 depth = 1;
+  E var = S.mk_bvar(0);
+  for (;;) {
+    E lam = whnf_core(fn);
+    if (S.tag(lam) != T_LAM || S.bind_dom(lam) != C_(Nat)) return NONE;
+    E body = S.bind_body(lam);
+    if (!S.is_app(body)) return NONE;
+    E inner = S.app_arg(body);
+    if (S.is_app(inner) && S.app_arg(inner) == var && S.app_fn(inner) == S.app_fn(body)) {
+      fn = S.app_fn(body);
+      if (S.has_loose_bvars(fn) || ++depth >= 64) return NONE;
+      continue;
+    }
+    E x = S.new_local(WK.a, C_(Nat));
+    E term = S.instantiate1(body, x);
+    for (u32 i = 0; i < 8; i++) {
+      E v = whnf_core(term);
+      if (S.is_app(v) && S.is_app(S.app_fn(v)) && S.app_fn(S.app_fn(v)) == C_(Nat_add)) {
+        if (S.app_arg(S.app_fn(v)) != x || S.has_fvar(S.app_arg(v))) return NONE;
+        E k = whnf(S.app_arg(v));
+        if (!S.is_nat_lit(k) || !S.nat_is_small(k) || S.nat_small(k) > (~0ull >> depth)) return NONE;
+        // For a literal k, adding k twice and adding 2*k both
+        // unfold to the same sequence of Nat.succ constructors.
+        return S.mk_app(S.mk_app(C_(Nat_add), arg), S.mk_nat_u64(S.nat_small(k) << depth));
+      }
+      if (!unfold_definition(v, &term)) break;
+    }
+    return NONE;
+  }
+}
+
 E RK::whnf_core_cached(E e, bool cheap_rec, bool cheap_proj, bool update_cache) {
   CHECK_STACK();
   tick();
@@ -751,7 +789,16 @@ E RK::whnf_core_cached(E e, bool cheap_rec, bool cheap_proj, bool update_cache) 
           f = S.bind_body(f);
           m++;
         }
-        E b = S.instantiate(S.bind_body(f), stk.d + base + (nargs - m), m);
+        E body = S.bind_body(f);
+        E b = NONE;
+        if (m == nargs && m >= 2 && !cheap_rec && !cheap_proj && cur_task != NONE && !cur_is_block &&
+            P.op(OP_ADD) && S.is_app(body) && S.tag(S.app_fn(body)) == T_BVAR && S.bind_dom(f) == C_(Nat)) {
+          u32 i = S.n[S.app_fn(body)].a;
+          E inner = S.app_arg(body);
+          if (i && i < m && S.is_app(inner) && S.app_fn(inner) == S.app_fn(body) && S.app_arg(inner) == S.mk_bvar(0))
+            b = nat_translation(stk[base + i], stk[base]);
+        }
+        if (b == NONE) b = S.instantiate(body, stk.d + base + (nargs - m), m);
         E app = S.mk_rev_app(b, stk.d + base, nargs - m);
         stk.n = base;
         r = whnf_core_cached(app, cheap_rec, cheap_proj, false);
@@ -1016,6 +1063,66 @@ bool RK::reduce_nat(E e, E* out) {
   return true;
 }
 
+// Leave the tail of a concat or set suspended. For List.get, walk only
+// as far as the requested index and fall back on any neutral tail.
+bool RK::reduce_list(E e, E* out) {
+  if (!S.is_app(e) || cur_task == NONE || cur_is_block) return false;
+  E f = S.get_app_fn(e);
+  if (S.tag(f) != T_CONST) return false;
+  u32 name = S.const_name(f);
+  if (!P.list_op(name)) return false;
+  u32 arity = P.list_arity(name);
+  if (S.const_lvls(f)[0] != 1 || S.get_app_num_args(e) != arity || !find(name)) return false;
+  E call = arity == 2 ? e : arity == 3 ? S.app_fn(e) : S.app_fn(S.app_fn(e));
+  E fa = S.app_fn(call);
+  E xs = whnf(S.app_arg(call));
+  if (!S.is_app(xs)) return false;
+  E ctor = S.get_app_fn(xs);
+  if (S.tag(ctor) != T_CONST || S.const_lvls(ctor)[0] != 1) return false;
+  if (S.is_const(ctor, WK.List_nil) && S.get_app_num_args(xs) == 1) {
+    if (name == P.list_set || name == P.list_get_fin) return false;
+    if (name == P.list_length) *out = S.mk_nat_u64(0);
+    else {
+      Lv u = S.const_lvls(f)[1];
+      E cons = S.mk_app(S.mk_const(WK.List_cons, &u, 1), S.app_arg(fa));
+      *out = S.mk_app(S.mk_app(cons, S.app_arg(e)), xs);
+    }
+    return true;
+  }
+  if (!S.is_const(ctor, WK.List_cons) || S.get_app_num_args(xs) != 3) return false;
+  E tail = S.app_arg(xs);
+  if (name == P.list_length) *out = S.mk_app(C_(Nat_succ), S.mk_app(fa, tail));
+  else if (name == P.list_concat)
+    *out = S.mk_app(S.app_fn(xs), S.mk_app(S.mk_app(fa, tail), S.app_arg(e)));
+  else {
+    E i;
+    if (name == P.list_get_fin) {
+      E fin = whnf(S.app_arg(e));
+      if (S.get_app_num_args(fin) != 3 || !S.is_const(S.get_app_fn(fin), P.fin_mk)) return false;
+      i = whnf(S.app_arg(S.app_fn(fin)));
+    } else i = whnf(S.app_arg(S.app_fn(e)));
+    if (!is_nat_lit_ext(i) || (S.is_nat_lit(i) && !S.nat_is_small(i))) return false;
+    u64 n = S.is_nat_lit(i) ? S.nat_small(i) : 0;
+    if (name == P.list_get_fin) {
+      while (n) {
+        tick();
+        xs = whnf(S.app_arg(xs));
+        if (S.get_app_num_args(xs) != 3 || !S.is_const(S.get_app_fn(xs), WK.List_cons)) return false;
+        n--;
+      }
+      *out = S.app_arg(S.app_fn(xs));
+      return true;
+    }
+    E val = S.app_arg(e);
+    if (!n) *out = S.mk_app(S.mk_app(S.app_fn(S.app_fn(xs)), val), tail);
+    else {
+      E rest = S.mk_app(S.mk_app(S.mk_app(fa, tail), S.mk_nat_u64(n - 1)), val);
+      *out = S.mk_app(S.app_fn(xs), rest);
+    }
+  }
+  return true;
+}
+
 E RK::whnf(E e) {
   switch (S.tag(e)) {
     case T_BVAR: case T_SORT: case T_PI: case T_NAT: case T_STR: case T_BYTES:
@@ -1035,6 +1142,10 @@ E RK::whnf(E e) {
     tick();
     E t1 = whnf_core(t);
     E v;
+    if (reduce_list(t1, &v)) {
+      t = v;
+      continue;
+    }
     if (reduce_nat(t1, &v)) {
       bool found;
       u32* slot = c_whnf.slot(k, &found);
@@ -1559,7 +1670,14 @@ LBool RK::try_string_lit_expansion_core(E t, E s) {
 }
 
 bool RK::is_def_eq(E t, E s) {
+  // Only a completed comparison in a fixed environment can be reused.
+  // c_failure records failed argument probes, which can still be equal
+  // after unfolding. Keep those separate and preserve the argument order.
+  bool memo = cur_task != NONE && !cur_is_block && !eager_reduce && !S.names_matter && S.is_app(t) && S.is_app(s);
+  u64 k = ((u64)t << 32) | s;
+  if (memo && c_unequal.has(k)) return false;
   bool r = is_def_eq_core(t, s);
   if (r) cache_success(t, s);
+  else if (memo) c_unequal.put(k, 1);
   return r;
 }
