@@ -279,7 +279,9 @@ V FK::type_of_miss(V v) {
       const u32 k = words(v);
       V newest = 0;
       for (u32 i = 0; i < 2 * k - 1; i++) newest = rest(v)[i] > newest ? rest(v)[i] : newest;
-      r = intern((w & ~15u) | V_PILAM, load64(&at(v).a), &at(v).a + 2, k, newest);
+      u64 q[vec::AT_ONCE] = {};
+      if (k <= vec::AT_ONCE) memcpy(q, &at(v).a, 8 * (size_t)k);
+      r = intern((w & ~15u) | V_PILAM, k <= vec::AT_ONCE ? q : (const u64*)&at(v).a, k, newest);
       break;
     }
     case V_PI: {
@@ -365,7 +367,7 @@ static bool is_eager_reduce(u32 row) {
   return row_tag(row) == T_CONST && G.nodes[row].a == WK.eagerReduce;
 }
 
-FORCE_INLINE V FK::type_valued(u32 row, const V* top, u64 cx, V x, bool all, vec::Kept& wait) {
+FORCE_INLINE V FK::type_valued(u32 row, const V* top, u64 cx, V x, bool all) {
   const u32 ty = at(x).ty;
   if ((ty & TY_CHECKED) && all) {
     count_hit();
@@ -377,10 +379,10 @@ FORCE_INLINE V FK::type_valued(u32 row, const V* top, u64 cx, V x, bool all, vec
   if (all && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
   return A;
 }
-FORCE_INLINE V FK::check_type(u32 row, const V* top, u64 cx, vec::Kept& wait, V* sort) {
+FORCE_INLINE V FK::check_type(u32 row, const V* top, u64 cx, V* sort) {
   const u64 before = left_out;
   const V x = value(row, top, cx);
-  const V s = ensure_sort(type_valued(row, top, cx, x, left_out == before, wait));
+  const V s = ensure_sort(type_valued(row, top, cx, x, left_out == before));
   if (sort) *sort = s;
   return x;
 }
@@ -474,7 +476,6 @@ NOINLINE V FK::type_twice(u32 lam, const V* top, u64 cx, V T) {
 template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
   const V whole = CHK ? shown : 0;
   if (CHK) shown = 0;
-  vec::Kept wait;
   V* const save = fsp;
   // The rows of the arguments, last first.
   u32 small[ARGS_INLINE];
@@ -502,7 +503,7 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
   // behind them: those that the value of the function has itself.
   DCHECK(!whole || (tag(whole) == V_APP && nargs(whole) >= n));
   const V* const vals = whole && tag(whole) == V_APP && nargs(whole) >= n ? rest(whole) : nullptr;
-  V T = type_row<CHK>(fn, top, cx, wait);
+  V T = type_row<CHK>(fn, top, cx);
   // For f : A → A → B and the very same lambda in both positions, one
   // check suffices. Require the same domain row and no loose variables
   // in either A or B, so the two binders cannot change their meaning.
@@ -533,7 +534,7 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
         row_t = b.b;
       } while (!cod && i && row_tag(row_t) == want);
       if (cod) T = cod;       // the same for every argument
-      else T = lam ? type_row<false>(row_t, t, tcx, wait) : eval(row_t, t, tcx);
+      else T = lam ? type_row<false>(row_t, t, tcx) : eval(row_t, t, tcx);
     } else {
       if (V cod = at(T).cod) {
         T = cod;
@@ -592,17 +593,15 @@ template <> NOINLINE V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, 
 // domain of the function type that is asked for. D is known to be a type. If
 // the row's value is the same and shows all of the row, the row is one too.
 V FK::check_dom(u32 row, const V* top, u64 cx, V D) {
-  vec::Kept wait;
   const u64 before = left_out;
   const V A = value(row, top, cx);
   if (A == D && left_out == before) return A;
-  ensure_sort(type_valued(row, top, cx, A, left_out == before, wait));
+  ensure_sort(type_valued(row, top, cx, A, left_out == before));
   if (!def_eq(A, D)) fast_fail("function type mismatch");
   return A;
 }
 
 template <bool CHK> V FK::type_lam(u32 row, const V* top, u64 cx) {
-  vec::Kept wait;
   const V p = mk_closure(V_PILAM, row, top, cx);
   if (!CHK || at(p).done) return p;
   FK_CHECK_STACK();
@@ -615,7 +614,7 @@ template <bool CHK> V FK::type_lam(u32 row, const V* top, u64 cx) {
   do {
     const Row& b = G.nodes[row];
     V x = PH;
-    if (reads0(b.b)) x = open_local(check_type(b.a, t, cx, wait));
+    if (reads0(b.b)) x = open_local(check_type(b.a, t, cx));
     else ensure_sort(typed<true>(b.a, t, cx));
     *--t = x;
     cx += CELL;
@@ -631,7 +630,6 @@ template <bool CHK> V FK::type_lam(u32 row, const V* top, u64 cx) {
 }
 
 template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
-  vec::Kept wait;
   FK_CHECK_STACK();
   V* const save = fsp;
   const u32 open0 = open_ty.n, base = stk.n;
@@ -645,7 +643,7 @@ template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
     const Row& b = G.nodes[row];
     V x = PH, s;
     if (CHK && reads0(b.b)) {
-      const V A = check_type(b.a, t, cx, wait, &s);
+      const V A = check_type(b.a, t, cx, &s);
       stk.push(at(s).a);
       x = open_local(A);
     } else {
@@ -677,9 +675,8 @@ template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
 }
 
 void FK::check_let(u32 row, const V* top, u64 cx) {
-  vec::Kept wait;
   const Row& n = G.nodes[row];
-  const V D = check_type(n.a, top, cx, wait);
+  const V D = check_type(n.a, top, cx);
   if (row_tag(n.b) == T_LAM) {
     check_fun(n.b, top, cx, D);
     return;

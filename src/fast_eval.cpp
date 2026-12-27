@@ -171,9 +171,9 @@ NOINLINE void FK::more_room(Tier& T, u32 units) {
   T.lim = to;
 }
 
-// Two words after the first are copied whether there are so many or not: the
-// next record overwrites them.
-FORCE_INLINE V FK::add_value(Tier& T, u32 w, u64 first, const u32* p, u32 k) {
+// Four words are copied whether there are so many or not: the next record
+// overwrites them.
+FORCE_INLINE V FK::add_value(Tier& T, u32 w, const u64* q, u32 k) {
   if (UNLIKELY(T.n + 8 + k > T.lim)) more_room(T, 8 + k);
   const V id = T.n;
   T.n = id + 3 + k;
@@ -181,24 +181,20 @@ FORCE_INLINE V FK::add_value(Tier& T, u32 w, u64 first, const u32* p, u32 k) {
   r[0] = w;
   r[1] = 0;
   r[2] = 0;
-  r[3] = first;
-  if (k > 1) {
-    r[4] = load64(p);
-    r[5] = load64(p + 2);
-    for (u32 i = 3; i < k; i++) r[3 + i] = load64(p + 2 * i - 2);
-  }
+  vec::copy_words(r + 3, q);
+  for (u32 i = vec::AT_ONCE; UNLIKELY(i < k); i++) r[3 + i] = q[i];
   T.made++;
   return id;
 }
 
 // The tag is made of the hash's bits 5 to 12, the place in a block of those
 // from bit 13 on, and the lowest five go with the value.
-FORCE_INLINE V FK::find_near(const NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k) const {
+FORCE_INLINE V FK::find_near(const NearLine& L, u32 h, u32 w, const u64* q, u32 k) const {
   const u32 hbits = h << ID_BITS;
   const u64 used = ((u64)1 << (L.n & 15u) * vec::STEP) - 1;
   for (u64 m = vec::which(L.tag, (u8)(h >> 5)) & used; m; m &= m - 1) {
     const u32 s = L.id[(u32)__builtin_ctzll(m) / vec::STEP];
-    if (((s ^ hbits) >> ID_BITS) == 0 && is_value(s & ID_MASK, w, first, p, k)) return s & ID_MASK;
+    if (((s ^ hbits) >> ID_BITS) == 0 && is_value(s & ID_MASK, w, q, k)) return s & ID_MASK;
   }
   return 0;
 }
@@ -211,31 +207,31 @@ static FORCE_INLINE NearLine& block_line(Tier& T, u32 n, u32 h) {
   return T.blocks[(n >> 9) + (h >> 13 & ((1u << (n >> 4 & 31u)) - 1))];
 }
 
-FORCE_INLINE V FK::intern_here(u32 w, u64 first, const u32* p, u32 k, V newest) {
+FORCE_INLINE V FK::intern_here(u32 w, const u64* q, u32 k, V newest) {
   Tier& T = tier[newest >= OPEN];
-  const u32 h = vec::hash_words(w, first, p, k);
-  if (UNLIKELY(newest <= PH)) return intern_far(T, h, w, first, p, k);
+  const u32 h = vec::hash_words(w, q, k);
+  if (UNLIKELY(newest <= PH)) return intern_far(T, h, w, q, k);
   NearLine& L = near_lines[newest >> LINE_SHIFT];
-  if (const V id = find_near(L, h, w, first, p, k)) return id;
-  if (UNLIKELY(L.n >= NearLine::PLACES)) return intern_block(T, L, h, w, first, p, k);
-  const V id = add_value(T, w, first, p, k);
+  if (const V id = find_near(L, h, w, q, k)) return id;
+  if (UNLIKELY(L.n >= NearLine::PLACES)) return intern_block(T, L, h, w, q, k);
+  const V id = add_value(T, w, q, k);
   put_near(L, h, id);
   return id;
 }
-V FK::intern(u32 w, u64 first, const u32* p, u32 k, V newest) { return intern_here(w, first, p, k, newest); }
+V FK::intern(u32 w, const u64* q, u32 k, V newest) { return intern_here(w, q, k, newest); }
 // The line L is full, and does not have the value.
-NOINLINE V FK::intern_block(Tier& T, NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k) {
+NOINLINE V FK::intern_block(Tier& T, NearLine& L, u32 h, u32 w, const u64* q, u32 k) {
   for (;;) {
     if (LIKELY(L.n >> 4)) {
       NearLine& B = block_line(T, L.n, h);
-      if (const V id = find_near(B, h, w, first, p, k)) return id;
+      if (const V id = find_near(B, h, w, q, k)) return id;
       if (LIKELY(B.n < NearLine::PLACES)) {
-        const V id = add_value(T, w, first, p, k);
+        const V id = add_value(T, w, q, k);
         put_near(B, h, id);
         return id;
       }
     }
-    if (!larger_block(T, L)) return intern_far(T, h, w, first, p, k);
+    if (!larger_block(T, L)) return intern_far(T, h, w, q, k);
   }
 }
 // A block for L, or one of four times as many lines in place of the one it
@@ -259,16 +255,16 @@ NOINLINE bool FK::larger_block(Tier& T, NearLine& L) {
   return true;
 }
 
-NOINLINE V FK::intern_far(Tier& T, u32 h, u32 w, u64 first, const u32* p, u32 k) {
+NOINLINE V FK::intern_far(Tier& T, u32 h, u32 w, const u64* q, u32 k) {
   const u32 hbits = h << ID_BITS;
   u32 i = h >> T.shift;
   for (;;) {
     const u32 s = T.tab[i];
     if (!s) break;
-    if (((s ^ hbits) >> ID_BITS) == 0 && is_value(s & ID_MASK, w, first, p, k)) return s & ID_MASK;
+    if (((s ^ hbits) >> ID_BITS) == 0 && is_value(s & ID_MASK, w, q, k)) return s & ID_MASK;
     i = (i + 1) & T.mask;
   }
-  return put_far(T, i, hbits, add_value(T, w, first, p, k));
+  return put_far(T, i, hbits, add_value(T, w, q, k));
 }
 V FK::put_far(Tier& T, u32 i, u32 hbits, V id) {
   T.tab[i] = id | hbits;
@@ -302,11 +298,18 @@ static u32 native_op(u32 name) {
 // A constant carries its declaration, and what it may do in its first word:
 // both follow from the name and the levels. So it is found by these, and the
 // declaration is looked at only for a new one.
-static FORCE_INLINE u32 const_hash(u64 name_list) { return vec::hash_words(V_CONST, name_list, nullptr, 1); }
+static FORCE_INLINE u32 const_hash(u64 name_list) {
+  const u64 q[vec::AT_ONCE] = {name_list};
+  return vec::hash_words(V_CONST, q, 1);
+}
 u32 FK::hash_of(V v) {
   const Val& n = at(v);
-  const u64 first = load64(&n.a);
-  return (n.w & 15u) == V_CONST ? const_hash(first) : vec::hash_words(n.w, first, &n.a + 2, words(v));
+  if ((n.w & 15u) == V_CONST) return const_hash(load64(&n.a));
+  const u32 k = words(v);
+  if (k >= vec::AT_ONCE) return vec::hash_words(n.w, (const u64*)&n.a, k);
+  u64 q[vec::AT_ONCE] = {};
+  memcpy(q, &n.a, 8 * (size_t)k);
+  return vec::hash_words(n.w, q, k);
 }
 V FK::mk_const_miss(u32 name, u32 list) {
   Tier& T = tier[0];
@@ -333,9 +336,8 @@ V FK::mk_const_miss(u32 name, u32 list) {
   const u64 ci = d ? const_info(d) : CI_KNOWN | CI_NATIVE;
   if (UNLIKELY(ci & CI_NATIVE) && list == 0)
     if (u32 op = native_op(name)) f |= VF_NAT | op << VSUB_SHIFT;
-  u32 p[2 + SPARE];
-  memcpy(p, &ci, 8);
-  const V v = put_far(T, i, hbits, add_value(T, V_CONST | f, first, p, 2));
+  const u64 q[vec::AT_ONCE] = {first, ci};
+  const V v = put_far(T, i, hbits, add_value(T, V_CONST | f, q, 2));
   if (d) at(v).decl = (u32)(d - G.decls) + 1;
   const_place(under(name, list)) = ConstSlot{under(name, list), v, 0};
   return v;
@@ -370,31 +372,32 @@ NOINLINE V FK::mk_app_value(V h, const V* as, u32 n) {
   if (LIKELY(total == n && n <= APP_INLINE)) {
     // Two arguments to a word, the first with the head.
     u64 q[(APP_INLINE + SPARE) / 2 + 1];
-    const u64 first = two(h, as[0]);
+    q[1] = q[2] = q[3] = 0;
+    q[0] = two(h, as[0]);
     const u32 full = (n - 1) / 2;
-    for (u32 j = 0; j < full; j++) q[j] = load64(as + 2 * j + 1);
-    if (!(n & 1)) q[full] = as[n - 1];
+    for (u32 j = 0; j < full; j++) q[1 + j] = load64(as + 2 * j + 1);
+    if (!(n & 1)) q[1 + full] = as[n - 1];
     V newest = h;
     for (u32 j = 0; j < n; j++) newest = as[j] > newest ? as[j] : newest;
-    return intern(word, first, (const u32*)q, (n + 2) / 2, newest);
+    return intern(word, q, (n + 2) / 2, newest);
   }
   alignas(8) u32 small[APP_INLINE + 2 + SPARE];
   u32* p = small;
   V* const save = fsp;
   if (UNLIKELY(total > APP_INLINE)) {
     if (total > VSUB_MAX) fast_fail("too many arguments");
-    need_cells(total + 3 + SPARE);
-    fsp -= total + 3 + SPARE;
+    need_cells(total + 3 + 2 * SPARE);
+    fsp -= total + 3 + 2 * SPARE;
     p = (u32*)(((uintptr_t)fsp + 7) & ~(uintptr_t)7);
   }
   u32 k = 0;
   p[k++] = h;
   for (u32 i = 0; i < n; i++) p[k++] = as[i];
   for (u32 i = 0; i < hn; i++) p[k++] = hs[i];
-  p[k] = 0;
+  memset(p + k, 0, 8 * vec::AT_ONCE);
   V newest = 0;
   for (u32 i = 0; i < k; i++) newest = p[i] > newest ? p[i] : newest;
-  V r = intern(word, load64(p), p + 2, (k + 1) / 2, newest);
+  V r = intern(word, (const u64*)p, (k + 1) / 2, newest);
   fsp = save;
   return r;
 }
@@ -418,22 +421,23 @@ V FK::mk_closure(u32 t, u32 row, const V* top, u64 cx) {
     small[0] = first_copy(row);
     u32 k = 1;
     V newest = 0;
-    if (LIKELY(m != 0)) k += vec::collect(m, top, small + 1, &newest);
+    if (LIKELY(m != 0)) k += vec::collect(m, top, small + 1, &newest);   // and zeros behind
+    else memset(small + 1, 0, 8 * vec::AT_ONCE);
     small[k] = 0;
-    return intern(head_word, two(small[0], small[1]), small + 2, (k + 1) / 2, newest);
+    return intern(head_word, (const u64*)small, (k + 1) / 2, newest);
   }
   const u32* far = far_reads(row);
-  need_cells((u64)far[0] + 68 + SPARE);
+  need_cells((u64)far[0] + 68 + 2 * SPARE);
   V* const save = fsp;
-  fsp -= far[0] + 68 + SPARE;
+  fsp -= far[0] + 68 + 2 * SPARE;
   u32* p = (u32*)(((uintptr_t)fsp + 7) & ~(uintptr_t)7);
   p[0] = row;   // rows that read this far have no copies
   u32 k = 1 + vec::collect(m & ~(1ull << 63), top, p + 1);
   for (u32 i = 1; i <= far[0]; i++) p[k++] = top[far[i]];
-  p[k] = 0;
+  memset(p + k, 0, 8 * vec::AT_ONCE);
   V newest = 0;
   for (u32 i = 1; i < k; i++) newest = p[i] > newest ? p[i] : newest;
-  V r = intern(head_word, load64(p), p + 2, (k + 1) / 2, newest);
+  V r = intern(head_word, (const u64*)p, (k + 1) / 2, newest);
   fsp = save;
   return r;
 }
@@ -816,6 +820,7 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
   // Two to a word, as the record has them: the head, which is found last, with
   // the last argument, then the others from the back.
   u64 q[(APP_INLINE + SPARE) / 2 + 1];
+  q[1] = q[2] = q[3] = 0;
   u64 half = 0;
   u32 n = 0, fn;
   V newest = 0;
@@ -844,7 +849,7 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
   if (UNLIKELY(tag(h) == V_APP || tag(h) == V_LAM)) return mk_app(h, (const V*)q + 1, n);
   q[0] |= h;
   newest = h > newest ? h : newest;
-  return intern_here(V_APP | (at(h).w & VF_HEAD) | n << VSUB_SHIFT, q[0], (const u32*)(q + 1), (n + 2) / 2, newest);
+  return intern_here(V_APP | (at(h).w & VF_HEAD) | n << VSUB_SHIFT, q, (n + 2) / 2, newest);
 }
 
 #ifdef PLU_DEBUG

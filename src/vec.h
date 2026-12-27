@@ -105,7 +105,7 @@ FORCE_INLINE void collect8(const u32* src, u32 m, u32* dst) {
 }
 
 // The words of src that m selects go to dst, in order; their number is
-// returned. Up to eight words after them are overwritten.
+// returned. After them come zeros up to a multiple of eight words, at the least.
 FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst) {
 #if VEC_AVX2 || VEC_NEON
   if (!m) return 0;
@@ -123,6 +123,7 @@ FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst) {
 #else
   u32 k = 0;
   for (; m; m &= m - 1) dst[k++] = src[__builtin_ctzll(m)];
+  memset(dst + k, 0, (8 - k % 8) * 4);
   return k;
 #endif
 }
@@ -185,25 +186,46 @@ FORCE_INLINE u32 spread(u64 m, const u32* src, u32* dst) {
   return k;
 }
 
-// A hash of w and k words of 8 bytes: `first`, then those at p.
-FORCE_INLINE u32 hash_words(u32 w, u64 first, const u32* p, u32 k) {
+// The content of a record is k words of 8 bytes at q. Four can always be read
+// there, and what is not of the record is zero. Few records have more than four
+// words, but how many a record has cannot be foretold: so for up to four no
+// branch depends on it.
+static const u32 AT_ONCE = 4;
+FORCE_INLINE u32 hash_words(u32 w, const u64* q, u32 k) {
+#if VEC_AVX2 || VEC_NEON
 #if VEC_AVX2
-  u64 h = _mm_crc32_u64(w, first);
-  if (k > 1) h = _mm_crc32_u64(h, load64(p));   // nearly always two or three words in all
-  if (k > 2) h = _mm_crc32_u64(h, load64(p + 2));
-  for (u32 i = 3; UNLIKELY(i < k); i++) h = _mm_crc32_u64(h, load64(p + 2 * i - 2));
-  return (u32)h * 0x9E3779B1u;
-#elif VEC_NEON
-  u32 h = __crc32cd(w, first);
-  if (k > 1) h = __crc32cd(h, load64(p));
-  if (k > 2) h = __crc32cd(h, load64(p + 2));
-  for (u32 i = 3; UNLIKELY(i < k); i++) h = __crc32cd(h, load64(p + 2 * i - 2));
-  return h * 0x9E3779B1u;
+#define VEC_CRC(h, x) _mm_crc32_u64(h, x)
 #else
-  u64 h = mum(first ^ 0x243F6A8885A308D3ull, (k > 1 ? load64(p) : 0) ^ ((u64)w << 32) ^ 0x13198A2E03707344ull);
-  for (u32 i = 1; i + 1 < k; i += 2)
-    h = mum(load64(p + 2 * i) ^ h, (i + 2 < k ? load64(p + 2 * i + 2) : 0) ^ 0xA4093822299F31D0ull);
+#define VEC_CRC(h, x) (u64)__crc32cd((u32)(h), x)
+#endif
+  u64 a = VEC_CRC(VEC_CRC((u64)w, q[0]), q[1]);
+  const u64 b = VEC_CRC(VEC_CRC((u64)0x243F6A88u, q[2]), q[3]);
+  for (u32 i = AT_ONCE; UNLIKELY(i < k); i++) a = VEC_CRC(a, q[i]);
+#undef VEC_CRC
+  return (u32)((a * 0x9E3779B97F4A7C15ull + b * 0xC2B2AE3D27D4EB4Full) >> 32);
+#else
+  u64 h = mum(q[0] ^ 0x243F6A8885A308D3ull, q[1] ^ ((u64)w << 32) ^ 0x13198A2E03707344ull);
+  h = mum(q[2] ^ h, q[3] ^ 0xA4093822299F31D0ull);
+  for (u32 i = AT_ONCE; i < k; i++) h = mum(q[i] ^ h, 0xA4093822299F31D0ull);
   return (u32)(h >> 32);
+#endif
+}
+// Are the k <= 4 words at r those at q? What is behind r's may be anything.
+FORCE_INLINE bool same_words(const void* r, const u64* q, u32 k) {
+#if VEC_AVX2
+  const __m256i e = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i*)r), _mm256_loadu_si256((const __m256i*)q));
+  return _bzhi_u32(~(u32)_mm256_movemask_epi8(e), 8 * k) == 0;
+#else
+  u64 d = load64(r) ^ q[0];
+  for (u32 i = 1; i < AT_ONCE; i++) d |= (load64((const char*)r + 8 * i) & (u64)((i64)((u64)i - k) >> 63)) ^ q[i];
+  return d == 0;
+#endif
+}
+FORCE_INLINE void copy_words(void* to, const u64* q) {
+#if VEC_AVX2
+  _mm256_storeu_si256((__m256i*)to, _mm256_loadu_si256((const __m256i*)q));
+#else
+  memcpy(to, q, 8 * AT_ONCE);
 #endif
 }
 

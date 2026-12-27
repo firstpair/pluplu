@@ -378,29 +378,29 @@ struct FK {
   }
 
   // The value with the first word w whose record goes on with k words of 8
-  // bytes: `first`, then those at p, behind which SPARE cells can be read.
+  // bytes at q (see vec::AT_ONCE: four can be read, and there are zeros behind).
   // `newest` is the greatest id among the values that it is made of, or 0:
   // open values have greater ids than closed ones.
-  V intern(u32 w, u64 first, const u32* p, u32 k, V newest);
-  V intern_here(u32 w, u64 first, const u32* p, u32 k, V newest);
-  V intern_far(Tier& T, u32 h, u32 w, u64 first, const u32* p, u32 k);
-  V intern_block(Tier& T, NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k);
-  V find_near(const NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k) const;
+  V intern(u32 w, const u64* q, u32 k, V newest);
+  V intern_here(u32 w, const u64* q, u32 k, V newest);
+  V intern_far(Tier& T, u32 h, u32 w, const u64* q, u32 k);
+  V intern_block(Tier& T, NearLine& L, u32 h, u32 w, const u64* q, u32 k);
+  V find_near(const NearLine& L, u32 h, u32 w, const u64* q, u32 k) const;
   static void put_near(NearLine& L, u32 h, V id);
   bool larger_block(Tier& T, NearLine& L);
   V put_far(Tier& T, u32 place, u32 hbits, V id);
   u32 hash_of(V v);
   static FORCE_INLINE u64 two(u32 a, u32 b) { return (u64)b << 32 | a; }
-  V intern1(u32 w, u32 a, u32 b, V newest) { return intern(w, two(a, b), nullptr, 1, newest); }
-  V add_value(Tier& T, u32 w, u64 first, const u32* p, u32 k);
-  FORCE_INLINE bool is_value(V id, u32 w, u64 first, const u32* p, u32 k) const {
+  V intern1(u32 w, u32 a, u32 b, V newest) {
+    const u64 q[vec::AT_ONCE] = {two(a, b)};
+    return intern(w, q, 1, newest);
+  }
+  V add_value(Tier& T, u32 w, const u64* q, u32 k);
+  FORCE_INLINE bool is_value(V id, u32 w, const u64* q, u32 k) const {
     const char* r = mem + (size_t)id * 8;
-    if (load32(r) != w || load64(r + 24) != first) return false;
-    if (k > 1 && load64(r + 32) != load64(p)) return false;   // rarely more than these two
-    if (k > 2 && load64(r + 40) != load64(p + 2)) return false;
-    for (u32 j = 3; UNLIKELY(j < k); j++)
-      if (load64(r + 24 + 8 * (size_t)j) != load64(p + 2 * j - 2)) return false;
-    return true;
+    if (load32(r) != w) return false;
+    if (UNLIKELY(k > vec::AT_ONCE)) return memcmp(r + 24, q, 8 * (size_t)k) == 0;
+    return vec::same_words(r + 24, q, k);
   }
   u32 words(V v);
   void more_room(Tier& T, u32 units);
@@ -558,6 +558,11 @@ struct FK {
   // not. So the short ways must not be in one.
   NOINLINE V eval_const_miss(u32 row, u32 sub);
   FORCE_INLINE Shut& shut_place(u64 key) const { return shut[spot(key, drop.shut)]; }
+  // A value with PART, from one of the caches.
+  FORCE_INLINE V known(u32 val) {
+    if (UNLIKELY(val & PART)) left_out++;
+    return val & ID_MASK;
+  }
   // The place, made this key's own.
   FORCE_INLINE Shut& shut_take(u32 row, u32 sub) const {
     const u64 key = under(row, sub);
@@ -570,8 +575,7 @@ struct FK {
     const Shut& s = shut_place(key);
     if (LIKELY(s.key == key && s.val)) {
       count_hit();
-      left_out += s.val >> 31;
-      return s.val & ID_MASK;
+      return known(s.val);
     }
     return eval_closed_miss(row, sub);
   }
@@ -756,9 +760,9 @@ struct FK {
   // all of the row; for type_app alone, which takes it at once.
   V shown = 0;
   // Check a row whose value x is known: the type. all: x shows all of the row.
-  V type_valued(u32 row, const V* top, u64 cx, V x, bool all, vec::Kept& wait);
+  V type_valued(u32 row, const V* top, u64 cx, V x, bool all);
   // Check that a row is a type, and give its value and its sort.
-  V check_type(u32 row, const V* top, u64 cx, vec::Kept& wait, V* sort = nullptr);
+  V check_type(u32 row, const V* top, u64 cx, V* sort = nullptr);
   NOINLINE V check_dom(u32 row, const V* top, u64 cx, V D);
   NOINLINE void check_let(u32 row, const V* top, u64 cx);
   bool simple_step(u32 row);
@@ -861,8 +865,7 @@ FORCE_INLINE V FK::cached_value(u32 row, const V* top, u64 cx) {
   if (LIKELY(vec::is_key(e->key, key))) {
     if (LIKELY(e->val != 0)) {
       count_hit();
-      left_out += e->val >> 31;
-      return e->val & ID_MASK;
+      return known(e->val);
     }
   } else {
     vec::put_key(e->key, key);

@@ -673,18 +673,24 @@ struct Worker {
   // ---- ids ----------------------------------------------------------------
   u32 cap(int kind) const { return kind == 0 ? G.name_cap : kind == 1 ? G.level_cap : G.node_cap; }
 
+  // The file is too short for so many. But of rows there may be more than there
+  // is room for here.
+  [[noreturn]] NOINLINE void beyond(int kind) {
+    if (kind == 2 && G.node_cap == ROWS_MAX) decline("too many expressions");
+    bad();
+  }
   FORCE_INLINE void ref(int kind, u64 id) {
     if (LIKELY(id < ck->next[kind])) return;
     ref_slow(kind, id);
   }
   NOINLINE void ref_slow(int kind, u64 id) {
     if (ck->known[kind]) bad();
-    if (id >= cap(kind)) bad();
+    if (id >= cap(kind)) beyond(kind);
     if (id + 1 > ck->pend[kind]) ck->pend[kind] = (u32)(id + 1);
   }
   FORCE_INLINE void define(int kind, u64 id) {
     if (LIKELY(ck->known[kind] && id == ck->next[kind])) {
-      if (UNLIKELY(id >= cap(kind))) bad();
+      if (UNLIKELY(id >= cap(kind))) beyond(kind);
       ck->next[kind] = (u32)id + 1;
       return;
     }
@@ -692,7 +698,8 @@ struct Worker {
   }
   NOINLINE void define_slow(int kind, u64 id) {
     if (ck->known[kind]) bad();
-    if (id >= cap(kind) || ck->pend[kind] > id) bad();
+    if (id >= cap(kind)) beyond(kind);
+    if (ck->pend[kind] > id) bad();
     ck->known[kind] = true;
     ck->first[kind] = (u32)id;
     ck->next[kind] = (u32)id + 1;
@@ -3377,7 +3384,8 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
 
   // Capacities follow from the shortest possible row of each kind.
   u64 ncap = R.size / 30 + 160, lcap = R.size / 18 + 16, ecap = R.size / 17 + 16;
-  if (ncap >= 0x3FFFFFFFull || ecap >= ROWS_MAX || lcap >= 0x7FFFFFFFull) decline("export too large");
+  if (ncap >= 0x3FFFFFFFull || lcap >= 0x7FFFFFFFull) decline("export too large");
+  if (ecap > ROWS_MAX) ecap = ROWS_MAX;
   G.name_cap = (u32)ncap;
   G.level_cap = (u32)lcap;
   G.node_cap = (u32)ecap;
