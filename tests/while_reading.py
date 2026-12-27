@@ -15,7 +15,8 @@ at. FILE: exports that have to be accepted either way, and those of less than
 the expected verdicts are compared with Lean's.
 
 Run it with the checking build (-DPLU_DEBUG) as well: that one can hold threads
-up where it matters, and notices when a row is used that is not complete.
+up where it matters, and notices when a row is used that is not complete, or
+written twice.
 """
 import json
 import os

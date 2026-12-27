@@ -661,6 +661,7 @@ struct Chunk {
   u32 next[3] = {0, 0, 0};    // ids below this are defined, once known
   u32 pend[3] = {0, 0, 0};    // 1 + largest id referenced before the chunk defined any
   std::atomic<u32> from[3] = {0, 0, 0};   // 1 + first, before anything is written there
+  std::atomic<u32> upto{0};   // where the rows end that its thread has claimed; exact once it is parsed
   Vec<Decl> decls;
   Vec<Task> tasks;
   Vec<u64> lets;              // (expression id << 32) | binder name, for each let
@@ -739,8 +740,11 @@ struct Between {
 };
 #endif
 
+struct Reader;
+
 struct Worker {
   Arena arena{(size_t)1 << 20};   // strings, big literals, lists: lives as long as the store
+  Reader* reader = nullptr;
   Vec<u8> buf;
   Vec<u8> sbuf;                   // decoded string
   Vec<u32> list;                  // scratch number list
@@ -765,22 +769,49 @@ struct Worker {
   }
   FORCE_INLINE void define(int kind, u64 id) {
     if (LIKELY(ck->known[kind] && id == ck->next[kind])) {
-      if (UNLIKELY(id >= cap(kind))) bad();
+      if (UNLIKELY(id >= (kind == 2 ? claimed : cap(kind)))) more(kind, id);
       ck->next[kind] = (u32)id + 1;
       return;
     }
     define_slow(kind, id);
   }
+  NOINLINE void more(int kind, u64 id) {
+    if (id >= cap(kind)) bad();
+    claim((u32)id);
+    if (id >= claimed) bad();   // it is another chunk's
+  }
   NOINLINE void define_slow(int kind, u64 id) {
     if (ck->known[kind]) bad();
     if (id >= cap(kind) || ck->pend[kind] > id) bad();
-    ck->from[kind].store((u32)id + 1);
-    if (id < g_fitted[kind].load()) bad();
     ck->known[kind] = true;
-    ck->first[kind] = (u32)id;
+    ck->first[kind] = ck->next[kind] = (u32)id;
+    if (kind == 2) {
+      unfinished = (u32)id;
+      more(kind, id);
+    } else {
+      ck->from[kind].store((u32)id + 1);
+      if (id < g_fitted[kind].load()) bad();
+    }
     ck->next[kind] = (u32)id + 1;
-    if (kind == 2) unfinished = (u32)id;
   }
+
+  // Every row is written by one thread, whatever the file says: others look at it
+  // while they read, and follow what it says. So a thread claims a few hundred
+  // rows before it writes them. Two chunks of a file that is in order never claim
+  // the same, but for this: a claim may reach beyond the chunk's last row. Then
+  // the next chunk's thread waits for a moment until that is settled.
+  //
+  // Who begins says so (`from`, and then `starts`) and then looks at the claims
+  // of the others. Who claims more says so (`upto`) and then looks if somebody
+  // has begun. So of two that want the same row at least one notices.
+  //
+  // Names and levels need no claim: until the chunk is fitted, nobody looks at
+  // more of them than a level's flags.
+  u32 claimed = 0;      // the end of what this thread has claimed; 0: nothing yet
+  u32 others_from = 0;  // where the first claim after this one's begins, as far as it knows
+  u32 seen = 0;         // how many had begun then
+  NOINLINE void claim(u32 row);
+  u32 look_around(u32 row, bool begins);
 
   const u32* keep_list(const u32* v, size_t n) {
     u32* p = (u32*)arena.alloc((n + 1) * 4);
@@ -822,6 +853,7 @@ struct Worker {
   FORCE_INLINE void put(u64 ie, u32 w, u32 a, u32 b, u32 c) {
     define(2, ie);
     Row& n = G.nodes[ie];
+    DCHECK(!get_field(n.w) && !get_field(n.a) && !get_field(n.b));   // nobody has written it
     put_field(n.a, a);
     put_field(n.b, b);
     put_field(n.c, c);
@@ -2358,7 +2390,7 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
   static const u32 START = 14;     // {"app":{"arg":
   static const u32 LONGEST = 64;   // no such line is longer
   if (!EQ16(q, "{\"app\":{\"arg\":") || !ck->known[2]) return 0;
-  const u32 start = ck->next[2], room = cap(2) < Between::ID_MAX ? cap(2) : Between::ID_MAX;
+  const u32 start = ck->next[2], room = claimed < Between::ID_MAX ? claimed : Between::ID_MAX;
   if (start >= room) return 0;
   if ((size_t)(limit - q) < most * LONGEST) most = 1;
   const u32 stop = most < room - start ? start + most : room;
@@ -2381,6 +2413,7 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
     u32 a, b;
     vec::numbers(line, x + f + 4, how, &b, &a);
     if (UNLIKELY(a >= id || b >= id)) break;
+    DCHECK(!get_field(r->w) && !get_field(r->a) && !get_field(r->b));
     put_field(r->a, a);
     put_field(r->b, b);
     put_field(r->w, (u32)T_APP);
@@ -2415,7 +2448,7 @@ FORCE_INLINE bool Worker::binder_line(const u8*& q) {
   const bool lam = (head & 0xFFFFFFFFFFFFull) == lit_val_now<'{', '"', 'i', 'e', '"', ':'>;
   if (!lam && head != lit_val_now<'{', '"', 'f', 'o', 'r', 'a', 'l', 'l'>) return false;
   const u32 id = ck->next[2];
-  if (!ck->known[2] || id >= cap(2) || id >= Between::ID_MAX) return false;
+  if (!ck->known[2] || id >= claimed || id >= Between::ID_MAX) return false;
   between.go_to(id);
   const u8* x;
   if (lam) {
@@ -2453,6 +2486,7 @@ FORCE_INLINE bool Worker::binder_line(const u8*& q) {
   if (UNLIKELY(a >= id || b >= id || name >= ck->next[0])) return false;
   const Rows nodes = G.nodes;
   Row& r = nodes[id];
+  DCHECK(!get_field(r.w) && !get_field(r.a) && !get_field(r.b));
   put_field(r.a, a);
   put_field(r.b, b);
   put_field(r.c, name | (u32)info.info << 30);
@@ -2469,7 +2503,7 @@ FORCE_INLINE bool Worker::binder_line(const u8*& q) {
 u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
   static const u32 START = 14;   // {"app":{"arg":
   if (!EQ16(q, "{\"app\":{\"arg\":") || !ck->known[2]) return 0;
-  const u32 first = ck->next[2], room = cap(2) < Between::ID_MAX ? cap(2) : Between::ID_MAX;
+  const u32 first = ck->next[2], room = claimed < Between::ID_MAX ? claimed : Between::ID_MAX;
   if (first >= room) return 0;
   const u32 stop = most < room - first ? first + most : room;
   between.go_to(first);
@@ -2492,6 +2526,7 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
     vec::two_numbers(x + m, m, y, n, &b, &a);
     if (UNLIKELY(a >= t.id || b >= t.id)) break;
     Row& r = G.nodes[t.id];   // all 0 until now
+    DCHECK(!get_field(r.w) && !get_field(r.a) && !get_field(r.b));
     put_field(r.a, a);
     put_field(r.b, b);
     put_field(r.w, (u32)T_APP);
@@ -2522,6 +2557,7 @@ void Worker::parse(const u8* begin, const u8* limit, bool first_chunk) {
     lines++;
   }
   while (q < limit) {
+    if (UNLIKELY(claimed - ck->next[2] < BATCH) && claimed < others_from) claim(ck->next[2]);
     for (u32 k = 0; k < BATCH && q < limit; k++) {
 #if VEC_TEXT
       if (LIKELY(!g_general_only)) {
@@ -2862,6 +2898,15 @@ void settle_row(u32 root, Vec<u32>& stack) {
 namespace {
 
 static const size_t CHUNK = getenv("PLU_CHUNK") ? strtoull(getenv("PLU_CHUNK"), nullptr, 10) : (size_t)2 << 20;
+// How many rows a thread claims at a time (see Worker::claim): a small part of
+// what a chunk has, also of the tiny ones that tests are made of.
+static u32 claim_step() {
+#ifdef PLU_DEBUG
+  static const char* const n = getenv("PLU_CLAIM");   // testing
+  if (n) return (u32)atoi(n);
+#endif
+  return CHUNK >= (size_t)2 << 20 ? 256 : CHUNK >= 16384 ? (u32)(CHUNK / 8192) : 1;
+}
 // The text comes in pieces small enough to stay in the processor's own cache
 // together with the rows that are made of them.
 static const size_t PIECE = getenv("PLU_PIECE") ? strtoull(getenv("PLU_PIECE"), nullptr, 10) : (size_t)128 << 10;
@@ -3072,7 +3117,8 @@ struct Reader {
   u32 run[3] = {1, 1, 0};             // ids defined by the chunks fitted
   const char* misfit = nullptr;
   std::atomic<u64> nlate{0};
-  std::atomic<u64> begun{0};          // 1 + the last chunk that a thread is at, if records are checked meanwhile
+  std::atomic<u64> begun{0};          // 1 + the last chunk that a thread is at
+  std::atomic<u32> starts{0};         // how many chunks have claimed their first rows
 
   void fit() {
     while (nfit.load() < nchunks && parsed[nfit.load()].load()) {
@@ -3319,7 +3365,6 @@ struct Reader {
         while ((u64)rows.next.load(std::memory_order_relaxed) * Pieces::STEP <
                    (ci + 8) * (rows_there / nchunks + 1) * sizeof(Row) &&
                rows.make_one()) {}
-        for (u64 n = begun.load(); n <= ci && !begun.compare_exchange_weak(n, ci + 1);) {}
         parse_chunk(w, ci, &feed.slot(ci));
         feed.give_back(ci);
       } else if (nplaced.load() == nchunks) {
@@ -3348,16 +3393,19 @@ struct Reader {
   void parse_chunk(Worker& w, u64 ci, const Feed::Slot* held) {
     stall_chunk(ci);
     Chunk& ck = chunks[ci];
+    for (u64 n = begun.load(); n <= ci && !begun.compare_exchange_weak(n, ci + 1);) {}
     struct Done {   // however the chunk is left
       Reader& r;
       u64 ci;
       ~Done() {
         if (r.failed.load()) return;
+        r.chunks[ci].upto.store(r.chunks[ci].next[2]);
         r.parsed[ci].store(PARSED);
         r.fit();
       }
     } done{*this, ci};
     w.ck = &ck;
+    w.claimed = w.others_from = 0;
     if (ci == 0) {
       ck.known[0] = ck.known[1] = ck.known[2] = true;
       ck.first[0] = ck.next[0] = 1;
@@ -3435,6 +3483,61 @@ struct Reader {
   }
 };
 
+// Claims rows from `row` on, the next to be written, if there are any before the
+// next chunk's.
+NOINLINE void Worker::claim(u32 row) {
+  Reader& R = *reader;
+  const u32 most = cap(2) - row, step = claim_step();
+  u32 end = row + (most < step ? most : step);
+  const bool begins = !claimed;
+  if (begins) {
+    ck->upto.store(end);
+    ck->from[2].store(row + 1);
+    R.starts.fetch_add(1);
+    stall();
+  }
+  for (bool first = begins;; first = false) {
+    const u32 now = R.starts.load();
+    if (first || now != seen) others_from = look_around(row, first);
+    seen = now;
+    if (end > others_from) end = others_from;
+    ck->upto.store(end);
+    stall();
+    if (R.starts.load() == now) break;
+  }
+  claimed = end;
+}
+// Where the next chunk begins after this one's rows. The numbers of a file only
+// grow, and so do the first ones of its chunks.
+u32 Worker::look_around(u32 row, bool begins) {
+  Reader& R = *reader;
+  const u32 first = ck->first[2];
+  u32 next = cap(2);
+  u64 i = R.nfit.load();
+  if (begins && first < g_fitted[2].load()) bad();
+  for (; i < R.begun.load(); i++) {
+    const Chunk& other = R.chunks[i];
+    const u32 from = other.from[2].load();
+    if (&other == ck || !from) continue;
+    const u32 at = from - 1;
+    if (at == first || (at > first) != (&other > ck)) bad();
+    if (at > first) {
+      if (at < row) bad();
+      if (at < next) next = at;
+      continue;
+    }
+    // One that began after this one has seen where this one begins.
+    if (!begins) continue;
+    for (u32 looks = 1;; looks++) {
+      const bool parsed = R.parsed[i].load() != 0;
+      if (other.upto.load() <= first) break;
+      if (parsed || R.failed.load()) bad();
+      if (looks % 64 == 0) sched_yield();
+    }
+  }
+  return next;
+}
+
 }  // namespace
 
 int read_export(const char* path, int threads, bool verbose, const Meanwhile* meanwhile) {
@@ -3473,7 +3576,10 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
 
   R.nchunks = (R.size + CHUNK - 1) / CHUNK;
   if ((u64)threads > R.nchunks) threads = R.nchunks ? (int)R.nchunks : 1;
-  for (int t = 0; t < threads; t++) R.workers.push_back(new Worker());
+  for (int t = 0; t < threads; t++) {
+    R.workers.push_back(new Worker());
+    R.workers[(size_t)t]->reader = &R;
+  }
   R.chunks = new Chunk[R.nchunks ? R.nchunks : 1];
   R.parsed = new std::atomic<u8>[R.nchunks ? R.nchunks : 1]();
 
