@@ -1,14 +1,15 @@
 // Words by the eight: collecting the values that a mask selects, spreading them
-// again, and comparing and hashing what was collected. With AVX2 and AES on
-// x86-64, with NEON on arm64 where the compiler has its header, and in plain
-// C++ elsewhere. All three give the same results but for the hash.
+// again, and comparing and hashing what was collected. With AVX2 on x86-64, with
+// NEON and AES on arm64 where the compiler has its header, and in plain C++
+// elsewhere. All three give the same results but for the hash.
 //
 // Who passes values to be collected or spread sees to it that eight words more
 // than there are may be read.
 #pragma once
 #include "base.h"
 
-#if defined(__AVX2__) && defined(__AES__) && defined(__SSE4_2__)
+// No AES on x86-64: compilers that build for Haswell do not take it for granted.
+#if defined(__AVX2__) && defined(__SSE4_2__)
 #define VEC_AVX2 1
 #include <immintrin.h>
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_AES) && defined(__ARM_FEATURE_CRC32)
@@ -214,13 +215,18 @@ FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
   for (u32 i = k; i < 12; i++) b[i] = 0;
   return Key{_mm256_load_si256((const __m256i*)b), second(_mm_load_si128((const __m128i*)(b + 8)), x, y)};
 }
+// Each word of the first half times the word below it, and the sum of these.
+// Values and rows have fewer than 32 bits, so that with the constants no factor
+// is 0, which would hide the other.
 FORCE_INLINE u32 hash(const Key& k) {
-  __m128i h = _mm_xor_si128(_mm256_castsi256_si128(k.lo), _mm256_extracti128_si256(k.hi, 1));
-  h = _mm_aesenc_si128(h, _mm256_extracti128_si256(k.lo, 1));
-  h = _mm_aesenc_si128(h, _mm256_castsi256_si128(k.hi));
-  h = _mm_aesenc_si128(h, h);
-  h = _mm_aesenc_si128(h, h);
-  return (u32)_mm_cvtsi128_si32(h);
+  const __m256i a = _mm256_xor_si256(k.lo, _mm256_setr_epi32((int)0x9E3779B1, (int)0xC2B2AE3D, (int)0xD6E8FEB9, (int)0x85EBCA77,
+                                                             (int)0xFF51AFD7, (int)0xC4CEB9FE, (int)0xA0761D65, (int)0xE7037ED1));
+  const __m256i b = _mm256_xor_si256(k.hi, _mm256_setr_epi32((int)0x8EBC6AF1, (int)0x9E6C63D1, (int)0xD1B54A33, (int)0xEB44ACCB,
+                                                             (int)0xB5297A4D, (int)0x94D049BB, (int)0xBF58476D, (int)0xDB4F0B91));
+  const __m256i s = _mm256_add_epi64(_mm256_mul_epu32(a, b), _mm256_mul_epu32(_mm256_srli_epi64(a, 32), _mm256_srli_epi64(b, 32)));
+  const __m128i t = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+  const u64 h = (u64)_mm_cvtsi128_si64(_mm_add_epi64(t, _mm_unpackhi_epi64(t, t)));
+  return (u32)((h * 0x9E3779B97F4A7C15ull) >> 32);
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   const __m256i a = _mm256_xor_si256(_mm256_load_si256((const __m256i*)e), k.lo);
