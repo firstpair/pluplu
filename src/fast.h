@@ -293,6 +293,9 @@ struct FK {
   // ---- scratch
   Vec<u32> stk;               // used as a stack
   V wkv[WKI_COUNT];           // constants without levels, made once a session
+  u32 hidden_at = 0;          // the declarations of a block that are not there yet (check_block)
+  u32 hidden_n = 0;
+  u32 tasks_seen = 0;         // the last record looked at, plus one
   u64 steps = 0;              // work done on this declaration
   u64 step_limit = 0;         // give up beyond this
   u64 step_stop = 0;          // where the comparison in progress stops, as far as it is a guess
@@ -319,8 +322,12 @@ struct FK {
     t.units += tier[0].used() + tier[1].used();
     return t;
   }
-  // True: the declaration is accepted. False: not decided here.
+  // True: the declaration is accepted. False: not decided here. Of a type, a
+  // constructor or a recursor only that the type it states is well typed.
   bool check_decl(const Decl* d);
+  // Types what the file states for an inductive block, in three steps: its
+  // types, its constructors, its recursors. Returns how many of them went well.
+  u32 check_block(u32 task);
 
   // ---- values (fast_eval.cpp)
   FORCE_INLINE Val& at(V v) const { return *(Val*)(mem + (size_t)v * 8); }
@@ -566,7 +573,7 @@ struct FK {
   const Decl* find(u32 name) {
     if (name >= G.nnames) return nullptr;
     u32 di = G.decl_of_name[name];
-    if (di == NONE) return nullptr;
+    if (di == NONE || UNLIKELY(di - hidden_at < hidden_n)) return nullptr;
     const Decl* d = &G.decls[di];
     return d->safety == SAFE ? d : nullptr;
   }

@@ -1,5 +1,6 @@
 // The reference kernel's inductive types: Lean 4.38's kernel/inductive.cpp
 // (add_inductive, elim_nested_inductive_fn, add_inductive_fn), step by step.
+#include "order.h"
 #include "ref.h"
 #include "ref_ind.h"
 
@@ -439,7 +440,7 @@ struct Ind {
       K.check_name(D.types[ti].name);
       K.check_name(mk_rec_name(D.types[ti].name));
       K.new_tc();
-      K.check(type, D.lps, D.nlp);
+      if (K.typed < 1 || ti >= D.types.n - nnested) K.check(type, D.lps, D.nlp);
       nindices.push(0);
       u32 i = 0;
       type = whnf(type);
@@ -580,7 +581,7 @@ struct Ind {
         E t = D.ctype[D.types[idx].c0 + j];
         K.check_name(n);
         K.new_tc();
-        K.check(t, D.lps, D.nlp);
+        if (K.typed < 2 || nnested) K.check(t, D.lps, D.nlp);
         u32 i = 0;
         while (S.tag(t) == T_PI) {
           if (i < D.nparams) {
@@ -1020,6 +1021,13 @@ struct Ind {
     }
   }
 
+  // Does the file state this recursor, and is what it states well typed? Then
+  // so is the one made here, or else the comparison rejects the file.
+  bool typed_recursor(u32 name) {
+    const Decl* st = K.typed >= 3 ? stored_decl(name) : nullptr;
+    return st && st->kind == DK_REC && st->task == K.cur_task;
+  }
+
   // The generated recursors are checked again: each type is well typed and
   // each computation rule keeps the type.
   void check_recursors() {
@@ -1031,7 +1039,7 @@ struct Ind {
       u32 rec_name = mk_rec_name(D.types[d_idx].name);
       const Decl* rec_ci = K.get(rec_name);
       K.new_tc();
-      K.check(K.ci_type(rec_ci), rec_ci->lps, rec_ci->nlp);
+      if (nnested || !typed_recursor(rec_name)) K.check(K.ci_type(rec_ci), rec_ci->lps, rec_ci->nlp);
       E rec_pre = mk_app(mk_app(mk_app(S.mk_const(rec_name, rl.d, rl.n), params), Cs), minors);
       IT& it = D.types[d_idx];
       for (u32 j = 0; j < it.nc; j++) {
@@ -1303,11 +1311,11 @@ struct Ind {
     for (u32 i = 0; i < orig_ntypes; i++) {
       const Decl* ind_info = new_env.find(orig_names[i]);
       const u32* ctors = ind_info->ext + 1 + ind_info->ext[0];
-      for (u32 c = 0; c < ctors[0]; c++) K.check(K.get(ctors[1 + c])->type, D.lps, D.nlp);
+      for (u32 c = 0; c < ctors[0] && K.typed < 2; c++) K.check(K.get(ctors[1 + c])->type, D.lps, D.nlp);
     }
     for (u32 i = 0; i < new_rec_names.n; i++) {
       const Decl* rec_info = K.get(new_rec_names[i]);
-      K.check(rec_info->type, rec_info->lps, rec_info->nlp);
+      if (!typed_recursor(new_rec_names[i])) K.check(rec_info->type, rec_info->lps, rec_info->nlp);
       const u32* rules = rec_info->ext + 1 + rec_info->ext[0];
       for (u32 r = 0; r < rules[0]; r++) K.check(rules[1 + 3 * r + 2], rec_info->lps, rec_info->nlp);
     }

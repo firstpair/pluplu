@@ -214,6 +214,11 @@ struct RK {
   bool cur_is_block = false;     // the record is an inductive block: `hidden` says what is not visible
   u32 cur_block = NONE;          // ... and this is the declaration of its first type
   GenMap hidden;                 // names of export records the kernel is defining right now
+  // What is known to be well typed already, as the file states it: 1: the types
+  // of the block; 2: its constructors, too; 3: and its recursors
+  // (FK::check_block). Only what is compared with the file in the end, or taken
+  // from it, may go by this.
+  u32 typed = 0;
   Overlay* env = nullptr;        // constants made by the kernel, looked up first
   Overlay ov_main;
   bool quot_init = false;
@@ -328,8 +333,8 @@ struct RK {
  public:
   // ---- declarations (ref_decl.cpp, ref_ind.cpp)
   // Checks every declaration of one record of the export. Throws KernelError
-  // when one is not accepted.
-  void check_task(u32 task);
+  // when one is not accepted. For `typed` see the field.
+  void check_task(u32 task, u32 typed = 0);
   void check_constant_val(const Decl* d);
   void check_plain(const Decl* d);
   void check_induct_record(u32 task, const Decl* T);

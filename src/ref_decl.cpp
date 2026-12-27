@@ -343,8 +343,9 @@ void RK::unknown_constant(u32 name) {
 
 // ---------------------------------------------------------------------------
 
-void RK::check_task(u32 task) {
+void RK::check_task(u32 task, u32 typed_steps) {
   const Task& t = G.tasks[task];
+  typed = typed_steps;
   if (t.kind == TK_DECL) {
     const Decl* d = &G.decls[t.first];
     if (d->safety != SAFE) return;   // unsafe and partial constants are not replayed

@@ -28,6 +28,7 @@ static bool g_quot_init = false;
 static size_t g_stack_bytes = 0;
 static u32 g_only_task = NONE;
 static bool g_fast = true;
+static bool g_ordered = false;    // every record comes after what it names
 
 [[noreturn]] static void reject_now(const Decl* d, const char* msg) {
   if (g_verbose) {
@@ -57,8 +58,10 @@ struct WorkerState {
   WhyCount why[64];
   u32 nwhy = 0;
   u64 gave_up_ns = 0, retry_ns = 0;
-  // -v: records only the reference kernel may check
+  // -v: records only the reference kernel may check, and of them the blocks
+  // whose types the fast kernel saw to
   u64 ref_only_n = 0, ref_only_ns = 0;
+  u64 typed_n = 0, typed_ns = 0;
 };
 
 static u64 cpu_ns() {
@@ -87,6 +90,11 @@ static bool fast_may_check(const WorkerState& W, u32 t) {
   return d.safety == SAFE && d.kind <= DK_OPAQUE;
 }
 
+// How much of an inductive block the fast kernel finds well typed.
+static u32 fast_typed(WorkerState& W, u32 t) {
+  return W.F && g_ordered && G.tasks[t].kind == TK_INDUCT ? W.F->check_block(t) : 0;
+}
+
 static void run_task(WorkerState& W, u32 t) {
   RK& K = *W.K;
   K.failed_decl = nullptr;
@@ -94,12 +102,13 @@ static void run_task(WorkerState& W, u32 t) {
     bool fast = fast_may_check(W, t);
     if (LIKELY(!g_verbose)) {
       if (fast && W.F->check_decl(&G.decls[G.tasks[t].first])) return;
-      K.check_task(t);
+      K.check_task(t, fast_typed(W, t));
       return;
     }
     const Task& T = G.tasks[t];
     u64 t0 = cpu_ns();
     bool done = fast && W.F->check_decl(&G.decls[T.first]);
+    const u32 typed = fast_typed(W, t);
     u64 t1 = cpu_ns();
     if (fast && !done) {
       const char* why = W.F->why ? W.F->why : "?";
@@ -111,13 +120,15 @@ static void run_task(WorkerState& W, u32 t) {
         free(n);
       }
     }
-    if (!done) K.check_task(t);
+    if (!done) K.check_task(t, typed);
     u64 t2 = cpu_ns();
     if (fast) {
       if (!done) W.retry_ns += t2 - t1;
     } else {
       W.ref_only_n++;
       W.ref_only_ns += t2 - t1;
+      W.typed_n += typed == 3;
+      W.typed_ns += t1 - t0;
     }
     u32 k = T.kind == TK_INDUCT ? 7 : G.decls[T.first].kind;
     W.kind_ns[k] += t2 - t0;
@@ -154,10 +165,10 @@ struct BothRow {
 };
 static BothRow* g_rows = nullptr;
 
-static u8 ref_answer(RK& K, u32 t, const char** msg) {
+static u8 ref_answer(RK& K, u32 t, const char** msg, u32 typed = 0) {
   K.failed_decl = nullptr;
   try {
-    K.check_task(t);
+    K.check_task(t, typed);
     return R_ACCEPT;
   } catch (KernelError& e) {
     *msg = e.msg;
@@ -165,6 +176,16 @@ static u8 ref_answer(RK& K, u32 t, const char** msg) {
   } catch (Declined&) {
     return R_DECLINE;
   }
+}
+
+// The fast kernel's answer, if the record is for it to try. A block is accepted
+// if the reference kernel accepts it relying on the types found by the fast one.
+static u8 fast_answer(WorkerState& W, u32 t) {
+  if (fast_may_check(W, t)) return W.F->check_decl(&G.decls[G.tasks[t].first]) ? R_ACCEPT : R_GAVE_UP;
+  const u32 typed = fast_typed(W, t);
+  const char* msg;
+  if (!typed) return R_NONE;
+  return ref_answer(*W.K, t, &msg, typed) == R_ACCEPT ? R_ACCEPT : R_GAVE_UP;
 }
 
 static void run_both(WorkerState& W, u32 t) {
@@ -180,7 +201,7 @@ static void run_both(WorkerState& W, u32 t) {
       return;
     }
   }
-  if (fast_may_check(W, t)) R.fast.store(W.F->check_decl(&G.decls[G.tasks[t].first]) ? R_ACCEPT : R_GAVE_UP);
+  R.fast.store(fast_answer(W, t));
   R.ref.store(ref_answer(*W.K, t, &R.msg));
 }
 
@@ -225,7 +246,7 @@ static void* fresh_thread(void* p) {
   g_decline_throws = true;
   WorkerState W;
   new_kernels(W);
-  f.fast = W.F->check_decl(&G.decls[G.tasks[f.task].first]) ? R_ACCEPT : R_GAVE_UP;
+  f.fast = fast_answer(W, f.task);
   f.ref = ref_answer(*W.K, f.task, &f.msg);
   g_decline_throws = false;
   return nullptr;
@@ -349,14 +370,17 @@ static void print_totals(WorkerState* ws, int n) {
     sum.retry_ns += W.retry_ns;
     sum.ref_only_n += W.ref_only_n;
     sum.ref_only_ns += W.ref_only_ns;
+    sum.typed_n += W.typed_n;
+    sum.typed_ns += W.typed_ns;
     if (W.F) f.add(W.F->totals());
   }
   fprintf(stderr, "cpu by kind:");
   for (int k = 0; k < 8; k++)
     if (kind_n[k]) fprintf(stderr, " %s %.2fs/%llu", kn[k], (double)kind_ns[k] * 1e-9, (unsigned long long)kind_n[k]);
   fprintf(stderr, "\n");
-  fprintf(stderr, "reference kernel only: %llu records, %.2fs\n", (unsigned long long)sum.ref_only_n,
-          (double)sum.ref_only_ns * 1e-9);
+  fprintf(stderr, "reference kernel only: %llu records, %.2fs; before, the fast kernel typed %llu blocks in %.2fs\n",
+          (unsigned long long)sum.ref_only_n, (double)sum.ref_only_ns * 1e-9, (unsigned long long)sum.typed_n,
+          (double)sum.typed_ns * 1e-9);
   if (g_fast) {
     fprintf(stderr, "fast kernel: %llu accepted, %llu given up after %.2fs (then %.2fs in the reference kernel)\n",
             (unsigned long long)f.accepted, (unsigned long long)f.fallbacks, (double)sum.gave_up_ns * 1e-9,
@@ -437,7 +461,7 @@ int check_export(const CheckOptions& opt) {
   // Could the declarations be replayed one after the other? Settled first:
   // definitions that unfold into each other would keep a kernel busy for ever.
   double t0 = now_seconds();
-  bool ordered = file_order_is_replayable(threads);
+  const bool ordered = g_ordered = file_order_is_replayable(threads);
   double t1 = now_seconds();
   bool searched = false;
   if (!ordered || getenv("PLU_SEARCH")) {

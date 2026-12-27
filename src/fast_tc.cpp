@@ -1505,6 +1505,7 @@ bool FK::def_eq_core(V t, V s) {
 
 bool FK::check_decl(const Decl* d) {
   st.decls++;
+  if (d->task >= tasks_seen) tasks_seen = d->task + 1;
   if (tier[0].used() > closed_limit || LP.n > (1u << 22) || subs.n > (1u << 20)) reset_session();
   else if (tier[1].used() > open_limit) reset_open();
   steps = 0;
@@ -1529,7 +1530,7 @@ bool FK::check_decl(const Decl* d) {
     u64 cx = mk_sub(d->lps, d->nlp, mk_levels(canon.d, d->nlp));
     V s = ensure_sort(type_row<true>(d->type, fsp, cx));
     if (d->kind == DK_THM && !L.normalizes_to_zero(at(s).a)) fast_fail("theorem type is not a proposition");
-    if (d->kind != DK_AXIOM) {
+    if (d->kind != DK_AXIOM && d->kind <= DK_OPAQUE) {
       need_closed(d->value);
       // The value's binders go with the type's. Where both are the same row
       // it has just been checked, and one frame serves both.
@@ -1565,4 +1566,46 @@ bool FK::check_decl(const Decl* d) {
   // The reference kernel is next: do not hold much memory while it works.
   if ((u64)tier[0].used() + tier[1].used() > 4 * (u64)closed_limit) reset_session();
   return false;
+}
+
+static bool well_known(u32 name) {
+  static const u32 known[] = {
+#define X(id, s) WK.id,
+      WK_NAMES(X)
+#undef X
+  };
+  for (u32 k : known)
+    if (k == name) return true;
+  return false;
+}
+
+// A type of the block sees nothing of it, a constructor sees the types, and a
+// recursor sees types and constructors: `find` does not find the others. Nor
+// may an older value know of them. In a file whose order is good nothing that
+// comes before the block names it, and a worker takes the records in order: so
+// this session has not met the block, unless the kernel makes such constants
+// itself. Those blocks are for the reference kernel.
+//
+// While its constructors are checked, Lean takes a type for an axiom. Here too
+// nothing can be made of its being inductive: that takes a constructor or the
+// recursor.
+u32 FK::check_block(u32 task) {
+  const Task& T = G.tasks[task];
+  const u32 n[3] = {T.ntypes, T.nctors, T.nrecs};
+  u32 at = T.first, left = n[0] + n[1] + n[2], done = 0;
+  if (task < tasks_seen) return 0;
+  for (u32 i = 0; i < left; i++)
+    if (G.decls[at + i].safety != SAFE || well_known(G.decls[at + i].name)) return 0;
+  bool ok = true;
+  while (ok && done < 3) {
+    hidden_at = at;
+    hidden_n = left;
+    for (u32 i = 0; i < n[done] && ok; i++) ok = check_decl(&G.decls[at + i]);
+    at += n[done];
+    left -= n[done];
+    done += ok;
+  }
+  hidden_n = 0;
+  if (!ok) reset_session();   // a value may say that one of the block is unknown
+  return done;
 }

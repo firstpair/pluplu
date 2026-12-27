@@ -2,7 +2,10 @@
 """Mutation fuzzing of the fast kernel against the reference kernel.
 
 Each mutant is a seed export with one line changed: another argument, another
-variable, another universe, another field. The checker runs with PLU_BOTH=1,
+variable, another universe, another field. Some have a line changed that was
+written for an inductive block, and the block no longer states its recursors:
+otherwise the comparison with those would find nearly every fault, and hide
+whether typing the constructors does. The checker runs with PLU_BOTH=1,
 so every declaration goes to both kernels; the fast kernel accepting what the
 reference kernel rejects ends the run with exit code 3. Those mutants, and any
 that crash the checker or run past the timeout, are kept in --out.
@@ -24,6 +27,8 @@ def load_seed(path):
         raw.pop()
     exprs = []       # (line index, expression id)
     decls = []       # (line index, expressions defined before)
+    blocks = []      # (line index, first of exprs after the declaration before it, first after it)
+    since = 0
     names_declared = []
     nlevels = 1
     nexprs = 0
@@ -46,13 +51,16 @@ def load_seed(path):
             if kind in obj:
                 decls.append((i, nexprs, nlevels))
                 d = obj[kind]
+                if kind == "inductive" and len(exprs) > since:
+                    blocks.append((i, since, len(exprs)))
+                since = len(exprs)
                 if kind == "inductive":
                     for part in ("types", "ctors", "recs"):
                         for x in d[part]:
                             names_declared.append((i, x["name"]))
                 else:
                     names_declared.append((i, d["name"]))
-    return {"path": path, "raw": raw, "exprs": exprs, "decls": decls, "names": names_declared}
+    return {"path": path, "raw": raw, "exprs": exprs, "decls": decls, "blocks": blocks, "names": names_declared}
 
 
 def dump(obj):
@@ -221,8 +229,24 @@ def mutate_decl(rng, seed, line, nexprs, nlevels):
     return line, dump(obj), "decl line %d (%s): %s" % (line + 1, kind, what)
 
 
+def mutate_block(rng, seed):
+    line, lo, hi = rng.choice(seed["blocks"])
+    m = mutate_expr(rng, seed, *seed["exprs"][rng.randrange(lo, hi)])
+    if not m or m[1] == seed["raw"][m[0]]:
+        return None
+    obj = json.loads(seed["raw"][line])
+    obj["inductive"]["recs"] = []
+    return {m[0]: m[1], line: dump(obj)}, "for the block in line %d: %s" % (line + 1, m[2])
+
+
 def make_mutant(rng, seed):
+    """The lines to change, and what was done."""
     for _ in range(50):
+        if seed["blocks"] and rng.random() < 0.25:
+            m = mutate_block(rng, seed)
+            if m:
+                return m
+            continue
         if seed["decls"] and rng.random() < 0.12:
             line, nexprs, nlevels = rng.choice(seed["decls"])
             m = mutate_decl(rng, seed, line, nexprs, nlevels)
@@ -230,7 +254,7 @@ def make_mutant(rng, seed):
             line, ie = rng.choice(seed["exprs"])
             m = mutate_expr(rng, seed, line, ie)
         if m and m[1] != seed["raw"][m[0]]:
-            return m
+            return {m[0]: m[1]}, m[2]
     return None
 
 
@@ -273,15 +297,10 @@ def main():
                 m = make_mutant(rng, seed)
                 if not m:
                     continue
-                line, new, what = m
+                changes, what = m
                 path = os.path.join(work, "m%d.ndjson" % k)
                 with open(path, "wb") as f:
-                    raw = seed["raw"]
-                    f.write(b"\n".join(raw[:line]))
-                    f.write(b"\n" if line else b"")
-                    f.write(new)
-                    f.write(b"\n")
-                    f.write(b"\n".join(raw[line + 1:]))
+                    f.write(b"\n".join(changes.get(i, ln) for i, ln in enumerate(seed["raw"])))
                     f.write(b"\n")
                 jobs.append((path, seed["path"], what))
             results = list(pool.map(run_one, [(a.bin, j[0], a.timeout, 1) for j in jobs]))
