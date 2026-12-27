@@ -6,7 +6,7 @@
 // zero limb. Zero has n == 0.
 struct BN {
   u32 n;
-  u32 pad;
+  u32 nz;  // if nonzero, d[n..n+nz) gives the positions of all nonzero limbs in order
   u64 d[1];
 };
 
@@ -39,6 +39,9 @@ const BN* bn_gcd(Arena& A, const BN* a, const BN* b);
 const BN* bn_pow(Arena& A, const BN* a, u64 e);
 const BN* bn_shl(Arena& A, const BN* a, u64 k);
 const BN* bn_shr(Arena& A, const BN* a, u64 k);
+// Return a copy with a limb index when this is a large sparse mask.
+const BN* bn_index(Arena& A, const BN* mask);
+const BN* bn_shr_and(Arena& A, const BN* a, u64 k, const BN* mask);
 const BN* bn_and(Arena& A, const BN* a, const BN* b);
 const BN* bn_or(Arena& A, const BN* a, const BN* b);
 const BN* bn_xor(Arena& A, const BN* a, const BN* b);
