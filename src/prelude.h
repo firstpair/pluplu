@@ -41,6 +41,7 @@ struct Prelude {
   bool bytes_data = false;    // format 3.2: the data of a byte array literal
   bool ba_size = false;       // `ByteArray.size` on a literal
   bool ba_get = false;        // `ByteArray.getAsNat!` on a literal
+  u32 list_get = NONE;        // List.get!Internal, once both cons equations hold
   FORCE_INLINE bool op(u32 o) const { return (native >> o) & 1u; }
 };
 extern Prelude P;

@@ -1364,6 +1364,9 @@ bool FK::def_eq_core(V t, V s) {
     if (d && d->kind == DK_CTOR && (info(at(t).a) & CI_DATA)) return def_eq_call(t, s);
   }
 
+  if ((is_const0(t, WK.Bool_true) || is_const0(t, WK.Bool_false)) && closed_bool(s, at(t).a)) return true;
+  if ((is_const0(s, WK.Bool_true) || is_const0(s, WK.Bool_false)) && closed_bool(t, at(s).a)) return true;
+
   // Proofs by reflection: a closed t against Bool.true is evaluated outright.
   if ((!is_open(t) || eager_reduce) && is_const(s, WK.Bool_true)) {
     if (is_const(whnf(t), WK.Bool_true)) return true;
