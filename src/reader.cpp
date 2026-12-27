@@ -1591,26 +1591,37 @@ template <Lit L> FORCE_INLINE bool eq_lit(const u8* p) {
 #define EQ24(p, s) EQ(p, s)
 #define SKIP(s) (p += sizeof(s) - 1)
 
-// A JSON natural number of at most ten digits, no leading zero.
+// The value of eight digits, the first in the lowest byte, each as 0 to 9.
+FORCE_INLINE u32 eight_digits(u64 x) {
+  const u64 one = 0x000000FF000000FFull;
+  x = x * 10 + (x >> 8);   // four pairs, in every second byte
+  return (u32)(((x & one) * 0x000F424000000064ull + ((x >> 16) & one) * 0x0000271000000001ull) >> 32);
+}
+
+// A JSON natural number of at most ten digits, no leading zero. How many digits
+// there are is found without a branch: it cannot be foretold.
 FORCE_INLINE bool fast_num(const u8*& p, u32& out) {
-  const u8* s = p;
+  const u64 x = load64(p) ^ 0x3030303030303030ull;   // a digit becomes its value
+  // The top bit of every byte that is no digit, up to the first of them.
+  const u64 no = ((x + 0x7676767676767676ull) | x) & 0x8080808080808080ull;
+  const u32 bits = (no ? (u32)__builtin_ctzll(no) : 64u) & ~7u;   // eight for each digit
+  if (UNLIKELY(bits == 0)) return false;
+  if (UNLIKELY(!(x & 0xFF)) && bits != 8) return false;
+  const u32 v = eight_digits(x << (64 - bits));
+  p += bits >> 3;
   u32 d = (u32)*p - '0';
-  if (d > 9) return false;
-  u64 v = d;
-  p++;
-  if (d == 0) {
-    if ((u32)*p - '0' <= 9) return false;
-    out = 0;
+  if (LIKELY(d > 9)) {
+    out = v;
     return true;
   }
-  for (;;) {
-    d = (u32)*p - '0';
-    if (d > 9) break;
-    v = v * 10 + d;
-    p++;
+  // A ninth digit, and perhaps a tenth.
+  u64 w = (u64)v * 10 + d;
+  d = (u32)*++p - '0';
+  if (d <= 9) {
+    w = w * 10 + d;
+    if ((u32)*++p - '0' <= 9 || w > 0xFFFFFFFFull) return false;
   }
-  if (p - s > 10 || v > 0xFFFFFFFFull) return false;
-  out = (u32)v;
+  out = (u32)w;
   return true;
 }
 
