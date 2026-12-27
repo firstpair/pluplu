@@ -3099,6 +3099,9 @@ struct Reader {
 
   // ---- a file on a disk (see Feed) ------------------------------------------
   // Is most of it there only, and not in the system's memory?
+#if defined(__APPLE__) && defined(__FTLC__)
+  bool on_disk() const { return false; }   // FTLC has no mincore there
+#else
   bool on_disk() const {
     const u32 LOOKS = 64;
     auto place = [&](u32 i) { return size / LOOKS * i & ~(u64)65535; };
@@ -3134,6 +3137,7 @@ struct Reader {
 #endif
     return there * 2 < LOOKS;
   }
+#endif
 
   bool cold = false;
   bool look_first = false;            // testing: check all that is there, and then parse
