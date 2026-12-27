@@ -15,7 +15,7 @@
   X(ByteArray_size, "ByteArray.size") X(ByteArray_getAsNat, "ByteArray.getAsNat!") \
   X(Array_mk, "Array.mk") X(List_cons, "List.cons") X(List_nil, "List.nil") \
   X(UInt8, "UInt8") X(UInt8_ofNat, "UInt8.ofNat") \
-  X(eagerReduce, "eagerReduce") \
+  X(Decidable_decide, "Decidable.decide") X(eagerReduce, "eagerReduce") \
   X(Quot, "Quot") X(Quot_mk, "Quot.mk") X(Quot_lift, "Quot.lift") X(Quot_ind, "Quot.ind") \
   X(Eq, "Eq") X(Eq_refl, "Eq.refl") \
   X(nested, "_nested") X(dontcare, "dontcare") \

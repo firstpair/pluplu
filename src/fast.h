@@ -236,6 +236,8 @@ struct FK {
   RdSlot* rds = nullptr;
   u32 rd_mask = 0, rd_count = 0;
   Vec<u32> fars;              // [n, the variables from the 63rd on that a row reads, in order]
+  GenMap wide_seen;           // delay storing a wide frame until its row recurs
+  GenMap widths;              // exact loose variable ranges past the reader's mask
   // ---- conversion
   GenMap eq_yes[2];           // pairs found equal: of closed values, with an open one
   GenMap eq_no;               // same-head pairs whose arguments differ: per declaration
@@ -395,7 +397,14 @@ struct FK {
     const u32 m = node_sup(n.w);
     if (LIKELY(!(m & SUP_OVF))) return m;
     if (LIKELY(!(n.hi & HI_MORE))) return (m & (SUP_OVF - 1)) | (u64)n.hi << SUP_BITS;
+    if (!frame_width(row)) return 0;
     return wide_reads(row)->m;
+  }
+  u32 frame_width(u32 row);
+  bool seen_wide(u32 row, bool value) {
+    bool seen;
+    *wide_seen.slot((u64)row * 2 + value, &seen) = 1;
+    return seen;
   }
   // For the type, value or rule of a declaration, which the file does not
   // promise to be closed.
@@ -595,6 +604,7 @@ struct FK {
 
   // ---- conversion (fast_tc.cpp)
   bool def_eq(V a, V b);
+  bool closed_bool(V v, u32 expected);
   bool def_eq_core(V a, V b);
   int quick(V a, V b);
   bool known_eq(V a, V b);
@@ -615,6 +625,7 @@ struct FK {
   template <class F> int guess(u64 key, F&& f);
   bool def_eq_app(V a, V b);
   int proof_irrel(V a, V b);
+  bool same_sum(V nested, V flat);
   int def_eq_offset(V a, V b);
   int lazy_delta(V& a, V& b);
   enum Status { ST_CONTINUE, ST_UNKNOWN, ST_EQUAL, ST_DIFF };
@@ -679,6 +690,9 @@ template <FK::Kind K> NOINLINE V FK::cached_miss(u32 row, const V* top, u64 cx, 
 // row with very many binders may not show that it is closed.
 template <FK::Kind K> NOINLINE V FK::cached_far(u32 row, const V* top, u64 cx) {
   const Row& n = G.nodes[row];
+  // A chain of applications can read successively longer prefixes of
+  // the frame. Copying every prefix into V_RUN costs quadratic space.
+  if ((n.hi & HI_MORE) && !seen_wide(row, K == VALUE)) return miss<K>(row, top, cx);
   const u64 m = reads(row);
   if (UNLIKELY(vec::count(m) - 1 >= KEY_VALUES || m >> 63)) return cached_run<K>(row, top, cx);
   const vec::Key key = vec::far_key(m, top, n.w & F_COPY ? n.rep : row, n.w & F_LPARAM ? (u32)cx : 0);
