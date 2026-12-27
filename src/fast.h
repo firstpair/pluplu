@@ -113,6 +113,8 @@ static const u64 CI_PROOF = 1ull << 56;               // applications are proofs
 static const u64 CI_DATA = 1ull << 57;                // applications are no proofs
 static const u64 CI_PROP = 1ull << 58;                // applications that are types are propositions
 static const u64 CI_TYPE = 1ull << 59;                // applications that are types are no propositions
+static const u64 CI_SELF = 1ull << 60;                // a definition that returns the one argument below the arity
+                                                      // that is not to be skipped
 static const u64 CI_KNOWN = 1ull << 63;
 u64 const_info(const Decl* d);
 // The same of a type as the file wrote it: 1 if it is a proposition, 0 if not, 2 if that does not show.
@@ -304,7 +306,8 @@ struct FK {
   u32 words(V v);
   void grow_tab(Tier& T);
   void clear_tier(Tier& T);
-  V mk_sort(Lv l) { return intern1(V_SORT, l, 0, 0); }
+  // Levels come in Lean's normal form, so that most that are equal are the same.
+  V mk_sort(Lv l) { return intern1(V_SORT, L.normalize(l), 0, 0); }
   V mk_const(u32 name, u32 list);
   V mk_app(V h, const V* as, u32 n);       // as: the arguments, last first
   V mk_app_fwd(V h, const V* as, u32 n);   // first first
@@ -415,9 +418,15 @@ struct FK {
     need_closed(row);
     return eval(row, nullptr, sub);
   }
-  // Is v the value of the row? Finds out without making it.
+  // Does the row stand for the same term as v? As two other rows, each in its
+  // frame? Both go through the rows as the file has them and make nothing. The
+  // file shares parts, and going through them again and again could take for
+  // ever: after `look` rows the answer is "no", which means nothing here.
   bool is_value_of(V v, u32 row, const V* top, u64 cx);
   bool is_closure_of(V v, u32 t, u32 row, const V* top, u64 cx);
+  bool same_term(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb, u32 under);
+  static const u32 LOOK = 256, LOOK_BINDING = 64;
+  u32 look = 0;
   // Pass n arguments, last first, to the functions that a declaration's row is,
   // one inside the other, for as many as there are; *used says how many.
   V eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used);
@@ -479,6 +488,7 @@ struct FK {
   V to_ctor_when_K(const Decl* induct, u32 nparams, V e);
   V to_ctor_when_structure(const Decl* induct, const Decl* rec, V e);
   bool reduce_proj_core(V c, u32 sname, u32 idx, V* out);
+  V read_field(V s, u32 sname, u32 idx);   // a field of what s reduces to, or 0
   // A native function of two numbers with all its arguments?
   bool is_nat_op(V v) const { return (at(v).w & VF_NAT) && nargs(v) == 2; }
   FORCE_INLINE bool reduce_nat(V v, V* out) { return (at(v).w & VF_NAT) && reduce_nat_op(v, out); }
@@ -557,6 +567,7 @@ struct FK {
   // The same function with as many arguments on both sides (its universe
   // levels, or the structure it is projected from, may still differ).
   bool same_call(V a, V b) const;
+  bool same_result(V t, V s) const;
   bool may_reduce(V head) const;           // a call of it may be more than its head and arguments
   bool def_eq_heads(V f, V g);             // of a same_call
   bool def_eq_call(V a, V b);              // equal heads and arguments, for a same_call

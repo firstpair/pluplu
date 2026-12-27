@@ -387,14 +387,14 @@ u32 FK::mk_sub(const u32* pnames, u32 n, u32 list) {
 }
 
 Lv FK::lvl(u32 gid, u32 sub) {
-  if (!G.level_flags[gid]) return L.import(gid);
+  if (!G.level_flags[gid]) return L.normalize(L.import(gid));
   if (sub == 0) fast_fail("universe parameter where none is declared");
   LvSlot& s = lvc[hfin(hstep(sub, gid)) & (LVC_SIZE - 1)];
   if (s.used && s.gid == gid && s.sub == sub) return s.lv;
   Lv l = L.import(gid);
   const Sub S = subs[sub];
   if (L.undef_param(l, S.names, S.n) != NONE) fast_fail("undeclared universe parameter");
-  Lv r = L.instantiate(l, S.names, LP.d + S.list + 1, S.n);
+  Lv r = L.normalize(L.instantiate(l, S.names, LP.d + S.list + 1, S.n));
   s.gid = gid;
   s.sub = sub;
   s.lv = r;
@@ -637,42 +637,75 @@ NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
   return v;
 }
 
+static FORCE_INLINE u32 LP_count(const Node* n) { return const_levels(*n)[0]; }   // of a constant's row
+
 bool FK::is_closure_of(V v, u32 t, u32 row, const V* top, u64 cx) {
-  if (at(v).a != row || at(v).w != closure_word(t, row, cx)) return false;
-  u64 m = reads(row);
-  const V* c = rest(v);
-  if (UNLIKELY(m >> 63)) return v == mk_closure(t, row, top, cx);
-  for (; m; m &= m - 1)
-    if (top[__builtin_ctzll(m)] != *c++) return false;
-  return true;
+  if ((at(v).w & 15u) != (t & 15u)) return false;
+  if (at(v).a == row && at(v).w == closure_word(t, row, cx)) {
+    u64 m = reads(row);
+    const V* c = rest(v);
+    if (UNLIKELY(m >> 63)) return v == mk_closure(t, row, top, cx);
+    for (; m; m &= m - 1)
+      if (top[__builtin_ctzll(m)] != *c++) return false;
+    return true;
+  }
+  // The file may have the same function twice, or with other names.
+  V* const save = fsp;
+  u64 cv;
+  const V* tv = open_frame(v, 0, &cv);
+  const bool r = same_term(at(v).a, tv, cv, row, top, cx, 0);
+  fsp = save;
+  return r;
 }
 
 bool FK::is_value_of(V v, u32 row, const V* top, u64 cx) {
   for (;;) {
+    if (UNLIKELY(look == 0)) return false;
+    look--;
     const Node* n = &G.nodes[row];
     const u32 w = n->w;
     switch (w & 15u) {
       case T_BVAR: return top[n->a] == v;
       case T_APP: {
-        if (w < (1u << SUP_SHIFT)) return eval(row, top, cx) == v;
+        if (w < (1u << SUP_SHIFT) && eval(row, top, cx) == v) return true;
+        // The rows of the arguments, last first, then the head's.
+        u32 ar[APP_INLINE], k = 0, fn = row;
+        do {
+          if (UNLIKELY(k == APP_INLINE)) return eval(row, top, cx) == v;
+          ar[k++] = n->b;
+          fn = n->a;
+          n = &G.nodes[fn];
+        } while ((n->w & 15u) == T_APP);
+        const u32 ht = n->w & 15u;
+        const V f = tag(v) == V_APP ? at(v).a : v;
+        if (ht == T_CONST && !(tag(f) == V_CONST && at(f).a == n->a)) {
+          // Not the same function. The row's may be one like outParam, whose
+          // value is its argument.
+          const Decl* d = find(n->a);
+          const u64 ci = d ? const_info(d) : 0;
+          if (!(ci & CI_SELF) || k != ((ci >> CI_ARITY_SHIFT) & 127u) || LP_count(n) != d->nlp) return false;
+          row = ar[k - 1 - (u32)__builtin_ctzll(~ci)];
+          continue;
+        }
         if (tag(v) != V_APP) return false;
         const V* as = rest(v);
         const u32 na = nargs(v);
-        u32 i = 0;
-        do {
-          if (i == na || !is_value_of(as[i], n->b, top, cx)) return false;
-          i++;
-          row = n->a;
-          n = &G.nodes[row];
-        } while ((n->w & 15u) == T_APP);
-        if (LIKELY(i == na)) {
-          v = at(v).a;
-          continue;
+        const V h = eval(fn, top, cx);
+        u64 skip = 0;
+        if (LIKELY(na == k)) {
+          if (h != f && !known_eq(h, f)) return false;
+          if (ht == T_CONST) skip = skip_args(v);
+        } else {
+          // The head's value may bring arguments of its own.
+          if (tag(h) != V_APP || nargs(h) + k != na || at(h).a != f) return false;
+          if (memcmp(rest(h), as + k, (size_t)(na - k) * 4) != 0) return false;
         }
-        // The head's value brings arguments of its own.
-        const V h = eval(row, top, cx);
-        if (tag(h) != V_APP || nargs(h) != na - i || at(h).a != at(v).a) return false;
-        return memcmp(rest(h), as + i, (size_t)(na - i) * 4) == 0;
+        for (u32 i = 0; i < k; i++) {
+          if (skipped(skip, k, i) || is_value_of(as[i], ar[i], top, cx)) continue;
+          // Not that very term, but perhaps one that has been found equal.
+          if (look == 0 || !known_eq(as[i], eval(ar[i], top, cx))) return false;
+        }
+        return true;
       }
       case T_LAM: return is_closure_of(v, V_LAM | VF_CORE, row, top, cx);
       case T_PI: return is_closure_of(v, V_PI, row, top, cx);
@@ -683,6 +716,71 @@ bool FK::is_value_of(V v, u32 row, const V* top, u64 cx) {
         continue;
       case T_MDATA: row = n->a; continue;
       default: return eval(row, top, cx) == v;
+    }
+  }
+}
+
+// Variables below `under` are bound by binders that both have been taken
+// through; ta and tb point as if they had cells for these too, which nobody
+// may read.
+bool FK::same_term(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb, u32 under) {
+  for (;;) {
+    if (UNLIKELY(look == 0)) return false;
+    look--;
+    const Node* a = &G.nodes[ra];
+    const Node* b = &G.nodes[rb];
+    const u32 x = a->w & 15u, y = b->w & 15u;
+    if (x == T_BVAR || y == T_BVAR) {
+      const bool in_a = x == T_BVAR && a->a < under, in_b = y == T_BVAR && b->a < under;
+      if (in_a || in_b) return in_a && in_b && a->a == b->a;
+      if (x == y) return ta[a->a] == tb[b->a];
+      // A value, against a row that must not mention what is bound in here.
+      const u32 row = x == T_BVAR ? rb : ra;
+      if (under && (under > 62 || (reads(row) & ((1ull << under) - 1)))) return false;
+      return x == T_BVAR ? is_value_of(ta[a->a], rb, tb, cb) : is_value_of(tb[b->a], ra, ta, ca);
+    }
+    if (ra == rb && (!(a->w & F_LPARAM) || (u32)ca == (u32)cb)) {
+      u64 m = reads(ra);
+      if (!(m >> 63) && under < 63) {
+        for (m = m >> under << under; m; m &= m - 1) {
+          const u32 i = (u32)__builtin_ctzll(m);
+          if (ta[i] != tb[i]) return false;
+        }
+        return true;
+      }
+    }
+    if (x == T_MDATA) {
+      ra = a->a;
+      continue;
+    }
+    if (y == T_MDATA) {
+      rb = b->a;
+      continue;
+    }
+    if (x != y) return false;
+    switch (x) {
+      case T_APP:
+        if (!same_term(a->b, ta, ca, b->b, tb, cb, under)) return false;
+        ra = a->a;
+        rb = b->a;
+        continue;
+      case T_LAM: case T_PI:
+        if (!same_term(a->a, ta, ca, b->a, tb, cb, under)) return false;
+        ra = a->b;
+        rb = b->b;
+        ta--;
+        tb--;
+        ca += CELL;
+        cb += CELL;
+        under++;
+        continue;
+      case T_PROJ:
+        if (a->a != b->a || a->b != b->b) return false;
+        ra = a->c;
+        rb = b->c;
+        continue;
+      case T_LET: return false;
+      default: return eval(ra, ta, ca) == eval(rb, tb, cb);   // constants, sorts, literals
     }
   }
 }

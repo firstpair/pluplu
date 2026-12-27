@@ -464,8 +464,10 @@ V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 d
       }
   }
   // Mostly it is that very type, and then the domain need not be made.
+  look = LOOK;
   if (is_value_of(A, dom_row, dtop, dcx)) return x;
   const V D = eval(dom_row, dtop, dcx);
+  if (UNLIKELY(A == D)) return x;
   bool ok;
   if (UNLIKELY(is_eager_reduce(row))) {
     const bool saved = eager_reduce;
@@ -683,6 +685,17 @@ bool FK::same_reads(u32 row, const V* s, u64 scx, const V* t, u64 tcx) {
 // at the same locals.
 bool FK::def_eq_binding(V a, V b) {
   FK_CHECK_STACK();
+  if (tag(a) == tag(b) && tag(a) != V_PILAM) {
+    // Mostly the same term from another place of the file.
+    V* const save = fsp;
+    u64 ca, cb;
+    const V* ta = open_frame(a, 0, &ca);
+    const V* tb = open_frame(b, 0, &cb);
+    look = LOOK_BINDING;
+    const bool same = same_term(at(a).a, ta, ca, at(b).a, tb, cb, 0);
+    fsp = save;
+    if (same) return true;
+  }
   const V da = dom(a), db = dom(b);
   if (da != db && !def_eq(da, db)) return false;
   const u32 open0 = open_ty.n;
@@ -998,16 +1011,16 @@ FK::Status FK::lazy_delta_step(V& t_n, V& s_n) {
     if (try_unfold_proj_app(s_n, &s_new)) {
       s_n = s_new;
     } else {
-      unfold(t_n, &u);
-      t_n = whnf_core(u, true);
+      // s_n is as far as it goes, and nothing on t_n's way there can be equal
+      // to it before t_n has got as far.
+      t_n = whnf(t_n);
     }
   } else if (!d_t && d_s) {
     V t_new;
     if (try_unfold_proj_app(t_n, &t_new)) {
       t_n = t_new;
     } else {
-      unfold(s_n, &u);
-      s_n = whnf_core(u, true);
+      s_n = whnf(s_n);
     }
   } else {
     int c = compare_hints(d_t, d_s);
@@ -1340,12 +1353,22 @@ bool FK::def_eq_unit_like(V t, V s) {
   return def_eq_core(t_type, type_of(s));
 }
 
+// Have the two been seen to become the same?
+bool FK::same_result(V t, V s) const {
+  static_assert(V_CONST == 3 && V_APP == 4 && V_PROJ == 5);
+  const Val& a = at(t);
+  const Val& b = at(s);
+  if ((a.w & 15u) - 3u > 2u || (b.w & 15u) - 3u > 2u) return false;
+  return (a.whnf && a.whnf == b.whnf) || (a.unf && a.unf == b.unf);
+}
+
 bool FK::def_eq_core(V t, V s) {
   FK_CHECK_STACK();
   tick();
   if (spent()) return false;
   int r = quick(t, s);
   if (r != Q_UNDEF) return r == Q_TRUE;
+  if (same_result(t, s)) return true;
 
   const bool same = same_call(t, s);
   if (same && tag(at(t).a) == V_CONST) {
