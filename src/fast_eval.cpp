@@ -339,6 +339,11 @@ static const u32 APP_INLINE = 22;   // arguments that a local array takes
 V FK::mk_app(V h, const V* as, u32 n) {
   if (n == 0) return h;
   if (tag(h) == V_LAM) return apply(h, as, n);
+  return mk_app_value(h, as, n);
+}
+
+// By itself, so that its arrays are not on the stack while a body is evaluated.
+NOINLINE V FK::mk_app_value(V h, const V* as, u32 n) {
   // An application never heads an application: the runs are joined.
   u32 hn = 0;
   const V* hs = nullptr;
@@ -395,13 +400,13 @@ V FK::mk_app_fwd(V h, const V* as, u32 n) {
 V FK::mk_closure(u32 t, u32 row, const V* top, u64 cx) {
   const u32 head_word = closure_word(t, row, cx);
   const u64 m = reads(row);
-  alignas(8) u32 small[64 + 2 * SPARE];
   if (LIKELY(!(m >> 63))) {
+    u32* const small = gathered;
     small[0] = first_copy(row);
-    u32 k = 1 + vec::collect(m, top, small + 1);
-    small[k] = 0;
+    u32 k = 1;
     V newest = 0;
-    for (u32 i = 1; i < k; i++) newest = small[i] > newest ? small[i] : newest;
+    if (LIKELY(m != 0)) k += vec::collect(m, top, small + 1, &newest);
+    small[k] = 0;
     return intern(head_word, two(small[0], small[1]), small + 2, (k + 1) / 2, newest);
   }
   const u32* far = far_reads(row);
@@ -734,10 +739,10 @@ NOINLINE V FK::eval_closed_miss(u32 row, u32 sub) {
   return v;
 }
 
-V FK::eval_open(u32 row, const V* top, u64 cx) {
+V FK::eval_open(u32 row, const V* top, u64 cx, vec::Kept& wait) {
   const u32 t = G.nodes[row].w & 15u;
   if (t == T_LAM || t == T_PI) return mk_closure(t == T_LAM ? V_LAM : V_PI, row, top, cx);
-  return cached<VALUE>(row, top, cx);
+  return cached<VALUE>(row, top, cx, wait);
 }
 
 template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx) { return eval_miss(row, top, cx); }
@@ -745,6 +750,7 @@ template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx) { return eval_m
 static FORCE_INLINE u32 row_tag(u32 row) { return G.nodes[row].w & 15u; }
 
 V FK::eval_miss(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
   FK_CHECK_STACK();
   st.evals++;
   steps++;
@@ -756,18 +762,19 @@ V FK::eval_miss(u32 row, const V* top, u64 cx) {
     case T_LAM: return mk_lam(row, top, cx);
     case T_PI: return mk_closure(V_PI, row, top, cx);
     case T_LET: return eval_let(row, top, cx);
-    case T_PROJ: return mk_proj(n.a, n.b, eval(n.c, top, cx));
+    case T_PROJ: return mk_proj(n.a, n.b, eval(n.c, top, cx, wait));
     case T_NAT:
       if (n.w & F_X) return mk_nat_bn((const BN*)node_ptr(n));
       return mk_nat(node_u64(n));
     case T_STR: return mk_lit(V_STR, (const Str*)node_ptr(n));
     case T_BYTES: return mk_lit(V_BYTES, (const Str*)node_ptr(n));
-    case T_MDATA: return eval(n.a, top, cx);
+    case T_MDATA: return eval(n.a, top, cx, wait);
     default: fast_fail("unexpected row");
   }
 }
 
 FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
   // Two to a word, as the record has them: the head, which is found last, with
   // the last argument, then the others from the back.
   u64 q[(APP_INLINE + SPARE) / 2 + 1];
@@ -776,14 +783,14 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
   V newest = 0;
   const Row* x = &G.nodes[row];
   for (;;) {
-    const V a = eval(x->b, top, cx);
+    const V a = eval(x->b, top, cx, wait);
     q[n >> 1] = half | (u64)a << 32;
     newest = a > newest ? a : newest;
     n++;
     fn = x->a;
     x = &G.nodes[fn];
     if ((x->w & 15u) != T_APP) break;
-    const V b = eval(x->b, top, cx);
+    const V b = eval(x->b, top, cx, wait);
     half = b;
     newest = b > newest ? b : newest;
     n++;
@@ -795,7 +802,7 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
     }
     if (UNLIKELY(n >= APP_INLINE)) return eval_app_long(row, top, cx);
   }
-  const V h = eval(fn, top, cx);
+  const V h = eval(fn, top, cx, wait);
   if (UNLIKELY(tag(h) == V_APP || tag(h) == V_LAM)) return mk_app(h, (const V*)q + 1, n);
   q[0] |= h;
   newest = h > newest ? h : newest;
@@ -821,6 +828,7 @@ template <> NOINLINE V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx,
 }
 
 NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
   u32 n = 0, fn = row;
   while (node_tag(G.nodes[fn].w) == T_APP) {
     n++;
@@ -831,13 +839,14 @@ NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
   V* as = fsp - n;
   fsp = as;
   u32 i = 0;
-  for (u32 r = row; r != fn; r = G.nodes[r].a) as[i++] = eval(G.nodes[r].b, top, cx);
-  V v = mk_app(eval(fn, top, cx), as, n);
+  for (u32 r = row; r != fn; r = G.nodes[r].a) as[i++] = eval(G.nodes[r].b, top, cx, wait);
+  V v = mk_app(eval(fn, top, cx, wait), as, n);
   fsp = save;
   return v;
 }
 
 V FK::eval_let(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
   left_out++;
   u32 depth = 0;
   for (u32 r = row; node_tag(G.nodes[r].w) == T_LET; r = G.nodes[r].c) depth++;
@@ -845,12 +854,12 @@ V FK::eval_let(u32 row, const V* top, u64 cx) {
   V* t = grow_frame(top, cx, depth);
   do {
     const Row& n = G.nodes[row];
-    const V x = reads0(n.c) ? eval(n.b, t, cx) : PH;
+    const V x = reads0(n.c) ? eval(n.b, t, cx, wait) : PH;
     *--t = x;
     cx += CELL;
     row = n.c;
   } while (node_tag(G.nodes[row].w) == T_LET);
-  V v = eval(row, t, cx);
+  V v = eval(row, t, cx, wait);
   fsp = save;
   return v;
 }
@@ -878,6 +887,7 @@ V FK::dom_miss(V b) {
 }
 
 V FK::inst(V b, V x) {
+  vec::Kept wait;
   if (V c = at(b).cod) return c;
   const u32 body = body_row(b);
   const bool r0 = reads0(body);
@@ -886,7 +896,7 @@ V FK::inst(V b, V x) {
   V* t = open_frame(b, 1, &cx);
   *--t = r0 ? x : PH;
   cx += CELL;
-  V r = tag(b) == V_PILAM ? type_row<false>(body, t, cx) : eval(body, t, cx);
+  V r = tag(b) == V_PILAM ? type_row<false>(body, t, cx, wait) : eval(body, t, cx, wait);
   fsp = save;
   if (!r0) at(b).cod = keep(b, r);
   return r;

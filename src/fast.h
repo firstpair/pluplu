@@ -286,6 +286,9 @@ struct FK {
   // ---- scratch
   Vec<u32> stk;               // used as a stack
   V wkv[WKI_COUNT];           // constants without levels, made once a session
+  // Where a closure is put together before it is looked up. Not on the stack:
+  // it would lie there once for every level of a deep recursion.
+  alignas(64) u32 gathered[64 + 2 * SPARE];
   u32 hidden_at = 0;          // the declarations of a block that are not there yet (check_block)
   u32 hidden_n = 0;
   u32 tasks_seen = 0;         // the last record that this session has looked at, plus one
@@ -393,6 +396,7 @@ struct FK {
   }
   V mk_const_miss(u32 name, u32 list);
   V mk_app(V h, const V* as, u32 n);       // as: the arguments, last first, and SPARE cells that may be read
+  V mk_app_value(V h, const V* as, u32 n);
   V mk_app_fwd(V h, const V* as, u32 n);   // first first
   V mk_app1(V h, V a) {
     V as[1 + SPARE];
@@ -505,6 +509,10 @@ struct FK {
   // the count is the same before and after the row's evaluation.
   u64 left_out = 0;
   FORCE_INLINE V eval(u32 row, const V* top, u64 cx) {
+    vec::Kept wait;
+    return eval(row, top, cx, wait);
+  }
+  FORCE_INLINE V eval(u32 row, const V* top, u64 cx, vec::Kept& wait) {
     const Row& n = G.nodes[row];
     const u32 w = n.w;
     if ((w & 15u) == T_BVAR) {
@@ -512,7 +520,7 @@ struct FK {
       return top[n.a];
     }
     if (w < (1u << SUP_SHIFT)) return eval_closed(row, if_flag(w, F_LPARAM, (u32)cx));
-    return eval_open(row, top, cx);
+    return eval_open(row, top, cx, wait);
   }
   FORCE_INLINE Shut& shut_place(u32 row, u32 sub) const {
     return shut[spot((u64)row << 32 | sub, drop.shut)];
@@ -533,7 +541,7 @@ struct FK {
     return eval_closed_miss(row, sub);
   }
   V eval_closed_miss(u32 row, u32 sub);
-  V eval_open(u32 row, const V* top, u64 cx);
+  V eval_open(u32 row, const V* top, u64 cx, vec::Kept& wait);
   V eval_miss(u32 row, const V* top, u64 cx);
   V eval_app(u32 row, const V* top, u64 cx);
   V eval_app_long(u32 row, const V* top, u64 cx);
@@ -548,7 +556,7 @@ struct FK {
   V eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used);
 
   enum Kind { VALUE, TYPE, TYPE_CHECKED };
-  template <Kind K> V cached(u32 row, const V* top, u64 cx);
+  template <Kind K> V cached(u32 row, const V* top, u64 cx, vec::Kept& wait);
   template <Kind K> V cached_miss(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
   template <Kind K> V cached_far(u32 row, const V* top, u64 cx);
   template <Kind K> V cached_run(u32 row, const V* top, u64 cx);
@@ -638,16 +646,20 @@ struct FK {
   // The type of a row at the values of its variables. CHK: check it as well,
   // and all rows it is made of; else it is known to be well typed.
   template <bool CHK> FORCE_INLINE V type_row(u32 row, const V* top, u64 cx) {
+    vec::Kept wait;
+    return type_row<CHK>(row, top, cx, wait);
+  }
+  template <bool CHK> FORCE_INLINE V type_row(u32 row, const V* top, u64 cx, vec::Kept& wait) {
     const Row& n = G.nodes[row];
     if ((n.w & 15u) == T_BVAR) {
       DCHECK(n.a < (cx >> 32) && top[n.a] > PH);
       return type_of(top[n.a]);
     }
     if (n.w < (1u << SUP_SHIFT)) return type_closed<CHK>(row, if_flag(n.w, F_LPARAM, (u32)cx));
-    return type_open<CHK>(row, top, cx);
+    return type_open<CHK>(row, top, cx, wait);
   }
   template <bool CHK> V type_closed(u32 row, u32 sub);
-  template <bool CHK> V type_open(u32 row, const V* top, u64 cx);
+  template <bool CHK> V type_open(u32 row, const V* top, u64 cx, vec::Kept& wait);
   template <bool CHK> V type_miss(u32 row, const V* top, u64 cx);
   template <bool CHK> V type_app(u32 row, const V* top, u64 cx);
   template <bool CHK> V type_lam(u32 row, const V* top, u64 cx);
@@ -742,11 +754,11 @@ template <> V FK::miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx);
 template <> V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
 template <> V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
 extern template V FK::type_closed<false>(u32 row, u32 sub);
-extern template V FK::type_open<false>(u32 row, const V* top, u64 cx);
+extern template V FK::type_open<false>(u32 row, const V* top, u64 cx, vec::Kept& wait);
 
 // What a row that is no function and reads variables is worth in this frame.
 // Most often the cache knows, and that way needs no stack.
-template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
+template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx, vec::Kept& wait) {
   const Row& n = G.nodes[row];
   const u32 m = node_sup(n.w);
   // At least one bit is set, unless the row reads further than its word shows.
@@ -761,7 +773,8 @@ template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
       return had & ID_MASK;
     }
   }
-  return cached_miss<K>(row, top, cx, e, vec::keep(key));
+  vec::keep(key, wait);
+  return cached_miss<K>(row, top, cx, e, wait);
 }
 
 template <FK::Kind K> NOINLINE V FK::cached_miss(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait) {
@@ -792,7 +805,9 @@ template <FK::Kind K> NOINLINE V FK::cached_far(u32 row, const V* top, u64 cx) {
       return had & ID_MASK;
     }
   }
-  return cached_miss<K>(row, top, cx, e, vec::keep(key));
+  vec::Kept wait;
+  vec::keep(key, wait);
+  return cached_miss<K>(row, top, cx, e, wait);
 }
 
 // The same for rows that read more: a record in the store holds what is known.

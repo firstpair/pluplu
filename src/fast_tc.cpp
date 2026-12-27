@@ -147,6 +147,7 @@ V FK::infer_lit(V v) {
 // The type left after the arguments. Through the binders as the file wrote
 // them: only what is left at the end is made a value.
 V FK::type_of_app(V v) {
+  vec::Kept wait;
   const V h = at(v).a;
   u32 i = nargs(v);           // arguments still to come
   const V* as = rest(v);      // last first: the next is as[i - 1]
@@ -179,7 +180,7 @@ V FK::type_of_app(V v) {
       top = t;
       cx += k * CELL;
     }
-    T = lam ? type_row<false>(row, top, cx) : eval(row, top, cx);
+    T = lam ? type_row<false>(row, top, cx, wait) : eval(row, top, cx, wait);
     fsp = save;
   }
   return T;
@@ -322,12 +323,13 @@ template <bool CHK> V FK::type_closed(u32 row, u32 sub) {
 template <> V FK::miss<FK::TYPE>(u32 row, const V* top, u64 cx) { return type_miss<false>(row, top, cx); }
 template <> V FK::miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx) { return type_miss<true>(row, top, cx); }
 
-template <bool CHK> V FK::type_open(u32 row, const V* top, u64 cx) {
+template <bool CHK> V FK::type_open(u32 row, const V* top, u64 cx, vec::Kept& wait) {
   if (row_tag(row) == T_LAM) return type_lam<CHK>(row, top, cx);
-  return cached<CHK ? TYPE_CHECKED : TYPE>(row, top, cx);
+  return cached<CHK ? TYPE_CHECKED : TYPE>(row, top, cx, wait);
 }
 
 template <bool CHK> V FK::type_miss(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
   FK_CHECK_STACK();
   tick();
   if (CHK) st.checks++;
@@ -336,19 +338,19 @@ template <bool CHK> V FK::type_miss(u32 row, const V* top, u64 cx) {
   switch (n.w & 15u) {
     case T_APP: return type_app<CHK>(row, top, cx);
     case T_SORT: return mk_sort(L.succ(lvl(n.a, (u32)cx)));
-    case T_CONST: case T_NAT: case T_STR: case T_BYTES: return type_of(eval(row, top, cx));
+    case T_CONST: case T_NAT: case T_STR: case T_BYTES: return type_of(eval(row, top, cx, wait));
     case T_LAM: return type_lam<CHK>(row, top, cx);
     case T_PI: return type_pi<CHK>(row, top, cx);
     case T_LET: return type_let<CHK>(row, top, cx);
     case T_PROJ:
-      return proj_type(type_row<CHK>(n.c, top, cx), n.a, n.b, [&] { return eval(n.c, top, cx); });
-    case T_MDATA: return type_row<CHK>(n.a, top, cx);
+      return proj_type(type_row<CHK>(n.c, top, cx, wait), n.a, n.b, [&] { return eval(n.c, top, cx, wait); });
+    case T_MDATA: return type_row<CHK>(n.a, top, cx, wait);
     default: fast_fail("unexpected row");
   }
 }
 
 template V FK::type_closed<false>(u32 row, u32 sub);
-template V FK::type_open<false>(u32 row, const V* top, u64 cx);
+template V FK::type_open<false>(u32 row, const V* top, u64 cx, vec::Kept& wait);
 
 static bool is_eager_reduce(u32 row) {
   // eagerReduce applied to its type and value
@@ -362,6 +364,7 @@ static bool is_eager_reduce(u32 row) {
 // Check an argument against its binder's domain. Returns its value, or the
 // placeholder if no later type mentions it.
 FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need) {
+  vec::Kept wait;
   const u32 w = G.nodes[row].w;
   V x = PH, A;
   switch (w & 15u) {
@@ -370,12 +373,12 @@ FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V
       A = type_of(x);
       break;
     case T_LAM:
-      check_fun(row, top, cx, eval(dom_row, dtop, dcx));
-      return need ? eval(row, top, cx) : PH;
+      check_fun(row, top, cx, eval(dom_row, dtop, dcx, wait));
+      return need ? eval(row, top, cx, wait) : PH;
     default:
       if (need) {
         const u64 before = left_out;
-        x = eval(row, top, cx);
+        x = eval(row, top, cx, wait);
         const bool all = left_out == before;
         const u32 ty = at(x).ty;
         if ((ty & TY_CHECKED) && all) {
@@ -383,13 +386,13 @@ FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V
           A = ty & ID_MASK;
           break;
         }
-        A = type_row<true>(row, top, cx);
+        A = type_row<true>(row, top, cx, wait);
         if (all && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
       } else {
-        A = type_row<true>(row, top, cx);
+        A = type_row<true>(row, top, cx, wait);
       }
   }
-  const V D = eval(dom_row, dtop, dcx);
+  const V D = eval(dom_row, dtop, dcx, wait);
   if (LIKELY(A == D)) return x;
   bool ok;
   if (UNLIKELY(is_eager_reduce(row))) {
@@ -407,6 +410,7 @@ FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V
 static const u32 ARGS_INLINE = 24;
 
 template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
   V* const save = fsp;
   // The rows of the arguments, last first.
   u32 small[ARGS_INLINE];
@@ -430,21 +434,21 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
   // a closure. Check its body under a fresh local before substituting.
   if (CHK && n == 1 && row_tag(fn) == T_LAM && (node_sup(G.nodes[fn].w) & SUP_OVF)) {
     const Row& b = G.nodes[fn];
-    ensure_sort(type_row<true>(b.a, top, cx));
+    ensure_sort(type_row<true>(b.a, top, cx, wait));
     const u32 open0 = open_ty.n;
     V* t = grow_frame(top, cx, 1) - 1;
     const bool used = reads0(b.b);
-    *t = used ? open_local(eval(b.a, top, cx)) : PH;
-    V B = type_row<true>(b.b, t, cx + CELL);
+    *t = used ? open_local(eval(b.a, top, cx, wait)) : PH;
+    V B = type_row<true>(b.b, t, cx + CELL, wait);
     close_locals(open0);
     const bool dependent = used && is_open(B);
     *t = check_arg(ar[0], top, cx, b.a, top, cx, dependent);
-    if (dependent) B = type_row<false>(b.b, t, cx + CELL);
+    if (dependent) B = type_row<false>(b.b, t, cx + CELL, wait);
     fsp = save;
     return B;
   }
 
-  V T = type_row<CHK>(fn, top, cx);
+  V T = type_row<CHK>(fn, top, cx, wait);
   // For f : A → A → B and the very same lambda in both positions, one
   // check suffices. Require the same domain row and no loose variables
   // in either A or B, so the two binders cannot change their meaning.
@@ -454,7 +458,7 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
     if (node_tag(second.w) == T_PI && first.a == second.a && closed_row(first.a) && closed_row(second.b)) {
       check_fun(ar[0], top, cx, dom(T));
       fsp = save;
-      return eval(second.b, nullptr, at(T).w >> VSUB_SHIFT);
+      return eval(second.b, nullptr, at(T).w >> VSUB_SHIFT, wait);
     }
   }
   u32 i = n;                  // the next argument is ar[i - 1]
@@ -478,7 +482,7 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
         row_t = b.b;
       } while (!cod && i && row_tag(row_t) == want);
       if (cod) T = cod;       // the same for every argument
-      else T = lam ? type_row<false>(row_t, t, tcx) : eval(row_t, t, tcx);
+      else T = lam ? type_row<false>(row_t, t, tcx, wait) : eval(row_t, t, tcx, wait);
     } else {
       if (V cod = at(T).cod) {
         T = cod;
@@ -501,12 +505,12 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
 #endif
       for (m &= ~(1ull << 63); m; m &= m - 1) {
         const u32 j = (u32)__builtin_ctzll(m);
-        t[j] = eval(ar[i + j], top, cx);
+        t[j] = eval(ar[i + j], top, cx, wait);
       }
       if (UNLIKELY(far && k > 63))
-        for (u32 j = 63; j < k; j++) t[j] = eval(ar[i + j], top, cx);
+        for (u32 j = 63; j < k; j++) t[j] = eval(ar[i + j], top, cx, wait);
       tcx += k * CELL;
-      T = lam ? type_row<false>(row_t, t, tcx) : eval(row_t, t, tcx);
+      T = lam ? type_row<false>(row_t, t, tcx, wait) : eval(row_t, t, tcx, wait);
     }
     fsp = mine;
   }
@@ -535,15 +539,17 @@ template <> NOINLINE V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, 
 // domain of the function type that is asked for. D is known to be a type. If
 // the row's value is the same and shows all of the row, the row is one too.
 V FK::check_dom(u32 row, const V* top, u64 cx, V D) {
+  vec::Kept wait;
   const u64 before = left_out;
-  const V A = eval(row, top, cx);
+  const V A = eval(row, top, cx, wait);
   if (A == D && left_out == before) return A;
-  ensure_sort(type_row<true>(row, top, cx));
+  ensure_sort(type_row<true>(row, top, cx, wait));
   if (!def_eq(A, D)) fast_fail("function type mismatch");
   return A;
 }
 
 template <bool CHK> V FK::type_lam(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
   const V p = mk_closure(V_PILAM, row, top, cx);
   if (!CHK || at(p).done) return p;
   FK_CHECK_STACK();
@@ -555,13 +561,13 @@ template <bool CHK> V FK::type_lam(u32 row, const V* top, u64 cx) {
   V* t = grow_frame(top, cx, depth);
   do {
     const Row& b = G.nodes[row];
-    ensure_sort(type_row<true>(b.a, t, cx));
-    const V x = reads0(b.b) ? open_local(eval(b.a, t, cx)) : PH;
+    ensure_sort(type_row<true>(b.a, t, cx, wait));
+    const V x = reads0(b.b) ? open_local(eval(b.a, t, cx, wait)) : PH;
     *--t = x;
     cx += CELL;
     row = b.b;
   } while (row_tag(row) == T_LAM);
-  const V B = type_row<true>(row, t, cx);
+  const V B = type_row<true>(row, t, cx, wait);
   close_locals(open0);
   fsp = save;
   // Putting an argument in the local's place leaves a closed type as it is.
@@ -571,6 +577,7 @@ template <bool CHK> V FK::type_lam(u32 row, const V* top, u64 cx) {
 }
 
 template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
   FK_CHECK_STACK();
   V* const save = fsp;
   const u32 open0 = open_ty.n, base = stk.n;
@@ -582,13 +589,13 @@ template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
   const u32 row0 = row;
   do {
     const Row& b = G.nodes[row];
-    if (CHK) stk.push(at(ensure_sort(type_row<true>(b.a, t, cx))).a);
-    const V x = reads0(b.b) ? open_local(eval(b.a, t, cx)) : PH;
+    if (CHK) stk.push(at(ensure_sort(type_row<true>(b.a, t, cx, wait))).a);
+    const V x = reads0(b.b) ? open_local(eval(b.a, t, cx, wait)) : PH;
     *--t = x;
     cx += CELL;
     row = b.b;
   } while (row_tag(row) == T_PI);
-  Lv l = at(ensure_sort(type_row<CHK>(row, t, cx))).a;
+  Lv l = at(ensure_sort(type_row<CHK>(row, t, cx, wait))).a;
   if (CHK) {
     while (stk.n > base) l = L.mk_imax(stk.pop(), l);
   } else if (l != L.zero) {
@@ -600,7 +607,7 @@ template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
     }
     for (u32 k = depth; k-- > 0;) {
       const u32 d = stk.pop();
-      l = L.mk_imax(at(ensure_sort(type_row<false>(d, t0_ - k, cx0 + k * CELL))).a, l);
+      l = L.mk_imax(at(ensure_sort(type_row<false>(d, t0_ - k, cx0 + k * CELL, wait))).a, l);
     }
   }
   close_locals(open0);
@@ -609,18 +616,20 @@ template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
 }
 
 void FK::check_let(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
   const Row& n = G.nodes[row];
-  ensure_sort(type_row<true>(n.a, top, cx));
-  const V D = eval(n.a, top, cx);
+  ensure_sort(type_row<true>(n.a, top, cx, wait));
+  const V D = eval(n.a, top, cx, wait);
   if (row_tag(n.b) == T_LAM) {
     check_fun(n.b, top, cx, D);
     return;
   }
-  const V A = type_row<true>(n.b, top, cx);
+  const V A = type_row<true>(n.b, top, cx, wait);
   if (A != D && !def_eq(A, D)) fast_fail("let value type mismatch");
 }
 
 template <bool CHK> V FK::type_let(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
   V* const save = fsp;
   u32 depth = 0;
   for (u32 r = row; row_tag(r) == T_LET; r = G.nodes[r].c) depth++;
@@ -628,12 +637,12 @@ template <bool CHK> V FK::type_let(u32 row, const V* top, u64 cx) {
   do {
     const Row& n = G.nodes[row];
     if (CHK) check_let(row, t, cx);
-    const V x = reads0(n.c) ? eval(n.b, t, cx) : PH;
+    const V x = reads0(n.c) ? eval(n.b, t, cx, wait) : PH;
     *--t = x;
     cx += CELL;
     row = n.c;
   } while (row_tag(row) == T_LET);
-  const V r = type_row<CHK>(row, t, cx);
+  const V r = type_row<CHK>(row, t, cx, wait);
   fsp = save;
   return r;
 }
@@ -666,6 +675,7 @@ void FK::check_row(u32 row, const V* top, u64 cx, V type) {
 }
 
 void FK::check_fun(u32 row, const V* top, u64 cx, V type) {
+  vec::Kept wait;
   FK_CHECK_STACK();
   tick();
   // As in cached_more, defer copying wide frames until a second visit.
@@ -686,7 +696,7 @@ void FK::check_fun(u32 row, const V* top, u64 cx, V type) {
       for (u32 k = 0; k < depth; k++) {
         const Row& b = G.nodes[row];
         const Row& e = G.nodes[tr];
-        const V A = check_dom(b.a, f, cx, eval(e.a, t, tcx));
+        const V A = check_dom(b.a, f, cx, eval(e.a, t, tcx, wait));
         const V x = reads0(b.b) || reads0(e.b) ? open_local(A) : PH;
         *--f = x;
         *--t = x;
@@ -695,7 +705,7 @@ void FK::check_fun(u32 row, const V* top, u64 cx, V type) {
         row = b.b;
         tr = e.b;
       }
-      const V expected = eval(tr, t, tcx);
+      const V expected = eval(tr, t, tcx, wait);
       fsp = f;  // the type's frame is dead, the body can extend f in place
       check_row(row, f, cx, expected);
       close_locals(open0);
@@ -748,6 +758,7 @@ bool FK::same_reads(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb) {
 // Two functions or two function types: domain by domain, then what is inside
 // at the same locals.
 bool FK::def_eq_binding(V a, V b) {
+  vec::Kept wait;
   FK_CHECK_STACK();
   const V da = dom(a), db = dom(b);
   if (da != db && !def_eq(da, db)) return false;
@@ -783,12 +794,12 @@ bool FK::def_eq_binding(V a, V b) {
       break;
     }
     if (k == depth) {
-      const V ba = eval(ra, ta, ca), bb = eval(rb, tb, cb);
+      const V ba = eval(ra, ta, ca, wait), bb = eval(rb, tb, cb, wait);
       r = def_eq(ba, bb);
       break;
     }
-    const V dx = eval(G.nodes[ra].a, ta, ca);
-    d = eval(G.nodes[rb].a, tb, cb);
+    const V dx = eval(G.nodes[ra].a, ta, ca, wait);
+    d = eval(G.nodes[rb].a, tb, cb, wait);
     if (dx != d && !def_eq(dx, d)) break;
   }
   close_locals(open0);

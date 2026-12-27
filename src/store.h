@@ -198,11 +198,15 @@ struct Store {
 
 extern Store G;
 
-// x if the word w has the flag (one bit), or else 0; no branch, because nobody
-// can foretell which rows are copies or mention a parameter.
-FORCE_INLINE u32 if_flag(u32 w, u32 flag, u32 x) { return (0u - (w / flag & 1u)) & x; }
+// x if the word w has the flag, or else 0. What either way may need is read
+// before: then compilers choose without a branch, and nobody can foretell which
+// rows are copies or mention a parameter.
+FORCE_INLINE u32 if_flag(u32 w, u32 flag, u32 x) { return w & flag ? x : 0; }
 
-FORCE_INLINE u32 first_copy(u32 row, const Row& n) { return row ^ if_flag(n.w, F_COPY, row ^ n.rep); }
+FORCE_INLINE u32 first_copy(u32 row, const Row& n) {
+  const u32 rep = n.rep;
+  return n.w & F_COPY ? rep : row;
+}
 FORCE_INLINE u32 first_copy(u32 row) { return first_copy(row, G.nodes[row]); }
 
 // Result of reading: 0 ok, EXIT_REJECT for a malformed export.

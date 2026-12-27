@@ -127,6 +127,38 @@ FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst) {
 #endif
 }
 
+// The same, and *most becomes the largest of these words; there is at least one.
+FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst, u32* most) {
+#if VEC_AVX2
+  const u32 z = (u32)__builtin_ctzll(m);
+  m >>= z;
+  src += z;
+  u32 k = 0;
+  __m256i top = _mm256_setzero_si256();
+  for (;; src += 8) {
+    const __m256i ix = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)COLLECT.v[m & 255u]));
+    __m256i x = _mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i*)src), ix);
+    x = _mm256_andnot_si256(_mm256_srai_epi32(ix, 31), x);
+    _mm256_storeu_si256((__m256i*)(dst + k), x);
+    top = _mm256_max_epu32(top, x);
+    k += count(m & 255u);
+    m >>= 8;
+    if (LIKELY(!m)) break;
+  }
+  __m128i t = _mm_max_epu32(_mm256_castsi256_si128(top), _mm256_extracti128_si256(top, 1));
+  t = _mm_max_epu32(t, _mm_unpackhi_epi64(t, t));
+  t = _mm_max_epu32(t, _mm_shuffle_epi32(t, 1));
+  *most = (u32)_mm_cvtsi128_si32(t);
+  return k;
+#else
+  const u32 k = collect(m, src, dst);
+  u32 t = 0;
+  for (u32 i = 0; i < k; i++) t = dst[i] > t ? dst[i] : t;
+  *most = t;
+  return k;
+#endif
+}
+
 // The way back: the first word of src goes where m has its first bit, and so
 // on. dst has room for the bits of m rounded up to a multiple of eight. What
 // goes to the other places means nothing. Returns how many words were taken.
@@ -181,7 +213,9 @@ FORCE_INLINE u32 hash_words(u32 w, u64 first, const u32* p, u32 k) {
 // so that it can be handed on in registers.
 //
 // Kept: a key that waits while its value is worked out. It has no alignment, for
-// FTLC would look for an aligned place on the stack in every call.
+// FTLC would look for an aligned place on the stack in every call. And FTLC lets
+// no two inlined functions share a place on the stack. So a function with many
+// lookups in it has one Kept, and hands it to all: only one of them can wait.
 struct Kept { u32 w[16]; };
 // near: the values are within sixteen places of each other, which needs no
 // memory to put them together.
@@ -244,11 +278,9 @@ FORCE_INLINE void put_key(u32* e, const Key& k) {   // the entry's own words bec
   _mm256_store_si256((__m256i*)e, k.lo);
   _mm256_store_si256((__m256i*)(e + 8), k.hi);
 }
-FORCE_INLINE Kept keep(const Key& k) {
-  Kept r;
+FORCE_INLINE void keep(const Key& k, Kept& r) {
   _mm256_storeu_si256((__m256i*)r.w, k.lo);
   _mm256_storeu_si256((__m256i*)(r.w + 8), k.hi);
-  return r;
 }
 FORCE_INLINE Key kept(const Kept& k) {
   return Key{_mm256_loadu_si256((const __m256i*)k.w), _mm256_loadu_si256((const __m256i*)(k.w + 8))};
@@ -326,11 +358,7 @@ FORCE_INLINE void put_key(u32* e, const Key& k) {   // the entry's own words bec
   vst1q_u8_x2((u8*)e, k.lo);
   vst1q_u8_x2((u8*)(e + 8), k.hi);
 }
-FORCE_INLINE Kept keep(const Key& k) {
-  Kept r;
-  put_key(r.w, k);
-  return r;
-}
+FORCE_INLINE void keep(const Key& k, Kept& r) { put_key(r.w, k); }
 FORCE_INLINE Key kept(const Kept& k) { return Key{vld1q_u8_x2((const u8*)k.w), vld1q_u8_x2((const u8*)(k.w + 8))}; }
 #else
 struct Half {
@@ -362,11 +390,7 @@ FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   return d == 0;
 }
 FORCE_INLINE void put_key(u32* e, const Key& k) { memcpy(e, &k, 64); }   // the entry's own words become 0
-FORCE_INLINE Kept keep(const Key& k) {
-  Kept r;
-  memcpy(&r, &k, 64);
-  return r;
-}
+FORCE_INLINE void keep(const Key& k, Kept& r) { memcpy(&r, &k, 64); }
 FORCE_INLINE Key kept(const Kept& k) {
   Key r;
   memcpy(&r, &k, 64);

@@ -320,6 +320,7 @@ bool FK::reduce_proj_core(V c, u32 sname, u32 idx, V* out) {
 
 // The body with the arguments in place, for as many as f takes.
 V FK::apply(V f, const V* as, u32 n) {
+  vec::Kept wait;
   tick();
   left_out++;
   u32 row = at(f).a, k = 0;
@@ -346,14 +347,14 @@ V FK::apply(V f, const V* as, u32 n) {
     const Row& fn = G.nodes[app.a];
     if (node_tag(fn.w) != T_LAM) break;
     tick();
-    const V arg = reads0(fn.b) ? eval(app.b, top, cx) : PH;
+    const V arg = reads0(fn.b) ? eval(app.b, top, cx, wait) : PH;
     V* t = grow_frame(top, cx, 1) - 1;
     *t = arg;
     top = t;
     cx += CELL;
     row = fn.b;
   }
-  V r = eval(row, top, cx);
+  V r = eval(row, top, cx, wait);
   fsp = save;
   return mk_app(r, as, n - k);
 }
@@ -611,6 +612,7 @@ V FK::whnf(V v) {
 // the file has it and the others are not made. So the normal form of s may
 // remain unknown.
 V FK::read_field(V s, u32 sname, u32 idx) {
+  vec::Kept wait;
   V r;
   for (;;) {
     tick();
@@ -645,7 +647,7 @@ V FK::read_field(V s, u32 sname, u32 idx) {
         need_closed(d->value);
         u64 cx = (u64)n << 32 | sub_of(head(s));
         const V* as = n ? rest(s) : nullptr;
-        if (!lets) return keep(s, eval(fr, as, cx));
+        if (!lets) return keep(s, eval(fr, as, cx, wait));
         // Of the lets only those that the field mentions, or another of these.
         // Bit i: the i-th let from inside.
         u32 lr[60];
@@ -657,11 +659,11 @@ V FK::read_field(V s, u32 sname, u32 idx) {
         V* const save = fsp;
         V* t = grow_frame(as, cx, lets);
         for (u32 i = lets; i-- > 0;) {
-          const V x = (need >> i) & 1u ? eval(lr[i], t, cx) : PH;
+          const V x = (need >> i) & 1u ? eval(lr[i], t, cx, wait) : PH;
           *--t = x;
           cx += CELL;
         }
-        r = eval(fr, t, cx);
+        r = eval(fr, t, cx, wait);
         fsp = save;
         return keep(s, r);
       }
