@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
-"""Mutation fuzzing of the fast kernel against the reference kernel.
+"""Mutation fuzzing of the fast kernel against the reference kernel, and of both
+against Lean.
 
 Each mutant is a seed export with one line changed: another argument, another
 variable, another universe, another field. Some have a line changed that was
 written for an inductive block, and the block no longer states its recursors:
 otherwise the comparison with those would find nearly every fault, and hide
-whether typing the constructors does. The checker runs with PLU_BOTH=1,
-so every declaration goes to both kernels; the fast kernel accepting what the
-reference kernel rejects ends the run with exit code 3. Those mutants, and any
-that crash the checker or run past the timeout, are kept in --out.
+whether typing the constructors does. Others have their records in another
+order, a declaration that mentions itself, or a block in two records. The
+checker runs with PLU_BOTH=1, so every declaration goes to both kernels; the
+fast kernel accepting what the reference kernel rejects ends the run with exit
+code 3. Those mutants, and any that crash the checker or run past the timeout,
+are kept in --out. A fault that both kernels share shows only with --oracle, a
+leanchecker of the release that the seeds are from: then those are kept as well
+whose verdict is not Lean's.
 
-  tools/fuzz.py --bin build/pluplu-clang --out DIR --count 2000 SEED.ndjson...
+  tools/fuzz.py --bin build/pluplu-clang --out DIR --count 2000 [--oracle LEANCHECKER] SEED.ndjson...
 """
 import argparse
 import concurrent.futures
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 
@@ -104,6 +110,11 @@ def mutate_expr(rng, seed, line, ie):
         if r < 0.5 and before:
             c["name"] = rng.choice(before[-40:] if rng.random() < 0.6 else before)
             what = "const name"
+        elif r < 0.56:
+            own = next((n for (i, n) in seed["names"] if i > line), None)
+            if own is not None:
+                c["name"] = own
+            what = "const names the declaration it is in"
         elif c["us"] and r < 0.85:
             k = rng.randrange(len(c["us"]))
             c["us"][k] = max(0, c["us"][k] + rng.choice([-2, -1, 1, 2]))
@@ -239,13 +250,59 @@ def mutate_block(rng, seed):
     return {m[0]: m[1], line: dump(obj)}, "for the block in line %d: %s" % (line + 1, m[2])
 
 
+def split_block(rng, seed):
+    """An inductive block in two records, where it had several types."""
+    line = rng.choice(seed["blocks"])[0]
+    d = json.loads(seed["raw"][line])["inductive"]
+    if len(d["types"]) < 2:
+        return None
+    first = {t["name"] for t in d["types"][:rng.randrange(1, len(d["types"]))]}
+    count = len(first)
+    parts = []
+    for one in (True, False):
+        parts.append(dump({"inductive": dict(
+            d, types=[t for t in d["types"] if (t["name"] in first) == one],
+            ctors=[c for c in d["ctors"] if (c["induct"] in first) == one],
+            recs=[r for k, r in enumerate(d["recs"]) if (k < count) == one])}))
+    if rng.random() < 0.5:
+        parts.reverse()
+    return {line: b"\n".join(parts)}, "block in line %d in two records" % (line + 1), None
+
+
+def move_record(rng, seed):
+    """A record further down, so that others may come before what they need."""
+    if len(seed["decls"]) < 2:
+        return None
+    k = rng.randrange(len(seed["decls"]) - 1)
+    most = len(seed["decls"]) - 1 - k
+    to = k + rng.randint(1, min(most, rng.choice([1, 3, 30, most])))
+    line, after = seed["decls"][k][0], seed["decls"][to][0]
+    return {}, "record in line %d moved behind line %d" % (line + 1, after + 1), (line, after)
+
+
 def make_mutant(rng, seed):
-    """The lines to change, and what was done."""
+    """The lines to change, what was done, and a line to move behind another."""
     for _ in range(50):
+        r = rng.random()
+        if r < 0.05:
+            m = move_record(rng, seed)
+            if m:
+                if rng.random() < 0.5:   # and something else
+                    line, ie = rng.choice(seed["exprs"])
+                    e = mutate_expr(rng, seed, line, ie)
+                    if e:
+                        return {e[0]: e[1]}, m[1] + ", " + e[2], m[2]
+                return m
+            continue
+        if seed["blocks"] and r < 0.07:
+            m = split_block(rng, seed)
+            if m:
+                return m
+            continue
         if seed["blocks"] and rng.random() < 0.25:
             m = mutate_block(rng, seed)
             if m:
-                return m
+                return m + (None,)
             continue
         if seed["decls"] and rng.random() < 0.12:
             line, nexprs, nlevels = rng.choice(seed["decls"])
@@ -254,20 +311,41 @@ def make_mutant(rng, seed):
             line, ie = rng.choice(seed["exprs"])
             m = mutate_expr(rng, seed, line, ie)
         if m and m[1] != seed["raw"][m[0]]:
-            return {m[0]: m[1]}, m[2]
+            return {m[0]: m[1]}, m[2], None
     return None
 
 
-def run_one(args):
-    binary, path, timeout, jobs = args
-    env = dict(os.environ)
-    env["PLU_BOTH"] = "1"
+def write_mutant(path, seed, changes=None, move=None):
+    lines = [(changes or {}).get(i, ln) for i, ln in enumerate(seed["raw"])]
+    if move:
+        lines.insert(move[1], lines.pop(move[0]))   # behind it, since one before it is gone
+    with open(path, "wb") as f:
+        f.write(b"\n".join(lines))
+        f.write(b"\n")
+
+
+# What the checker says at the end if it knows PLU_BOTH and has read the file.
+BOTH = re.compile(r"^both: (\d+) records, (\d+) accepted by the fast kernel, (\d+) by both, (\d+) given up by the "
+                  r"fast kernel and accepted, (\d+) rejected, (\d+) skipped, (\d+) undecided, (\d+) disagreements", re.M)
+FIELDS = ("records", "fast", "both", "given up", "rejected", "skipped", "undecided", "disagreements")
+
+
+def run(cmd, env, timeout):
     try:
-        p = subprocess.run([binary, "-j", str(jobs), path], env=env, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.PIPE, timeout=timeout)
-        return p.returncode, p.stderr.decode("utf-8", "replace")[-2000:]
+        p = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout)
+        return p.returncode, p.stderr.decode("utf-8", "replace")[-4000:]
     except subprocess.TimeoutExpired:
         return "timeout", ""
+
+
+def run_one(args):
+    binary, oracle, path, timeout, jobs = args
+    # Nothing that is set outside may switch off what is to be compared.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLU_")}
+    code, err = run([binary, "-j", str(jobs), path], dict(env, PLU_FAST="1", PLU_BOTH="1"), timeout)
+    said = BOTH.search(err)
+    lean = run([oracle, "--silent", "--from-export", path], env, timeout)[0] if oracle else None
+    return code, err, dict(zip(FIELDS, map(int, said.groups()))) if said else None, lean
 
 
 def main():
@@ -278,6 +356,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--parallel", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=30)
+    ap.add_argument("--oracle", help="leanchecker of the seeds' release")
     ap.add_argument("seeds", nargs="+")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -285,7 +364,24 @@ def main():
     os.makedirs(work, exist_ok=True)
     rng = random.Random(a.seed)
     seeds = [load_seed(p) for p in a.seeds]
+    # As they are, the seeds have to go through both kernels without a fault.
+    fast = 0
+    for seed in seeds:
+        path = os.path.join(work, "seed.ndjson")
+        write_mutant(path, seed)
+        code, err, both, lean = run_one((a.bin, a.oracle, path, a.timeout, 1))
+        if code != 0 or not both or lean not in (None, 0, "timeout"):
+            sys.exit("%s should be accepted by both kernels: exit %s, Lean %s\n%s" % (seed["path"], code, lean, err))
+        fast += both["fast"]
+        seed["oracle"] = a.oracle if lean == 0 else None
+        if lean == "timeout":
+            print("Lean takes too long for %s, whose mutants it does not judge" % seed["path"], flush=True)
+    if not fast:
+        sys.exit("the fast kernel has checked nothing")
+    print("%d seeds, %d records checked by both kernels" % (len(seeds), fast), flush=True)
     counts = {}
+    totals = dict.fromkeys(FIELDS, 0)
+    unread = 0       # rejected by the reader
     kept = 0
     done = 0
     batch = a.parallel * 8
@@ -297,17 +393,21 @@ def main():
                 m = make_mutant(rng, seed)
                 if not m:
                     continue
-                changes, what = m
+                changes, what, move = m
                 path = os.path.join(work, "m%d.ndjson" % k)
-                with open(path, "wb") as f:
-                    f.write(b"\n".join(changes.get(i, ln) for i, ln in enumerate(seed["raw"])))
-                    f.write(b"\n")
-                jobs.append((path, seed["path"], what))
-            results = list(pool.map(run_one, [(a.bin, j[0], a.timeout, 1) for j in jobs]))
-            for (path, seed_path, what), (code, err) in zip(jobs, results):
+                write_mutant(path, seed, changes, move)
+                jobs.append((path, seed["path"], what, seed["oracle"]))
+            results = list(pool.map(run_one, [(a.bin, j[3], j[0], a.timeout, 1) for j in jobs]))
+            for (path, seed_path, what, _), (code, err, both, lean) in zip(jobs, results):
                 done += 1
                 counts[code] = counts.get(code, 0) + 1
-                interesting = code not in (0, 1, 2)
+                unread += both is None and code == 1
+                for k in totals:
+                    totals[k] += both[k] if both else 0
+                interesting = code not in (0, 1, 2) or (code == 0 and not both)
+                if lean in (0, 1) and code in (0, 1) and lean != code:
+                    interesting = True
+                    code = "%d-lean-%d" % (code, lean)
                 if interesting:
                     kept += 1
                     name = "finding-%d-%s-%d.ndjson" % (a.seed, str(code), kept)
@@ -315,8 +415,9 @@ def main():
                     with open(os.path.join(a.out, name + ".txt"), "w") as f:
                         f.write("seed %s\nmutation %s\nexit %s\n%s\n" % (seed_path, what, code, err))
                     print("FINDING exit %s: %s: %s -> %s" % (code, os.path.basename(seed_path), what, name), flush=True)
-            print("%d done: %s" % (done, " ".join("%s=%d" % (k, v) for k, v in sorted(counts.items(), key=str))),
-                  flush=True)
+            print("%d done: %s; %d rejected by the reader; %s" % (
+                done, " ".join("%s=%d" % (k, v) for k, v in sorted(counts.items(), key=str)), unread,
+                ", ".join("%d %s" % (totals[k], k) for k in FIELDS)), flush=True)
     return 1 if kept else 0
 
 
