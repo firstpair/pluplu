@@ -90,8 +90,10 @@ FORCE_INLINE bool stack_below(const char* limit) {
 
 void* xmalloc(size_t n);
 void* xrealloc(void* p, size_t n);
-// Reserve zeroed address space; pages are committed on first touch.
-void* reserve_pages(size_t bytes);
+// Reserve zeroed address space; pages are committed on first touch. Large pages
+// are asked for if there is reason to think that they will be filled.
+void* reserve_pages(size_t bytes, bool large = true);
+void want_large_pages(void* p, size_t bytes);
 void release_pages(void* p, size_t bytes);
 void renew_pages(void* p, size_t bytes);   // all zeros again, and the memory given back
 void populate_pages(void* p, size_t bytes);   // have the memory now; what is there stays

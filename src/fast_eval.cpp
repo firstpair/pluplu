@@ -72,6 +72,11 @@ static FORCE_INLINE u32 hfin(u64 h) {
 // ---------------------------------------------------------------------------
 // Values.
 
+static const u32 LARGE_UNITS = 1u << 18;   // 2 MB
+static const size_t VALUE_BYTES = ((size_t)1 << ID_BITS) * 8;
+static const size_t LINE_BYTES = sizeof(NearLine) << (ID_BITS - LINE_SHIFT);
+static const size_t BLOCK_BYTES = sizeof(NearLine) * BLOCK_LINES;
+
 // How many words of 8 bytes follow the head of a value's record.
 u32 FK::words(V v) {
   const Val& n = at(v);
@@ -154,10 +159,12 @@ void FK::clear_tier(Tier& T) {
 // by vectors reads a little of what comes after it, and a page that is read
 // before it is written costs dearly: see populate_pages.
 NOINLINE void FK::more_room(Tier& T, u32 units) {
-  if (T.lim != T.first) full_caches();   // there is much to compute
-  const u32 LARGE = 1u << 18;   // 2 MB
+  if (T.lim != T.first) {
+    if (modest) large_pages();
+    if (T.lim - T.first > LARGE_UNITS / 2) full_caches();   // there is much to compute
+  }
   if (T.n + units > T.end) fast_fail("too many values");
-  u32 to = (T.n + units + LARGE - 1) & ~(LARGE - 1);
+  u32 to = (T.n + units + LARGE_UNITS - 1) & ~(LARGE_UNITS - 1);
   if (to > T.end) to = T.end;
   populate_pages(mem + (size_t)T.lim * 8, (size_t)(to - T.lim) * 8);
   populate_pages(near_lines + (T.lim >> LINE_SHIFT), lines_between(T.lim, to) * sizeof(NearLine));
@@ -905,20 +912,32 @@ V FK::inst(V b, V x) {
 // ---------------------------------------------------------------------------
 // Sessions.
 
+void FK::large_pages() {
+  modest = false;
+  want_large_pages(mem, VALUE_BYTES);
+  want_large_pages(near_lines, LINE_BYTES);
+  for (Tier& T : tier) want_large_pages(T.blocks, BLOCK_BYTES);
+}
+
 void FK::init() {
   stack_limit = g_stack_limit;
   names.arena = &arena;
   L.init(&names);
-  // From the start of a large page on, with one more behind.
+  // From the start of a large page on, with one more behind. In a small file the
+  // stores begin a little before the end of a first one, which is not asked for:
+  // to clear large pages would take longer than all the rest.
+  modest = G.nnodes < (1u << 16);
   const size_t LARGE = (size_t)2 << 20;
-  mem = (char*)reserve_pages(((size_t)1 << ID_BITS) * 8 + 2 * LARGE);
+  mem = (char*)reserve_pages(VALUE_BYTES + 2 * LARGE, false);
   mem = (char*)(((uintptr_t)mem + LARGE - 1) & ~(uintptr_t)(LARGE - 1));
-  near_lines = (NearLine*)reserve_pages(sizeof(NearLine) << (ID_BITS - LINE_SHIFT));
-  for (Tier& T : tier) T.blocks = (NearLine*)reserve_pages(sizeof(NearLine) * BLOCK_LINES);
-  tier[0].first = 8;            // below: "none" and the placeholder
+  near_lines = (NearLine*)reserve_pages(LINE_BYTES, false);
+  for (Tier& T : tier) T.blocks = (NearLine*)reserve_pages(BLOCK_BYTES, false);
+  const u32 skip = modest ? LARGE_UNITS - (1u << 13) : 0;
+  tier[0].first = skip ? skip : 8;   // below: "none" and the placeholder
   tier[0].end = OPEN;
-  tier[1].first = OPEN;
+  tier[1].first = OPEN + skip;
   tier[1].end = 1u << ID_BITS;
+  if (!modest) large_pages();
   // Tables as large as the export gives reason to: clearing them is what
   // takes longest in a small file. See full_caches.
   u32 k = 10;
@@ -931,7 +950,7 @@ void FK::init() {
   }
   at(PH).w = V_PH;
   const size_t cells = (size_t)1 << 26;
-  fbase = (V*)reserve_pages(cells * sizeof(V));
+  fbase = (V*)reserve_pages(cells * sizeof(V), !modest);
   fend = fbase + cells - 2 * SPARE;
   fsp = fend;
   lt.init(1u << 12);

@@ -445,9 +445,8 @@ static void fetch_parts(u32 t) {
   }
 }
 
-static void* worker(void* arg) {
+static void worker(void* arg) {
   WorkerState& W = *(WorkerState*)arg;
-  set_stack_limit(g_stack_bytes);
   auto run = [&](u32 t) {
     if (UNLIKELY(!W.K)) new_kernels(W);
     if (g_both) run_both(W, t);
@@ -457,7 +456,7 @@ static void* worker(void* arg) {
   };
   if (g_only_task != NONE) {
     run(g_only_task);
-    return nullptr;
+    return;
   }
   if (W.index || g_backwards)
     for (u32 i; (i = g_next_large.fetch_add(1)) < g_large.n;)
@@ -469,7 +468,6 @@ static void* worker(void* arg) {
     if (UNLIKELY(G.tasks[t].large) && !begin_large(t)) continue;
     run(t);
   }
-  return nullptr;
 }
 
 static void print_totals(WorkerState* ws, int n) {
@@ -537,10 +535,102 @@ static void derive_classic_flags() {
   }
 }
 
-static void* admit_thread(void*) {
+// Threads say when they are done, so that nobody waits for more than that:
+// giving a deep stack back takes time, and the program is about to end.
+static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_change = PTHREAD_COND_INITIALIZER;
+static int g_running = 0;
+
+struct Start { void (*run)(void*); void* arg; };
+static void* started(void* p) {
+  const Start s = *(Start*)p;
+  delete (Start*)p;
   set_stack_limit(g_stack_bytes);
-  prelude_admit(g_verbose);
+  s.run(s.arg);
+  pthread_mutex_lock(&g_mutex);
+  g_running--;
+  pthread_cond_signal(&g_change);
+  pthread_mutex_unlock(&g_mutex);
   return nullptr;
+}
+static bool start_thread(const pthread_attr_t* attr, void (*run)(void*), void* arg) {
+  pthread_t th;
+  pthread_mutex_lock(&g_mutex);
+  g_running++;
+  pthread_mutex_unlock(&g_mutex);
+  if (pthread_create(&th, attr, started, new Start{run, arg}) == 0) return true;
+  pthread_mutex_lock(&g_mutex);
+  g_running--;
+  pthread_mutex_unlock(&g_mutex);
+  return false;
+}
+// Wait until all are done, but at most this long. Are they?
+static bool all_done(u64 at_most_ns = ~0ull) {
+  struct timespec to;
+  if (at_most_ns != ~0ull) {
+    clock_gettime(CLOCK_REALTIME, &to);
+    const u64 ns = (u64)to.tv_nsec + at_most_ns;
+    to.tv_sec += (time_t)(ns / 1000000000u);
+    to.tv_nsec = (long)(ns % 1000000000u);
+  }
+  pthread_mutex_lock(&g_mutex);
+  int late = 0;
+  while (g_running && !late) {
+    if (at_most_ns == ~0ull) pthread_cond_wait(&g_change, &g_mutex);
+    else late = pthread_cond_timedwait(&g_change, &g_mutex, &to);
+  }
+  const bool done = !g_running;
+  pthread_mutex_unlock(&g_mutex);
+  return done;
+}
+
+// The first thread finds out what there is to know before any record is checked,
+// on a stack as deep as a worker's, and then is a worker itself.
+struct First {
+  int threads;
+  WorkerState* ws;
+  bool ready = false;      // for the others
+  bool searched = false;   // for a circle
+  bool circle = false;
+};
+static void first_thread(void* p) {
+  First& F = *(First*)p;
+  // What this export's prelude lets the kernel compute natively.
+  prelude_admit(g_verbose);
+
+  // Could the declarations be replayed one after the other? Settled first:
+  // definitions that unfold into each other would keep a kernel busy for ever.
+  double t0 = now_seconds();
+  const bool ordered = g_ordered = file_order_is_replayable(F.threads);
+  double t1 = now_seconds();
+  if (!ordered || getenv("PLU_SEARCH")) {
+    F.searched = true;
+    if (g_only_task == NONE && has_cycle()) {
+      if (g_verbose) fprintf(stderr, "rejected: declarations refer to each other in a circle\n");
+      F.circle = true;
+      return;
+    }
+  }
+  if (g_verbose) {
+    u32 careful = 0, plain = 0;
+    for (u32 i = 0; i < G.ntasks; i++) {
+      if (G.tasks[i].kind != TK_DECL) continue;
+      plain++;
+      careful += G.tasks[i].careful;
+    }
+    fprintf(stderr, "order %.3fs: %s; %u of %u plain records are for the reference kernel only", t1 - t0,
+            ordered ? "every record comes after what it names" : "out of order", careful, plain);
+    if (F.searched) fprintf(stderr, "; search for a circle %.3fs", now_seconds() - t1);
+    fprintf(stderr, "\n");
+  }
+
+  if (g_both) g_rows = new BothRow[G.ntasks ? G.ntasks : 1];
+  share_out((u32)F.threads);
+  pthread_mutex_lock(&g_mutex);
+  F.ready = true;
+  pthread_cond_signal(&g_change);
+  pthread_mutex_unlock(&g_mutex);
+  worker(&F.ws[0]);
 }
 
 int check_export(const CheckOptions& opt) {
@@ -569,58 +659,24 @@ int check_export(const CheckOptions& opt) {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   if (pthread_attr_setstacksize(&attr, opt.stack_bytes) != 0) decline("cannot set the thread stack size");
-  {
-    // What this export's prelude lets the kernel compute natively: decided
-    // before any declaration is checked, on a stack as deep as a worker's.
-    pthread_t th;
-    if (pthread_create(&th, &attr, admit_thread, nullptr) != 0) decline("cannot start a thread");
-    pthread_join(th, nullptr);
-  }
-
-  // Could the declarations be replayed one after the other? Settled first:
-  // definitions that unfold into each other would keep a kernel busy for ever.
-  double t0 = now_seconds();
-  const bool ordered = g_ordered = file_order_is_replayable(threads);
-  double t1 = now_seconds();
-  bool searched = false;
-  if (!ordered || getenv("PLU_SEARCH")) {
-    searched = true;
-    if (g_only_task == NONE && has_cycle()) {
-      if (g_verbose) fprintf(stderr, "rejected: declarations refer to each other in a circle\n");
-      return EXIT_REJECT;
-    }
-  }
-  if (g_verbose) {
-    u32 careful = 0, plain = 0;
-    for (u32 i = 0; i < G.ntasks; i++) {
-      if (G.tasks[i].kind != TK_DECL) continue;
-      plain++;
-      careful += G.tasks[i].careful;
-    }
-    fprintf(stderr, "order %.3fs: %s; %u of %u plain records are for the reference kernel only", t1 - t0,
-            ordered ? "every record comes after what it names" : "out of order", careful, plain);
-    if (searched) fprintf(stderr, "; search for a circle %.3fs", now_seconds() - t1);
-    fprintf(stderr, "\n");
-  }
-
-  if (g_both) g_rows = new BothRow[G.ntasks ? G.ntasks : 1];
-  share_out((u32)threads);
   WorkerState* ws = new WorkerState[threads];
-  Vec<pthread_t> ths;
-  for (int i = 0; i < threads; i++) {
-    ws[i].index = (u32)i;
-    pthread_t th;
-    if (pthread_create(&th, &attr, worker, &ws[i]) != 0) {
-      if (i == 0) decline("cannot start a thread");
-      break;
-    }
-    ths.push(th);
-  }
-  for (u32 i = 0; i < ths.n; i++) pthread_join(ths[i], nullptr);
+  for (int i = 0; i < threads; i++) ws[i].index = (u32)i;
+  First F{threads, ws};
+  if (!start_thread(&attr, first_thread, &F)) decline("cannot start a thread");
+  pthread_mutex_lock(&g_mutex);
+  while (g_running && !F.ready) pthread_cond_wait(&g_change, &g_mutex);
+  pthread_mutex_unlock(&g_mutex);
+  if (F.circle) return EXIT_REJECT;
+  // With a small file the first one may be done before another has begun.
+  const u64 WAIT_NS = 300000;
+  if (G.nnodes >= (1u << 16) || !all_done(WAIT_NS))
+    for (int i = 1; i < threads; i++)
+      if (!start_thread(&attr, worker, &ws[i])) break;
+  all_done();
 
   // Nothing is accepted unless every record has had its turn, and only one.
   u64 records = 0, record_sum = 0;
-  for (u32 i = 0; i < ths.n; i++) {
+  for (int i = 0; i < threads; i++) {
     records += ws[i].records;
     record_sum += ws[i].record_sum;
   }
@@ -628,9 +684,9 @@ int check_export(const CheckOptions& opt) {
     decline("the records were not shared out as they should be");
 
   bool forward = false;
-  for (u32 i = 0; i < ths.n; i++) forward |= ws[i].K && ws[i].K->saw_forward_ref;
-  if (g_verbose && !g_both) print_totals(ws, (int)ths.n);
-  if (forward && !searched && g_only_task == NONE) {
+  for (int i = 0; i < threads; i++) forward |= ws[i].K && ws[i].K->saw_forward_ref;
+  if (g_verbose && !g_both) print_totals(ws, threads);
+  if (forward && !F.searched && g_only_task == NONE) {
     // The order of the file said this could not be.
     if (g_verbose) fprintf(stderr, "a lookup reached forward in an ordered file\n");
     if (has_cycle()) return EXIT_REJECT;

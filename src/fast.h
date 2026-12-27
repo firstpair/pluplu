@@ -212,6 +212,7 @@ struct FK {
   char* mem = nullptr;
   NearLine* near_lines = nullptr;   // by id >> LINE_SHIFT
   Tier tier[2];               // closed, open
+  bool modest = false;        // a small file: no large pages yet
   V* fsp = nullptr;           // the stack of frames grows down: the lowest cell in use
   V* fbase = nullptr;
   V* fend = nullptr;
@@ -385,6 +386,7 @@ struct FK {
   }
   u32 words(V v);
   void more_room(Tier& T, u32 units);
+  void large_pages();
   void grow_tab(Tier& T);
   void clear_tier(Tier& T);
   // Levels come in Lean's normal form, so that most that are equal are the same.

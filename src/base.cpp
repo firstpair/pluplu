@@ -47,7 +47,7 @@ void* xrealloc(void* p, size_t n) {
 }
 
 // All large arrays are filled from one end and read all over.
-static void want_huge_pages(void* p, size_t bytes) {
+void want_large_pages(void* p, size_t bytes) {
 #ifdef MADV_HUGEPAGE
   static const bool off = getenv("PLU_SMALL_PAGES") != nullptr;
   if (bytes >= ((size_t)4 << 20) && !off) madvise(p, bytes, MADV_HUGEPAGE);
@@ -65,7 +65,7 @@ static size_t whole_pages(size_t bytes) { return (bytes + page_size() - 1) & ~(p
 
 // With one more page behind. Nobody has any business there, and the checking
 // build makes sure: it puts the array's end at that page and locks it.
-void* reserve_pages(size_t bytes) {
+void* reserve_pages(size_t bytes, bool large) {
   const size_t len = whole_pages(bytes ? bytes : 1);
   int flags = MAP_PRIVATE | MAP_ANON;
 #ifdef MAP_NORESERVE
@@ -73,7 +73,7 @@ void* reserve_pages(size_t bytes) {
 #endif
   char* p = (char*)mmap(nullptr, len + page_size(), PROT_READ | PROT_WRITE, flags, -1, 0);
   if (p == MAP_FAILED) decline("cannot reserve %zu bytes", bytes);
-  want_huge_pages(p, len);
+  if (large) want_large_pages(p, len);
 #ifdef PLU_DEBUG
   CHECK(mprotect(p + len, page_size(), PROT_NONE) == 0);
   p += (len - bytes) & ~(size_t)63;
@@ -101,7 +101,7 @@ void renew_pages(void* p, size_t bytes) {
   flags |= MAP_NORESERVE;
 #endif
   if (mmap((void*)lo, hi - lo, PROT_READ | PROT_WRITE, flags, -1, 0) == MAP_FAILED) decline("cannot renew pages");
-  want_huge_pages((void*)lo, hi - lo);
+  want_large_pages((void*)lo, hi - lo);
 }
 
 // On Linux a page that is read before it is written is at first one page of
