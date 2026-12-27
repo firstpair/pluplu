@@ -119,7 +119,10 @@ void FK::grow_tab(Tier& T) {
 
 void FK::clear_tier(Tier& T) {
   // One declaration may have made it large: give the memory back.
-  if (T.used() > (1u << 23)) renew_pages(mem + (size_t)T.first * 8, (size_t)T.used() * 8);
+  if (T.used() > (1u << 23)) {
+    renew_pages(mem + (size_t)T.first * 8, (size_t)T.used() * 8);
+    T.lim = T.first;
+  }
   T.n = T.first;
   if (32 - T.shift > T.base_bits + 1) {
     free(T.tab);
@@ -130,10 +133,22 @@ void FK::clear_tier(Tier& T) {
   T.count = 0;
 }
 
+// The memory of the next records, one large page at a time. Who reads a record
+// by vectors reads a little of what comes after it, and a page that is read
+// before it is written costs dearly: see populate_pages.
+NOINLINE void FK::more_room(Tier& T, u32 units) {
+  const u32 LARGE = 1u << 18;   // 2 MB
+  if (T.n + units > T.end) fast_fail("too many values");
+  u32 to = (T.n + units + LARGE - 1) & ~(LARGE - 1);
+  if (to > T.end) to = T.end;
+  populate_pages(mem + (size_t)T.lim * 8, (size_t)(to - T.lim) * 8);
+  T.lim = to;
+}
+
 // Two words after the first are copied whether there are so many or not: the
 // next record overwrites them.
 NOINLINE V FK::add_value(Tier& T, u32 slot, u32 hbits, u32 w, u64 first, const u32* p, u32 k) {
-  if (UNLIKELY(T.n + 6 + k > T.lim)) fast_fail("too many values");
+  if (UNLIKELY(T.n + 8 + k > T.lim)) more_room(T, 8 + k);
   const V id = T.n;
   T.n = id + 3 + k;
   u64* r = (u64*)(mem + (size_t)id * 8);
@@ -751,11 +766,14 @@ void FK::init() {
   stack_limit = g_stack_limit;
   names.arena = &arena;
   L.init(&names);
-  mem = (char*)reserve_pages(((size_t)1 << ID_BITS) * 8 + 64);
+  // From the start of a large page on, with one more behind.
+  const size_t LARGE = (size_t)2 << 20;
+  mem = (char*)reserve_pages(((size_t)1 << ID_BITS) * 8 + 2 * LARGE);
+  mem = (char*)(((uintptr_t)mem + LARGE - 1) & ~(uintptr_t)(LARGE - 1));
   tier[0].first = 8;            // below: "none" and the placeholder
-  tier[0].lim = OPEN;
+  tier[0].end = OPEN;
   tier[1].first = OPEN;
-  tier[1].lim = 1u << ID_BITS;
+  tier[1].end = 1u << ID_BITS;
   // Tables as large as the export gives reason to: clearing them is what
   // takes longest in a small file. See full_caches.
   u32 k = 10;
@@ -764,7 +782,7 @@ void FK::init() {
   tier[1].base_bits = k + 2 < 18 ? k + 2 : 18;
   for (Tier& T : tier) {
     tab_init(T, T.base_bits);
-    T.n = T.first;
+    T.n = T.lim = T.first;
   }
   at(PH).w = V_PH;
   const size_t cells = (size_t)1 << 26;
@@ -810,8 +828,8 @@ void FK::init() {
   if (const char* s = getenv("PLU_VALUE_CAP")) {
     u32 cap = (u32)strtoul(s, nullptr, 10);
     if (cap < OPEN - 8) {
-      tier[0].lim = tier[0].first + cap;
-      tier[1].lim = tier[1].first + cap;
+      tier[0].end = tier[0].first + cap;
+      tier[1].end = tier[1].first + cap;
     }
   }
   step_limit = ~0ull;

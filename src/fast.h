@@ -157,7 +157,8 @@ struct Tier {
   u32* tab = nullptr;
   u32 shift = 0, mask = 0, base_bits = 0;
   u32 count = 0, grow_at = 0;
-  u32 first = 0, n = 0, lim = 0;   // units in use: first..n
+  u32 first = 0, n = 0;   // units in use: first..n
+  u32 lim = 0, end = 0;   // the memory is there up to lim, and may grow to end
   u32 used() const { return n - first; }
 };
 
@@ -315,6 +316,7 @@ struct FK {
   V intern1(u32 w, u32 a, u32 b, u32 open) { return intern(w, two(a, b), nullptr, 1, open); }
   V add_value(Tier& T, u32 slot, u32 hbits, u32 w, u64 first, const u32* p, u32 k);
   u32 words(V v);
+  void more_room(Tier& T, u32 units);
   void grow_tab(Tier& T);
   void clear_tier(Tier& T);
   // Levels come in Lean's normal form, so that most that are equal are the same.
