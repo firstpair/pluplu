@@ -962,7 +962,7 @@ void FK::init() {
   if (!modest) large_pages();
   // Tables as large as the export gives reason to: clearing them is what
   // takes longest in a small file. See full_caches.
-  u32 k = 10;
+  u32 k = 6;
   while (k < 24 && G.nnodes >> k) k++;
   tier[0].base_bits = k + 1 < 19 ? k + 1 : 19;
   tier[1].base_bits = k + 1 < 17 ? k + 1 : 17;
@@ -975,11 +975,14 @@ void FK::init() {
   fbase = (V*)reserve_pages(cells * sizeof(V), !modest);
   fend = fbase + cells - 2 * SPARE;
   fsp = fend;
-  lt.init(1u << 12);
-  subt.init(1u << 12);
+  // The level, substitution and read-set tables also grow on demand.
+  // Avoid clearing three full tables on a file with only a few rows.
+  const u32 cap = 1u << (k < 12 ? k : 12);
+  lt.init(cap);
+  subt.init(cap);
   bigt.init(1u << 8);
   strt.init(1u << 8);
-  rd_mask = (1u << 12) - 1;
+  rd_mask = cap - 1;
   rds = (RdSlot*)xmalloc(((size_t)rd_mask + 1) * sizeof(RdSlot));
   memset((void*)rds, 0xFF, ((size_t)rd_mask + 1) * sizeof(RdSlot));
   if (const char* s = getenv("PLU_PB")) {   // tuning: START,SHORT,EARN16
