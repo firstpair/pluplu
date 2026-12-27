@@ -299,17 +299,18 @@ void RK::check_ctor_record(const Decl* C) {
   kfail("no such constructor: its inductive type does not list it");
 }
 
-// A stored recursor must be one the kernel makes: `I.rec` for a stored type,
-// or `I.rec_N` for an auxiliary type of a nested block whose first type is I.
-void RK::check_rec_record(const Decl* R) {
-  if (R->name == 0) kfail("no such recursor");
-  const NameEnt& e = G.names[R->name];
-  if (name_kind(e) != NK_STR) kfail("no such recursor");
+// The stored type with whose block the kernel makes a recursor of this name:
+// `I.rec` for a stored type, or `I.rec_N` for an auxiliary type of a nested
+// block whose first type is I. Null if there is none.
+static const Decl* type_of_recursor(u32 name) {
+  if (name == 0 || name >= G.nnames) return nullptr;
+  const NameEnt& e = G.names[name];
+  if (name_kind(e) != NK_STR) return nullptr;
   const Decl* I = stored(e.pre);
-  if (!I || I->kind != DK_INDUCT) kfail("no such recursor: its inductive type is not stored");
+  if (!I || I->kind != DK_INDUCT) return nullptr;
   u32 len = name_len(e);
   const u8* s = e.str;
-  if (len == 3 && !memcmp(s, "rec", 3)) return;
+  if (len == 3 && !memcmp(s, "rec", 3)) return I;
   if (len > 4 && !memcmp(s, "rec_", 4)) {
     // rec_N with N as Lean prints it: no sign, no leading zero
     u64 idx = 0;
@@ -318,9 +319,26 @@ void RK::check_rec_record(const Decl* R) {
       if (s[i] < '0' || s[i] > '9' || idx > 0xFFFFFFFFull) ok = false;
       else idx = idx * 10 + (u64)(s[i] - '0');
     }
-    if (ok && idx >= 1 && idx <= I->n3 && I->ext[1] == I->name) return;
+    if (ok && idx >= 1 && idx <= I->n3 && I->ext[1] == I->name) return I;
   }
-  kfail("no such recursor");
+  return nullptr;
+}
+
+void RK::check_rec_record(const Decl* R) {
+  if (!type_of_recursor(R->name)) kfail("no such recursor");
+}
+
+void RK::unknown_constant(u32 name) {
+  // Lean makes the recursors of a block even if the file does not state them,
+  // and all four quotient constants if it states one. Later declarations may
+  // use them.
+  if (name < G.nnames && G.decl_of_name[name] == NONE) {
+    if (const Decl* I = type_of_recursor(name))
+      if (!(cur_is_block && rep_of(I) == cur_block)) decline("a recursor is used that the file does not state");
+    if (quot_init && (name == WK.Quot || name == WK.Quot_mk || name == WK.Quot_lift || name == WK.Quot_ind))
+      decline("a quotient constant is used that the file does not state");
+  }
+  kfail("unknown constant");
 }
 
 // ---------------------------------------------------------------------------

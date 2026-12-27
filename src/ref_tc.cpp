@@ -76,7 +76,7 @@ const Decl* RK::find(u32 name) {
 
 const Decl* RK::get(u32 name) {
   const Decl* d = find(name);
-  if (!d) kfail("unknown constant");
+  if (!d) unknown_constant(name);
   return d;
 }
 

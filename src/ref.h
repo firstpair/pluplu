@@ -336,6 +336,7 @@ struct RK {
   void check_block(u32 task, const Decl* T, bool names_apart);
   void check_ctor_record(const Decl* C);
   void check_rec_record(const Decl* R);
+  [[noreturn]] void unknown_constant(u32 name);
   void check_quot(const Decl* d);
   Overlay ov_new, ov_tmp;
   GenMap c_visit, c_replace;
