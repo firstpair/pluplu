@@ -57,26 +57,38 @@ static void want_huge_pages(void* p, size_t bytes) {
 #endif
 }
 
+static size_t page_size() {
+  static const size_t n = (size_t)sysconf(_SC_PAGESIZE);
+  return n;
+}
+static size_t whole_pages(size_t bytes) { return (bytes + page_size() - 1) & ~(page_size() - 1); }
+
+// With one more page behind. Nobody has any business there, and the checking
+// build makes sure: it puts the array's end at that page and locks it.
 void* reserve_pages(size_t bytes) {
-  if (bytes == 0) bytes = 1;
+  const size_t len = whole_pages(bytes ? bytes : 1);
   int flags = MAP_PRIVATE | MAP_ANON;
 #ifdef MAP_NORESERVE
   flags |= MAP_NORESERVE;
 #endif
-  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+  char* p = (char*)mmap(nullptr, len + page_size(), PROT_READ | PROT_WRITE, flags, -1, 0);
   if (p == MAP_FAILED) decline("cannot reserve %zu bytes", bytes);
-  want_huge_pages(p, bytes);
+  want_huge_pages(p, len);
+#ifdef PLU_DEBUG
+  CHECK(mprotect(p + len, page_size(), PROT_NONE) == 0);
+  p += (len - bytes) & ~(size_t)63;
+#endif
   return p;
 }
 
 void release_pages(void* p, size_t bytes) {
-  if (p) munmap(p, bytes ? bytes : 1);
+  if (p) munmap((void*)((uintptr_t)p & ~(uintptr_t)(page_size() - 1)), whole_pages(bytes ? bytes : 1) + page_size());
 }
 
 void renew_pages(void* p, size_t bytes) {
   // Only whole pages can go. What the range has of a page at either end is
   // cleared by hand: the caller relies on finding nothing but zeros.
-  const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE), from = (uintptr_t)p, to = from + bytes;
+  const uintptr_t page = page_size(), from = (uintptr_t)p, to = from + bytes;
   const uintptr_t lo = (from + page - 1) & ~(page - 1), hi = to & ~(page - 1);
   if (hi <= lo) {
     memset(p, 0, bytes);
@@ -100,7 +112,7 @@ void renew_pages(void* p, size_t bytes) {
 // beforehand.
 void populate_pages(void* p, size_t bytes) {
 #ifdef __linux__
-  const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+  const uintptr_t page = page_size();
   const uintptr_t lo = (uintptr_t)p & ~(page - 1), hi = ((uintptr_t)p + bytes + page - 1) & ~(page - 1);
 #ifndef MADV_POPULATE_WRITE
 #define MADV_POPULATE_WRITE 23   // since Linux 5.14

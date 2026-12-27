@@ -113,16 +113,22 @@ void FK::grow_tab(Tier& T) {
   free(old);
 }
 
+// The lines for values whose newest part is one of the units from..to-1, and at
+// least one: that of `from` is looked at before there is any value.
+static size_t lines_between(u32 from, u32 to) {
+  return ((to > from ? to - 1 : from) >> LINE_SHIFT) - (from >> LINE_SHIFT) + 1;
+}
+
 void FK::clear_tier(Tier& T) {
   NearLine* const lines = near_lines + (T.first >> LINE_SHIFT);
-  const size_t nlines = (size_t)(T.used() >> LINE_SHIFT) + 2;
+  const size_t nlines = lines_between(T.first, T.n);
   if (T.used() > large) {
-    // One declaration made it large: give the memory back. The first lines are
-    // read before there is a value, so they are written to at once: see
+    // One declaration made it large: give the memory back. The first line is
+    // read before there is a value, so it is written to at once: see
     // populate_pages.
     renew_pages(mem + (size_t)T.first * 8, (size_t)T.used() * 8);
     renew_pages(lines, nlines * sizeof(NearLine));
-    memset((void*)lines, 0, 2 * sizeof(NearLine));
+    memset((void*)lines, 0, sizeof(NearLine));
     T.lim = T.first;
   } else {
     memset((void*)lines, 0, nlines * sizeof(NearLine));
@@ -154,7 +160,7 @@ NOINLINE void FK::more_room(Tier& T, u32 units) {
   u32 to = (T.n + units + LARGE - 1) & ~(LARGE - 1);
   if (to > T.end) to = T.end;
   populate_pages(mem + (size_t)T.lim * 8, (size_t)(to - T.lim) * 8);
-  populate_pages(near_lines + (T.lim >> LINE_SHIFT), (size_t)((to >> LINE_SHIFT) - (T.lim >> LINE_SHIFT) + 1) * sizeof(NearLine));
+  populate_pages(near_lines + (T.lim >> LINE_SHIFT), lines_between(T.lim, to) * sizeof(NearLine));
   T.lim = to;
 }
 
@@ -957,12 +963,12 @@ void FK::init() {
     if (k >= 1) open_limit = k >= 2 ? y : x;
     if (k >= 3) large = z;
   }
+  // testing: how many units a store may hold. They are the last ones it can
+  // have, so that what happens at its very end happens in small files too.
   if (const char* s = getenv("PLU_VALUE_CAP")) {
-    u32 cap = (u32)strtoul(s, nullptr, 10);
-    if (cap < OPEN - 8) {
-      tier[0].end = tier[0].first + cap;
-      tier[1].end = tier[1].first + cap;
-    }
+    const u32 cap = (u32)strtoul(s, nullptr, 10);
+    for (Tier& T : tier)
+      if (cap < T.end - T.first) T.n = T.lim = T.first = T.end - cap;
   }
   step_limit = ~0ull;
   if (const char* s = getenv("PLU_STEPS")) step_limit = strtoull(s, nullptr, 10);

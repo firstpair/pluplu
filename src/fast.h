@@ -425,7 +425,8 @@ struct FK {
   enum Op : u32 { OP_NONE = 0, OP_ADD, OP_SUB, OP_MUL, OP_POW, OP_GCD, OP_MOD, OP_DIV, OP_BEQ, OP_BLE,
                   OP_LAND, OP_LOR, OP_XOR, OP_SHL, OP_SHR, OP_SUCC, OP_SIZE, OP_GET };
   u32 field(V v) const { return at(v).w >> VSUB_SHIFT; }
-  V mk_local(u32 k, V ty) { return intern1(V_LOCAL, k, ty, ty > OPEN ? ty : OPEN); }   // open in any case
+  // Open in any case.
+  V mk_local(u32 k, V ty) { return intern1(V_LOCAL, k, ty, ty > OPEN ? ty : tier[1].first); }
   V mk_nat(u64 v) { return intern1(V_NAT, (u32)v, (u32)(v >> 32), 0); }
   V mk_nat_bn(const BN* b);                // b must outlive the session
   V mk_lit(u32 t, const Str* s);
