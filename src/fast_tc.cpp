@@ -338,7 +338,7 @@ template <bool CHK> V FK::type_miss(u32 row, const V* top, u64 cx) {
   switch (n.w & 15u) {
     case T_APP: return type_app<CHK>(row, top, cx);
     case T_SORT: return mk_sort(L.succ(lvl(n.a, (u32)cx)));
-    case T_CONST: case T_NAT: case T_STR: case T_BYTES: return type_of(eval(row, top, cx, wait));
+    case T_NAT: case T_STR: case T_BYTES: return type_of(eval(row, top, cx, wait));
     case T_LAM: return type_lam<CHK>(row, top, cx);
     case T_PI: return type_pi<CHK>(row, top, cx);
     case T_LET: return type_let<CHK>(row, top, cx);

@@ -340,6 +340,12 @@ V FK::mk_const_miss(u32 name, u32 list) {
   const_place(name, list) = ConstSlot{name, list, v, 0};
   return v;
 }
+NOINLINE V FK::eval_const_miss(u32 row, u32 sub) {
+  const Row& n = G.nodes[row];
+  const V v = mk_const(n.a, lvl_list(const_levels(n), sub));
+  named_place(row, sub) = NamedSlot{row, sub, v, 0};
+  return v;
+}
 
 static const u32 APP_INLINE = 22;   // arguments that a local array takes
 
@@ -778,7 +784,7 @@ V FK::eval_miss(u32 row, const V* top, u64 cx) {
   switch (n.w & 15u) {
     case T_APP: return eval_app(row, top, cx);
     case T_SORT: return mk_sort(lvl(n.a, (u32)cx));
-    case T_CONST: return mk_const(n.a, lvl_list(const_levels(n), (u32)cx));
+    case T_CONST: return eval_const(row, n, cx);
     case T_LAM: return mk_lam(row, top, cx);
     case T_PI: return mk_closure(V_PI, row, top, cx);
     case T_LET: return eval_let(row, top, cx);
@@ -1001,6 +1007,7 @@ void FK::init() {
   loose = (Loose*)reserve_pages(sizeof(Loose) << full.loose);
   lvc = (LvSlot*)reserve_pages(sizeof(LvSlot) << full.level);
   llc = (ListSlot*)reserve_pages(sizeof(ListSlot) << full.list);
+  named = (NamedSlot*)reserve_pages(sizeof(NamedSlot) << full.constant);
   cvc = (ConstSlot*)reserve_pages(sizeof(ConstSlot) << full.constant);
   eq_last = (u64*)reserve_pages(sizeof(u64) << full.equal);
   set_places(k);
@@ -1056,6 +1063,7 @@ void FK::clear_closed_caches() {
   memset((void*)shut, 0xFF, sizeof(Shut) << (64 - drop.shut));
   memset((void*)lvc, 0, sizeof(LvSlot) << (64 - drop.level));
   memset((void*)llc, 0, sizeof(ListSlot) << (64 - drop.list));
+  memset((void*)named, 0xFF, sizeof(NamedSlot) << (64 - drop.constant));
   memset((void*)cvc, 0xFF, sizeof(ConstSlot) << (64 - drop.constant));
 }
 

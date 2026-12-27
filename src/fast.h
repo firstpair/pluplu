@@ -239,12 +239,20 @@ struct FK {
   static FORCE_INLINE u64 spot(u64 key, u32 drop) { return (key * 0x9E3779B97F4A7C15ull) >> drop; }
   struct LvSlot { u32 gid, sub, lv, used; };
   LvSlot* lvc = nullptr;      // (export level, substitution) -> level
-  // A constant's row: its list of levels under a substitution, and then its
-  // value. The reader keeps equal lists once, so that the address tells which.
+  // A constant's row, the first of its copies, under a substitution: its value.
+  // Nothing is asked for as often, and three times of four it is here. If not,
+  // its list of levels under the substitution, and then the value of the
+  // constant with that list. The reader keeps equal lists once, so that the
+  // address tells which.
+  struct NamedSlot { u32 row, sub, val, pad; };
   struct ListSlot { const u32* gl; u32 sub, list; };
   struct ConstSlot { u32 name, list, val, pad; };
+  NamedSlot* named = nullptr;
   ListSlot* llc = nullptr;
   ConstSlot* cvc = nullptr;
+  FORCE_INLINE NamedSlot& named_place(u32 row, u32 sub) const {
+    return named[spot((u64)row << 32 | sub, drop.constant)];
+  }
   FORCE_INLINE ListSlot& list_place(const u32* gl, u32 sub) const {
     return llc[spot((u64)(uintptr_t)gl ^ (u64)sub << 40, drop.list)];
   }
@@ -529,9 +537,19 @@ struct FK {
       DCHECK(n.a < (cx >> 32) && top[n.a] > PH);
       return top[n.a];
     }
-    if (w < (1u << SUP_SHIFT)) return eval_closed(row, if_flag(w, F_LPARAM, (u32)cx));
+    if (w < (1u << SUP_SHIFT)) {
+      if ((w & 15u) == T_CONST) return eval_const(row, n, cx);
+      return eval_closed(row, if_flag(w, F_LPARAM, (u32)cx));
+    }
     return eval_open(row, top, cx, wait);
   }
+  FORCE_INLINE V eval_const(u32 row, const Row& n, u64 cx) {
+    const u32 r = first_copy(row, n), sub = if_flag(n.w, F_LPARAM, (u32)cx);
+    const NamedSlot& s = named_place(r, sub);
+    if (LIKELY(s.row == r && s.sub == sub)) return s.val;
+    return eval_const_miss(r, sub);
+  }
+  V eval_const_miss(u32 row, u32 sub);
   FORCE_INLINE Shut& shut_place(u32 row, u32 sub) const {
     return shut[spot((u64)row << 32 | sub, drop.shut)];
   }
@@ -682,7 +700,10 @@ struct FK {
       DCHECK(n.a < (cx >> 32) && top[n.a] > PH);
       return type_of(top[n.a]);
     }
-    if (n.w < (1u << SUP_SHIFT)) return type_closed<CHK>(row, if_flag(n.w, F_LPARAM, (u32)cx));
+    if (n.w < (1u << SUP_SHIFT)) {
+      if ((n.w & 15u) == T_CONST) return type_of(eval_const(row, n, cx));   // there is nothing else to check
+      return type_closed<CHK>(row, if_flag(n.w, F_LPARAM, (u32)cx));
+    }
     return type_open<CHK>(row, top, cx, wait);
   }
   template <bool CHK> V type_closed(u32 row, u32 sub);
