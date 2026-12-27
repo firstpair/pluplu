@@ -368,7 +368,37 @@ template <bool CHK> V FK::type_app(u32 row, const V* top, u64 cx) {
   }
   V* const mine = fsp;
 
+  // An immediately applied lambda with a large frame need not become
+  // a closure. Check its body under a fresh local before substituting.
+  if (CHK && n == 1 && row_tag(fn) == T_LAM && (node_sup(G.nodes[fn].w) & SUP_OVF)) {
+    const Row& b = G.nodes[fn];
+    ensure_sort(type_row<true>(b.a, top, cx));
+    const u32 open0 = open_ty.n;
+    V* t = grow_frame(top, cx, 1) - 1;
+    const bool used = reads0(b.b);
+    *t = used ? open_local(eval(b.a, top, cx)) : PH;
+    V B = type_row<true>(b.b, t, cx + CELL);
+    close_locals(open0);
+    const bool dependent = used && is_open(B);
+    *t = check_arg(ar[0], top, cx, b.a, top, cx, dependent);
+    if (dependent) B = type_row<false>(b.b, t, cx + CELL);
+    fsp = save;
+    return B;
+  }
+
   V T = type_row<CHK>(fn, top, cx);
+  // For f : A → A → B and the very same lambda in both positions, one
+  // check suffices. Require the same domain row and no loose variables
+  // in either A or B, so the two binders cannot change their meaning.
+  if (CHK && n == 2 && ar[0] == ar[1] && row_tag(ar[0]) == T_LAM && tag(T) == V_PI) {
+    const Row& first = G.nodes[at(T).a];
+    const Row& second = G.nodes[first.b];
+    if (node_tag(second.w) == T_PI && first.a == second.a && closed_row(first.a) && closed_row(second.b)) {
+      check_fun(ar[0], top, cx, dom(T));
+      fsp = save;
+      return eval(second.b, nullptr, at(T).w >> VSUB_SHIFT);
+    }
+  }
   u32 i = n;                  // the next argument is ar[i - 1]
   while (i) {
     T = ensure_pi(T);
@@ -617,8 +647,10 @@ void FK::check_row(u32 row, const V* top, u64 cx, V type) {
 void FK::check_fun(u32 row, const V* top, u64 cx, V type) {
   FK_CHECK_STACK();
   tick();
-  const V p = mk_closure(V_PILAM, row, top, cx);
-  if (!at(p).done) {
+  // As in cached_more, defer copying wide frames until a second visit.
+  const bool cache = !(G.nodes[row].hi & HI_MORE) || tag(type) != V_PI || seen_wide(row, false);
+  const V p = cache ? mk_closure(V_PILAM, row, top, cx) : 0;
+  if (!p || !at(p).done) {
     const V W = is_pi(type) ? type : whnf(type);
     if (tag(W) == V_PI) {
       // Both through their binders, each with its own frame.
@@ -642,11 +674,15 @@ void FK::check_fun(u32 row, const V* top, u64 cx, V type) {
         row = b.b;
         tr = e.b;
       }
-      check_row(row, f, cx, eval(tr, t, tcx));
+      const V expected = eval(tr, t, tcx);
+      fsp = f;  // the type's frame is dead, the body can extend f in place
+      check_row(row, f, cx, expected);
       close_locals(open0);
       fsp = save;
-      at(p).done = 1;
-      put_eq(p, type);
+      if (p) {
+        at(p).done = 1;
+        put_eq(p, type);
+      }
       return;
     }
     type_lam<true>(row, top, cx);
@@ -1074,9 +1110,36 @@ bool FK::is_nat_succ(V v, V* pred) {
   return false;
 }
 
+// Compare (x + m) + n with x + k without evaluating x. For concrete
+// offsets with m + n = k, the two checked equations for Nat.add give
+// the same string of successors on x.
+bool FK::same_sum(V nested, V flat) {
+  const V add = head(flat);
+  V inner = rest(nested)[1];
+  const V x = rest(flat)[1];
+  // Expose an inner addition through instance projections such as HAdd.
+  for (u32 i = 0; i < 8 && !spent(); i++) {
+    if (inner == x || nargs(inner) < 2) return false;
+    if (head(inner) == add && nargs(inner) == 2) {
+      if (rest(inner)[1] != x) return false;
+      V sum;
+      if (!reduce_nat(mk_app2(add, rest(inner)[0], rest(nested)[0]), &sum)) return false;
+      V total = whnf(rest(flat)[0]);
+      return sum == total || (is_nat_zero(sum) && is_nat_zero(total));
+    }
+    if (!can_step(inner)) return false;
+    inner = step(inner);
+  }
+  return false;
+}
+
 int FK::def_eq_offset(V t, V s) {
   if (!P.nat_ok) return Q_UNDEF;
   if (is_nat_zero(t) && is_nat_zero(s)) return Q_TRUE;
+  if (is_nat_op(t) && is_const0(at(t).a, WK.Nat_add) && nargs(s) == 2 && at(s).a == at(t).a &&
+      rest(t)[1] != rest(s)[1] && (nargs(rest(t)[1]) >= 2 || nargs(rest(s)[1]) >= 2)) {
+    if (guess(pair_key(t, s), [&] { return same_sum(t, s) || same_sum(s, t); }) == 1) return Q_TRUE;
+  }
   V pred_t, pred_s;
   if (!is_nat_succ(t, &pred_t)) return Q_UNDEF;
   if (!is_nat_succ(s, &pred_s)) return Q_UNDEF;
@@ -1368,6 +1431,9 @@ bool FK::def_eq_core(V t, V s) {
     const Decl* d = decl_of(at(t).a);
     if (d && d->kind == DK_CTOR && (info(at(t).a) & CI_DATA)) return def_eq_call(t, s);
   }
+
+  if ((is_const0(t, WK.Bool_true) || is_const0(t, WK.Bool_false)) && closed_bool(s, at(t).a)) return true;
+  if ((is_const0(s, WK.Bool_true) || is_const0(s, WK.Bool_false)) && closed_bool(t, at(s).a)) return true;
 
   // Proofs by reflection: a closed t against Bool.true is evaluated outright.
   if ((!is_open(t) || eager_reduce) && is_const(s, WK.Bool_true)) {

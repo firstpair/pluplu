@@ -681,6 +681,36 @@ struct Equations {
   E ap(u32 f, E a, E b) { return K.S.mk_app(K.S.mk_app(c(f), a), b); }
   E ap1(u32 f, E a) { return K.S.mk_app(c(f), a); }
 
+  // For an arbitrary α : Type u and instance, verify the two reductions
+  // on cons. The empty-list case is deliberately left to the definition.
+  bool list_get(u32 name) {
+    const Decl* d = safe_decl(name);
+    if (!d || d->kind != DK_DEF || d->nlp != 1 || !list_shape()) return false;
+    const u32 p = d->lps[0];
+    u32 dom, body, inst, f, a;
+    if (!g_pi(d->type, &dom, &body) || !g_type_of_param(dom, p) ||
+        !g_pi(body, &dom, &body) || !g_app(dom, &inst, &a) || !g_bvar(a, 0) ||
+        !g_pi(body, &dom, &body) || !g_app(dom, &f, &a) ||
+        !g_const_param(f, WK.List, p) || !g_bvar(a, 1) ||
+        !g_pi(body, &dom, &body) || !g_const0(dom, WK.Nat) || !g_bvar(body, 3)) return false;
+    const Row& cls = G.nodes[strip(inst)];
+    if (node_tag(cls.w) != T_CONST || cls.a != find_name_path("Inhabited") ||
+        const_levels(cls)[0] != 1 || !level_is_param_succ(const_levels(cls)[1], p)) return false;
+
+    RStore& S = K.S;
+    Lv u = S.lv.param(p), v = S.lv.succ(u);
+    E alpha = S.new_local(WK.alpha, S.mk_sort(v));
+    auto at_alpha = [&](u32 n) { return S.mk_app(S.mk_const(n, &u, 1), alpha); };
+    E instance = S.new_local(WK.f, S.mk_app(S.mk_const(cls.a, &v, 1), alpha));
+    E head = S.new_local(WK.a, alpha);
+    E tail = S.new_local(WK.t, at_alpha(WK.List));
+    E cons = S.mk_app(S.mk_app(at_alpha(WK.List_cons), head), tail);
+    E get = S.mk_app(at_alpha(name), instance);
+    E lhs = S.mk_app(get, cons);
+    return eq(S.mk_app(lhs, zero), head) &&
+           eq(S.mk_app(lhs, s(x)), S.mk_app(S.mk_app(get, tail), x));
+  }
+
   // The two sides are convertible, by unfolding alone. Anything else, a
   // failure included, means the equation is not established.
   bool eq(E l, E r) {
@@ -756,6 +786,8 @@ void prelude_admit(bool verbose) {
     if (P.op(OP_DIV) && fn_decl(WK.Nat_shiftRight, N, N, N) && Q->eq(Q->ap(WK.Nat_shiftRight, x, Z), x) &&
         Q->eq(Q->ap(WK.Nat_shiftRight, x, S1(y)), Q->ap(WK.Nat_div, Q->ap(WK.Nat_shiftRight, x, y), two)))
       P.native |= 1u << OP_SHR;
+    u32 getter = find_name_path("List.get!Internal");
+    if (Q->list_get(getter)) P.list_get = getter;
     delete Q;
   }
 
@@ -793,6 +825,7 @@ void prelude_admit(bool verbose) {
     fprintf(stderr, "prelude: Nat %s; native:", P.nat_ok ? "ok" : "not Lean's");
     for (u32 i = 0; i < OP_COUNT; i++)
       if (P.op(i)) fprintf(stderr, " %s", names[i]);
+    if (P.list_get != NONE) fprintf(stderr, " listGet");
     static const char* st[3] = {"not Lean's", "ok", "unknown"};
     fprintf(stderr, "; String %s%s; ByteArray %s%s%s%s\n", st[P.str], P.str_by_oflist ? " (ofList)" : "",
             st[P.bytes], P.bytes_data ? " +data" : "", P.ba_size ? " +size" : "", P.ba_get ? " +get" : "");

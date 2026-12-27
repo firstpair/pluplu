@@ -1,0 +1,371 @@
+// Call-by-need reduction for closed Boolean comparisons. Ordinary FK values
+// live for a whole declaration. A large proof by computation can use millions
+// of intermediates even when only a few of them are live. Keep those in a
+// separate heap, and return only a constructor name to the comparison.
+//
+// This is a positive shortcut. It neither infers types nor marks a term as
+// checked. Any operation outside this subset goes back to normal conversion.
+#include "fast.h"
+#include "ref.h"
+
+namespace {
+
+struct Unknown {};
+[[noreturn]] NOINLINE void stop() { throw Unknown{}; }
+
+using Id = u32;
+enum Kind : u32 {
+  ROW, FK_VALUE,               // thunks: export row + environment, or FK value
+  LAMBDA, CTOR, NUM,           // body + environment, constructor + fields, small Nat
+  BIND,                        // thunk + parent
+  MOVED
+};
+struct Cell {
+  Kind kind;
+  u32 x;
+  Id env;
+};
+
+struct Machine {
+  FK& k;
+  explicit Machine(FK& kernel) : k(kernel) {}
+  Vec<Cell> space[2];
+  Vec<Cell>* heap = &space[0];
+  Vec<Id> stack;               // update slot followed by arguments, last argument first
+  // Reuse thunks for closed arguments, including literal lists and numerals.
+  struct Slot { u32 row; Id id; };
+  static constexpr u32 SLOTS = 128;
+  Slot closed[SLOTS] = {};
+  u32 list_row = NONE;
+  Vec<Id> prefix;              // heads seen so far, then the remaining tail
+  bool indexing = false;
+  u32 depth = 0;
+  u32 fuel = 1u << 30;
+  // At most 12 MiB for the two semispaces, plus the argument stack.
+  static constexpr u32 LIMIT = 1u << 19;
+
+  Id alloc(Cell c) {
+    Id i = heap->n;
+    if (UNLIKELY(i >= LIMIT)) stop();
+    heap->push(c);
+    return i;
+  }
+
+  // Only at the top of the evaluation loop. Across a recursive force(),
+  // live references are in stack, closed and prefix. The caller retains only
+  // row numbers, names, numbers and stack offsets. No FK pointer refers back.
+  NOINLINE void collect(Cell& cur) {
+    Vec<Cell>& to = heap == &space[0] ? space[1] : space[0];
+    to.clear();
+    to.reserve(LIMIT);  // each source cell is copied at most once
+    to.push({});
+    auto copy = [&](Id i) -> Id {
+      if (!i) return 0;
+      Cell& c = (*heap)[i];
+      if (c.kind != MOVED) {
+        to.push(c);
+        c = {MOVED, to.n - 1, 0};
+      }
+      return c.x;
+    };
+    cur.env = copy(cur.env);
+    for (Id& i : stack) i = copy(i);
+    for (Slot& s : closed) s.id = copy(s.id);
+    for (Id& i : prefix) i = copy(i);
+    for (u32 i = 1; i < to.n; i++) {
+      Cell& c = to[i];
+      c.env = copy(c.env);
+      if (c.kind == BIND) c.x = copy(c.x);
+    }
+    heap = &to;
+    if (to.n > LIMIT / 2) stop();
+  }
+
+  Id extend(u32 body, Id val, Id env) {
+    u32 mask = node_sup(G.nodes[body].w);
+    if (!mask) return 0;
+    return alloc({BIND, mask & 1 ? val : 0, mask > 1 ? env : 0});
+  }
+
+  Id lookup(Id env, u32 i) {
+    if (i >= 4096) stop();
+    while (env) {
+      Cell c = (*heap)[env];
+      if (c.kind != BIND) stop();
+      if (!i) {
+        if (!c.x) stop();
+        return c.x;
+      }
+      i--;
+      env = c.env;
+    }
+    stop();
+  }
+
+  // FK stores a closure's captures in order of the set bits, including
+  // variables used only by its domain. Rebuild the slots of its own row.
+  Id captures(V v) {
+    u64 mask = k.reads(k.at(v).a);
+    if (mask >> 63) stop();
+    u32 n = __builtin_popcountll(mask);
+    Id env = 0;
+    for (u32 i = mask ? 64 - __builtin_clzll(mask) : 0; i; i--) {
+      Id x = (mask >> (i - 1)) & 1 ? alloc({FK_VALUE, k.rest(v)[--n], 0}) : 0;
+      env = alloc({BIND, x, env});
+    }
+    return env;
+  }
+
+  Id delay(u32 row, Id env) {
+    const Row& t = G.nodes[row];
+    if (node_tag(t.w) == T_BVAR) return lookup(env, t.a);
+    if (node_sup(t.w)) return alloc({ROW, row, env});
+    if (t.w & F_LPARAM) return alloc({ROW, row, 0});
+    Slot& s = closed[row % SLOTS];
+    if (!s.id || s.row != row) s = {row, alloc({ROW, row, 0})};
+    return s.id;
+  }
+
+  // Constructor fields are in declaration order. Projection skips the
+  // parameters. A recursor supplies its own parameters to the rule.
+  Cell project(u32 name, u32 idx, Id object) {
+    Cell c = force(object);
+    if (c.kind != CTOR) stop();
+    const Decl* ctor = k.find(c.x);
+    if (!ctor || ctor->kind != DK_CTOR || ctor->n1 != name || idx >= ctor->n4) stop();
+    return (*heap)[lookup(c.env, idx)];
+  }
+
+  // Erasing universes is harmless for beta, zeta, delta and projections.
+  // For iota require a major premise in a syntactic successor sort, so
+  // it can never be a proof at any instantiation. Skip K and eta entirely.
+  Cell iota(const Decl* rec, u32 count) {
+    u64 fixed = (u64)rec->n1 + rec->n3 + rec->n4;
+    u64 pos = fixed + rec->n2;
+    if (pos >= count || (rec->flags & RF_K)) stop();
+    const Decl* ind = k.find(k.major_induct(rec));
+    if (!ind || ind->kind != DK_INDUCT || (k.format >= 32 && !(ind->flags & IF_LARGE_ELIM))) stop();
+    u32 type = ind->type;
+    while (node_tag(G.nodes[type].w) == T_PI) type = G.nodes[type].b;
+    const Row& sort = G.nodes[type];
+    if (node_tag(sort.w) != T_SORT || G.levels[sort.a].kind != L_SUCC) stop();
+
+    Cell major = force(stack[stack.n - 1 - pos]);
+    if (major.kind == NUM) {
+      if (!P.nat_ok || ind->name != WK.Nat) stop();
+      if (!major.x) major = {CTOR, WK.Nat_zero, 0};
+      else major = {CTOR, WK.Nat_succ, alloc({BIND, alloc({NUM, major.x - 1, 0}), 0})};
+    }
+    if (major.kind != CTOR) stop();
+    const Decl* ctor = k.find(major.x);
+    if (!ctor || ctor->kind != DK_CTOR || ctor->n1 != ind->name) stop();
+    const u32* rules = rec->ext + 1 + rec->ext[0];
+    const u32* rule = rules + 1;
+    u32 left = rules[0];
+    while (left && rule[0] != major.x) { rule += 3; left--; }
+    if (!left || rule[1] != ctor->n4) stop();
+    u32 body = rule[2];
+    Id env = 0;
+    auto bind = [&](Id arg) {
+      const Row& n = G.nodes[body];
+      if (node_tag(n.w) != T_LAM) stop();
+      env = extend(n.b, arg, env);
+      body = n.b;
+    };
+    // As in FK::ind_reduce: parameters, motives, minors, then fields.
+    // Drop the indices and major premise. Leave any extra arguments pending.
+    for (u32 i = 0; i < fixed; i++) bind(stack.pop());
+    stack.n -= rec->n2 + 1;
+    for (Id f = major.env; f; f = (*heap)[f].env) bind((*heap)[f].x);
+    return {ROW, body, env};
+  }
+
+  u32 number(Id id) {
+    Cell v = force(id);
+    if (v.kind != NUM) stop();
+    return v.x;
+  }
+
+  // Only use native operations admitted by this export's prelude.
+  // If an operation is not admitted the regular delta rule still applies.
+  bool nat_op(u32 name, Cell& out) {
+    NatOp op;
+    if (name == WK.Nat_add) op = OP_ADD;
+    else if (name == WK.Nat_sub) op = OP_SUB;
+    else if (name == WK.Nat_mul) op = OP_MUL;
+    else if (name == WK.Nat_mod) op = OP_MOD;
+    else if (name == WK.Nat_div) op = OP_DIV;
+    else if (name == WK.Nat_beq) op = OP_BEQ;
+    else if (name == WK.Nat_ble) op = OP_BLE;
+    else return false;
+    if (!P.op(op)) return false;
+    u32 a = number(stack.pop());
+    u32 b = number(stack.pop());
+    u32 x;
+    switch (op) {
+      case OP_ADD: if (__builtin_add_overflow(a, b, &x)) stop(); break;
+      case OP_SUB: x = a > b ? a - b : 0; break;
+      case OP_MUL: if (__builtin_mul_overflow(a, b, &x)) stop(); break;
+      case OP_MOD: x = b ? a % b : a; break;
+      case OP_DIV: x = b ? a / b : 0; break;
+      case OP_BEQ: case OP_BLE:
+        out = {CTOR, (op == OP_BEQ ? a == b : a <= b) ? WK.Bool_true : WK.Bool_false, 0};
+        return true;
+      default: stop();
+    }
+    out = {NUM, x, 0};
+    return true;
+  }
+
+  // get (a :: as) 0 = a, get (a :: as) (i+1) = get as i.
+  // The reference kernel has checked these equations with variables.
+  // Index just the demanded prefix of one closed list. A nested lookup
+  // during a force uses the ordinary rules, leaving this prefix alone.
+  bool list_get(Cell& out) {
+    const Cell xs = (*heap)[stack[stack.n - 3]];
+    if (xs.kind != ROW || xs.env || !k.closed_row(xs.x) || (G.nodes[xs.x].w & F_LPARAM)) return false;
+    const u32 row = xs.x;
+    // The index itself can require other lookups. Evaluate it first,
+    // then read the (possibly relocated) list argument from the stack.
+    u32 i = number(stack[stack.n - 4]);
+    if (i >= LIMIT / 8) stop();
+    if (list_row != row) {
+      list_row = row;
+      prefix.clear();
+      prefix.push(stack[stack.n - 3]);
+    }
+    indexing = true;
+    while (prefix.n <= i + 1) {
+      k.tick();
+      Cell list = force(prefix.back());
+      if (list.kind != CTOR || list.x != WK.List_cons) stop();
+      prefix.back() = lookup(list.env, 0);
+      prefix.push(lookup(list.env, 1));
+    }
+    indexing = false;
+    stack.n -= 4;
+    out = (*heap)[prefix[i]];
+    return true;
+  }
+
+  Cell constant(u32 name, u32 levels, u32 count) {
+    const Decl* d = k.find(name);
+    if (!d || d->nlp != levels) stop();
+    if (P.nat_ok && levels == 0) {
+      if (count == 0 && name == WK.Nat_zero) return {NUM, 0, 0};
+      if (count == 1 && name == WK.Nat_succ) {
+        u32 x = number(stack.pop());
+        if (x == NONE) stop();
+        return {NUM, x + 1, 0};
+      }
+      Cell v;
+      if (count == 2 && nat_op(name, v)) return v;
+    }
+    if (name == P.list_get && count >= 4 && !indexing) {
+      Cell v;
+      if (list_get(v)) return v;
+    }
+    if (d->kind == DK_DEF) return {ROW, d->value, 0};
+    if (d->kind == DK_REC) return iota(d, count);
+    if (d->kind != DK_CTOR || (u64)d->n3 + d->n4 != count) stop();
+    stack.n -= d->n3;
+    Id fields = 0;
+    for (u32 i = 0; i < d->n4; i++) fields = alloc({BIND, stack[stack.n - d->n4 + i], fields});
+    stack.n -= d->n4;
+    return {CTOR, name, fields};
+  }
+
+  Cell force(Id id) {
+    Cell cur = (*heap)[id];
+    if (cur.kind == CTOR || cur.kind == NUM || cur.kind == LAMBDA) return cur;
+    CHECK_STACK();
+    if (++depth > 8192) stop();
+    stack.push(id);
+    const u32 base = stack.n;
+    for (;;) {
+      if (UNLIKELY(!fuel-- || stack.n > LIMIT)) stop();
+      k.tick();
+      if (UNLIKELY(heap->n > LIMIT * 3 / 4)) collect(cur);
+      switch (cur.kind) {
+        case FK_VALUE: {
+          V v = cur.x;
+          const Val& n = k.at(v);
+          switch (k.tag(v)) {
+            case V_APP:
+              if (k.nargs(v) > 4096) stop();
+              for (u32 i = 0; i < k.nargs(v); i++) stack.push(alloc({FK_VALUE, k.rest(v)[i], 0}));
+              cur = {FK_VALUE, n.a, 0};
+              break;
+            case V_CONST: cur = constant(n.a, k.LP[n.b], stack.n - base); break;
+            case V_LAM: cur = {LAMBDA, k.body_row(v), captures(v)}; break;
+            case V_NAT:
+              if (!P.nat_ok || !k.nat_small(v) || n.b) stop();
+              cur = {NUM, n.a, 0};
+              break;
+            case V_PROJ: cur = project(n.a, k.field(v), alloc({FK_VALUE, n.b, 0})); break;
+            default: stop();
+          }
+          break;
+        }
+        case ROW: {
+          const Row& n = G.nodes[cur.x];
+          switch (node_tag(n.w)) {
+            case T_APP: stack.push(delay(n.b, cur.env)); cur.x = n.a; break;
+            case T_CONST: cur = constant(n.a, const_levels(n)[0], stack.n - base); break;
+            case T_BVAR: cur = force(lookup(cur.env, n.a)); break;
+            case T_LAM:
+              if (stack.n > base) cur = {ROW, n.b, extend(n.b, stack.pop(), cur.env)};
+              else cur = {LAMBDA, n.b, cur.env};
+              break;
+            case T_LET: cur = {ROW, n.c, extend(n.c, delay(n.b, cur.env), cur.env)}; break;
+            case T_PROJ: cur = project(n.a, n.b, delay(n.c, cur.env)); break;
+            case T_MDATA: cur.x = n.a; break;
+            case T_NAT:
+              if (!P.nat_ok || (n.w & F_X) || n.b) stop();
+              cur = {NUM, n.a, 0};
+              break;
+            default: stop();
+          }
+          break;
+        }
+        case LAMBDA:
+          if (stack.n == base) goto done;
+          cur.env = extend(cur.x, stack.pop(), cur.env);
+          cur.kind = ROW;
+          break;
+        case NUM: case CTOR:
+          if (stack.n != base) stop();
+          goto done;
+        default: stop();
+      }
+    }
+  done:
+    // Memoizing a whole constructor can retain every prior iteration via
+    // its delayed proof fields. Keep the original thunk in that case.
+    Id slot = stack.pop();
+    if (cur.kind != CTOR || !cur.env) (*heap)[slot] = cur;
+    depth--;
+    return cur;
+  }
+};
+} // namespace
+
+bool FK::closed_bool(V v, u32 expected) {
+  if (tag(v) != V_APP || is_open(v) || probing || step_hard != step_limit || at(v).whnf) return false;
+  // A decision procedure can enumerate a large finite domain. For other
+  // Bool computations the ordinary kernel typically shares more work.
+  // This name only chooses the strategy. We still reduce its actual body.
+  if (!is_const(at(v).a, WK.Decidable_decide)) return false;
+  // A name alone cannot identify a constructor application if it has
+  // parameters, fields or universe arguments. Exports supply their own Bool.
+  const Decl* d = find(expected);
+  if (!d || d->kind != DK_CTOR || d->n1 != WK.Bool || d->nlp || d->n3 || d->n4) return false;
+  Machine machine(*this);
+  try {
+    machine.alloc({});  // 0 is the empty environment
+    Cell c = machine.force(machine.alloc({FK_VALUE, v, 0}));
+    return c.kind == CTOR && c.x == expected && !c.env;
+  } catch (Unknown&) {
+    return false;
+  }
+}

@@ -44,6 +44,17 @@ def export(case):
     A, B = axiom(1, type0), axiom(2, type0)
     a, b = axiom(3, A), axiom(4, B)
     ident = binder("lam", A, var)
+    if case.startswith("shared"):
+        # Identical lambdas can be checked once only when both domains agree.
+        fn = binder("forallE", A, A)
+        other = binder("forallE", B, B) if case == "shared different domains" else fn
+        combine = axiom(5, binder("forallE", fn, binder("forallE", other, A)))
+        bad = binder("lam", A, b)
+        left = bad if case == "shared invalid body" else ident
+        right = bad if case == "shared different arguments" else left
+        define(6, fn, ident)
+        define(7, A, app(app(combine, left), right))
+        return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
     multi = case in ("three arguments", "bad middle", "bad last")
     # Either (X : Type) → X → B → X or (X : Type) → X.
     result = binder("forallE", var, binder("forallE", B, expr("bvar", 2))) if multi else var
@@ -62,6 +73,20 @@ def export(case):
         define(6, A, app(ident, a))
         arg = b if case == "wrong argument" else app(ident, a)
         define(7, B if case == "wrong result" else A, app(ident, arg))
+    elif case.startswith("wide"):
+        # Under X : Type and 70 intervening binders, apply a function of
+        # Y : Type to X. The inner function returns a Y and ignores an X.
+        # Requiring a Y instead of an X would work only after substitution.
+        outer = expr("bvar", 72 if case == "wide loose variable" else 71)
+        domain = var if case == "wide invalid generic body" else outer
+        inner = binder("lam", domain, app(pick, expr("bvar", 1)))
+        fn = binder("lam", type0, app(inner, app(pick, outer)))
+        body = app(fn, b if case == "wide wrong argument" else expr("bvar", 70))
+        for _ in range(70):
+            body = app(binder("lam", A, body), a)
+        fn = binder("lam", type0, body)
+        define(6, A, app(fn, A))
+        define(7, A if case == "wide wrong result" else B, app(fn, B))
     elif case == "invalid generic body":
         # (fun X : Type => (fun x : A => x) (pick X)) A
         # Checking only the body after applying it to A would miss the error.
@@ -92,9 +117,12 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith("PLU_")}
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.ndjson"
-        good = ("identity", "dependent", "three arguments", "exposed function")
+        good = ("identity", "dependent", "three arguments", "exposed function",
+                "wide dependent", "shared arguments")
         bad = ("wrong argument", "wrong result", "invalid generic body",
-               "wrong dependent result", "bad middle", "bad last")
+               "wrong dependent result", "bad middle", "bad last", "wide invalid generic body",
+               "wide wrong argument", "wide wrong result", "wide loose variable",
+               "shared different domains", "shared invalid body", "shared different arguments")
         for case in good + bad:
             expected = 0 if case in good else 1
             path.write_text(export(case))
@@ -105,18 +133,20 @@ def main():
                       dict(env, PLU_BOTH="1", PLU_FAST="1", **extra), both=True)
             print("ok", case)
 
-    # Bound the steps taken rather than elapsed time so a slow runner can
-    # still catch quadratic re-inference. A fallback would hide the regression.
-    ladder = Path(".data/arena/good/perf/beta-ladder.ndjson")
-    if ladder.exists():
-        p = subprocess.run([binary, "-j", "1", "-v", ladder], capture_output=True,
-                           env=dict(env, PLU_FAST="1", PLU_STEPS="50000"),
-                           text=True, timeout=30)
-        if p.returncode or "fast kernel: 8 accepted, 0 given up" not in p.stderr:
-            raise SystemExit(f"beta-ladder missed its budget of steps\n{p.stderr}")
-        print("ok beta-ladder within 50,000 steps")
-    else:
-        print("skip beta-ladder (Arena data unavailable)")
+    # Bound allocated values, or the steps taken, rather than elapsed time so a
+    # slow runner can still catch quadratic re-inference. A fallback would hide
+    # the regression.
+    for case, count, limit in [("beta-ladder", 8, dict(PLU_STEPS="50000")),
+                               ("app-lam", 16, dict(PLU_VALUE_CAP="50000"))]:
+        path = Path(".data/arena/good/perf") / (case + ".ndjson")
+        if not path.exists():
+            print(f"skip {case} (Arena data unavailable)")
+            continue
+        p = subprocess.run([binary, "-j", "1", "-v", path], capture_output=True,
+                           env=dict(env, PLU_FAST="1", **limit), text=True, timeout=30)
+        if p.returncode or f"fast kernel: {count} accepted, 0 given up" not in p.stderr:
+            raise SystemExit(f"{case} missed its budget\n{p.stderr}")
+        print(f"ok {case} within {limit}")
 
 
 if __name__ == "__main__":
