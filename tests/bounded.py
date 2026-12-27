@@ -73,10 +73,13 @@ def example(case, want, opaque=False):
         size, op, a, b, relation, target = case
         n = lit(size)
         bound = call("Nat.lt", var, n)
-        index = expr(bvar=1)
+        nested = "j" in (a, b, target)
+        index = expr(bvar=3 if nested else 1)
 
         def arg(x):
-            return index if x == "i" else lit(x)
+            if x == "i":
+                return index
+            return expr(bvar=1) if x == "j" else lit(x)
 
         def bind(body, kind="lam"):
             return binder(kind, nat, binder(kind, bound, body))
@@ -87,6 +90,9 @@ def example(case, want, opaque=False):
             prop, h = call("Nat.le", lhs, rhs), call("Nat.decLe", lhs, rhs)
         else:
             prop, h = call("Eq", nat, lhs, rhs, us=[one]), call("Nat.decEq", lhs, rhs)
+        if nested:
+            h = call(BALL, n, bind(prop), bind(h))
+            prop = bind(prop, "forallE")
         inst = call(BALL, n, bind(prop), bind(h))
         actual = call("Decidable.decide", bind(prop, "forallE"), inst)
         boolean, expected = call("Bool"), call("Bool.true" if want else "Bool.false")
@@ -113,6 +119,10 @@ def main():
         ((6, "div", "i", 5, "eq", 0), False),
         ((6, "", "i", 0, "eq", 6), False),
         ((6, "", "i", 0, "eq", "i"), True),
+        # Equal bounds do not make two independently bound indices equal.
+        ((6, "", "i", 0, "eq", "j"), False),
+        ((6, "", "i", 0, "le", "j"), False),
+        ((6, "mul", "i", 0, "le", "j"), True),
         ((6, "", "i", 0, "le", 5), True),
         ((6, "", "i", 0, "le", 4), False),
         ((6, "", 6, 0, "le", "i"), False),
