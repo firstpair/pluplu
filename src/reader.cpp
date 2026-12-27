@@ -371,7 +371,24 @@ FORCE_INLINE u32 newest(u32 a, u32 b) { return (i32)a > (i32)b ? a : b; }   // V
 // for another chunk may be finished by several threads at once. They find the
 // same, but only the first may write it (LATE): a record with this row may be
 // checked as soon as one of them is done, and a kernel reads it then.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define PLU_TSAN 1
+#endif
+#endif
 template <bool LATE> FORCE_INLINE void set_field(u32& dst, u32 was, u32 v) {
+#ifdef PLU_TSAN
+  // ThreadSanitizer takes a compare-and-exchange for a write also when it
+  // changes nothing. So there it is done in steps, one thread at a time. The
+  // lock is relaxed: it must not hide that something else is out of order.
+  if (LATE) {
+    static u32 busy = 0;
+    while (__atomic_exchange_n(&busy, 1, __ATOMIC_RELAXED)) {}
+    if (__atomic_load_n(&dst, __ATOMIC_ACQUIRE) == was) __atomic_store_n(&dst, v, __ATOMIC_RELEASE);
+    __atomic_store_n(&busy, 0, __ATOMIC_RELAXED);
+    return;
+  }
+#endif
   if (LATE) __atomic_compare_exchange_n(&dst, &was, v, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   else __atomic_store_n(&dst, v, __ATOMIC_RELEASE);
 }

@@ -680,7 +680,9 @@ const FK::RdSlot* FK::wide_reads(u32 row) {
     far_stk.n = base;
     far_stk.append(both.d, both.n);
   };
-  const Row n = G.nodes[row];
+  // Not a copy of the whole row: while a file is read, links are written into
+  // `rep` and into an application's `c`.
+  const Row& n = G.nodes[row];
   switch (node_tag(n.w)) {
     case T_BVAR:
       if (n.a < 63) m = 1ull << n.a;
