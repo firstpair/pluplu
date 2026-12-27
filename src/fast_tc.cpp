@@ -368,7 +368,37 @@ template <bool CHK> V FK::type_app(u32 row, const V* top, u64 cx) {
   }
   V* const mine = fsp;
 
+  // An immediately applied lambda with a large frame need not become
+  // a closure. Check its body under a fresh local before substituting.
+  if (CHK && n == 1 && row_tag(fn) == T_LAM && (node_sup(G.nodes[fn].w) & SUP_OVF)) {
+    const Row& b = G.nodes[fn];
+    ensure_sort(type_row<true>(b.a, top, cx));
+    const u32 open0 = open_ty.n;
+    V* t = grow_frame(top, cx, 1) - 1;
+    const bool used = reads0(b.b);
+    *t = used ? open_local(eval(b.a, top, cx)) : PH;
+    V B = type_row<true>(b.b, t, cx + CELL);
+    close_locals(open0);
+    const bool dependent = used && is_open(B);
+    *t = check_arg(ar[0], top, cx, b.a, top, cx, dependent);
+    if (dependent) B = type_row<false>(b.b, t, cx + CELL);
+    fsp = save;
+    return B;
+  }
+
   V T = type_row<CHK>(fn, top, cx);
+  // For f : A → A → B and the very same lambda in both positions, one
+  // check suffices. Require the same domain row and no loose variables
+  // in either A or B, so the two binders cannot change their meaning.
+  if (CHK && n == 2 && ar[0] == ar[1] && row_tag(ar[0]) == T_LAM && tag(T) == V_PI) {
+    const Row& first = G.nodes[at(T).a];
+    const Row& second = G.nodes[first.b];
+    if (node_tag(second.w) == T_PI && first.a == second.a && closed_row(first.a) && closed_row(second.b)) {
+      check_fun(ar[0], top, cx, dom(T));
+      fsp = save;
+      return eval(second.b, nullptr, at(T).w >> VSUB_SHIFT);
+    }
+  }
   u32 i = n;                  // the next argument is ar[i - 1]
   while (i) {
     T = ensure_pi(T);
@@ -610,8 +640,10 @@ void FK::check_row(u32 row, const V* top, u64 cx, V type) {
 void FK::check_fun(u32 row, const V* top, u64 cx, V type) {
   FK_CHECK_STACK();
   tick();
-  const V p = mk_closure(V_PILAM, row, top, cx);
-  if (!at(p).done) {
+  // As in cached_more, defer copying wide frames until a second visit.
+  const bool cache = !(G.nodes[row].hi & HI_MORE) || tag(type) != V_PI || seen_wide(row, false);
+  const V p = cache ? mk_closure(V_PILAM, row, top, cx) : 0;
+  if (!p || !at(p).done) {
     const V W = is_pi(type) ? type : whnf(type);
     if (tag(W) == V_PI) {
       // Both through their binders, each with its own frame.
@@ -637,11 +669,15 @@ void FK::check_fun(u32 row, const V* top, u64 cx, V type) {
         row = b.b;
         tr = e.b;
       }
-      check_row(row, f, cx, eval(tr, t, tcx));
+      const V expected = eval(tr, t, tcx);
+      fsp = f;  // the type's frame is dead, the body can extend f in place
+      check_row(row, f, cx, expected);
       close_locals(open0);
       fsp = save;
-      at(p).done = 1;
-      put_eq(p, type);
+      if (p) {
+        at(p).done = 1;
+        put_eq(p, type);
+      }
       return;
     }
     type_lam<true>(row, top, cx);

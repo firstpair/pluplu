@@ -289,17 +289,34 @@ V FK::beta(V v) {
     row = G.nodes[row].b;
     k++;
   } while (k < n && node_tag(G.nodes[row].w) == T_LAM);
-  V r;
+  V* const save = fsp;
+  u64 cx;
+  const V* top;
   if (closed_row(at(f).a)) {
-    r = eval(row, as + (n - k), (u64)k << 32 | at(f).w >> VSUB_SHIFT);
+    top = as + (n - k);
+    cx = (u64)k << 32 | at(f).w >> VSUB_SHIFT;
   } else {
-    V* const save = fsp;
-    u64 cx;
     V* t = open_frame(f, k, &cx) - k;
     for (u32 i = 0; i < k; i++) t[i] = as[n - k + i];
-    r = eval(row, t, cx + k * CELL);
-    fsp = save;
+    cx += k * CELL;
+    top = t;
   }
+  // Keep extending the frame while the next beta step is visible in
+  // the body. Closing over the entire prefix at each step is quadratic.
+  while (node_tag(G.nodes[row].w) == T_APP) {
+    const Row& app = G.nodes[row];
+    const Row& fn = G.nodes[app.a];
+    if (node_tag(fn.w) != T_LAM) break;
+    tick();
+    const V arg = reads0(fn.b) ? eval(app.b, top, cx) : PH;
+    V* t = grow_frame(top, cx, 1) - 1;
+    *t = arg;
+    top = t;
+    cx += CELL;
+    row = fn.b;
+  }
+  V r = eval(row, top, cx);
+  fsp = save;
   return mk_app(r, as, n - k);
 }
 

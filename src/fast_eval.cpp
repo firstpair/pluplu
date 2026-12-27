@@ -430,6 +430,35 @@ u32 FK::sub_of(V c) {
 // Which variables a row reads, for those that read one from the 23rd on. Kept
 // for good, whatever values come and go: it depends on the file alone.
 
+// HI_MORE can persist even after all variables have been bound. To find
+// that a row is closed, track just the highest loose variable. Computing
+// the full set at each binder can take quadratic space.
+u32 FK::frame_width(u32 row) {
+  const Row& n = G.nodes[row];
+  if (!(n.hi & HI_MORE)) {
+    const u64 m = reads(row);
+    return m ? 64 - __builtin_clzll(m) : 0;
+  }
+  if (u32* w = widths.find(row)) return *w;
+  FK_CHECK_STACK();
+  u32 width = 0;
+  auto part = [&](u32 child, u32 under) {
+    u32 w = frame_width(child);
+    if (w > under && w - under > width) width = w - under;
+  };
+  switch (node_tag(n.w)) {
+    case T_BVAR: width = n.a == NONE ? NONE : n.a + 1; break;
+    case T_APP: part(n.a, 0); part(n.b, 0); break;
+    case T_LAM: case T_PI: part(n.a, 0); part(n.b, 1); break;
+    case T_LET: part(n.a, 0); part(n.b, 0); part(n.c, 1); break;
+    case T_PROJ: part(n.c, 0); break;
+    case T_MDATA: part(n.a, 0); break;
+    default: fast_fail("unexpected wide row");
+  }
+  widths.put(row, width);
+  return width;
+}
+
 const FK::RdSlot* FK::wide_reads(u32 row) {
   u32 i = (row * 0x9E3779B1u) >> 7 & rd_mask;
   while (rds[i].row != NONE) {
@@ -763,6 +792,7 @@ void FK::init() {
 
 // Drop the values that mention a local, and all that names one.
 void FK::reset_open() {
+  wide_seen.clear();
   Tier& T = tier[1];
   st.open_resets++;
   st.values += T.count;
