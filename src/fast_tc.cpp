@@ -1596,6 +1596,7 @@ u32 FK::check_block(u32 task) {
   if (task < tasks_seen) return 0;
   for (u32 i = 0; i < left; i++)
     if (G.decls[at + i].safety != SAFE || well_known(G.decls[at + i].name)) return 0;
+  const u64 decls = st.decls, accepted = st.accepted;   // both count whole records
   bool ok = true;
   while (ok && done < 3) {
     hidden_at = at;
@@ -1606,6 +1607,8 @@ u32 FK::check_block(u32 task) {
     done += ok;
   }
   hidden_n = 0;
+  st.decls = decls;
+  st.accepted = accepted;
   if (!ok) reset_session();   // a value may say that one of the block is unknown
   return done;
 }
