@@ -35,6 +35,25 @@ struct Declined {};
 extern thread_local bool g_decline_throws;
 extern thread_local char g_decline_msg[160];
 [[noreturn]] void decline(const char* fmt, ...);
+// Has the stack grown below this limit? Asked by the address of a local, for
+// FTLC inlines nothing into a function that asks where its own frame is, and
+// the functions that need this check are the busiest. Only the address
+// sanitizer may keep a local somewhere else.
+#if defined(__SANITIZE_ADDRESS__)
+#define STACK_BY_FRAME 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define STACK_BY_FRAME 1
+#endif
+#endif
+FORCE_INLINE bool stack_below(const char* limit) {
+#ifdef STACK_BY_FRAME
+  return (uintptr_t)__builtin_frame_address(0) < (uintptr_t)limit;
+#else
+  char here;
+  return (uintptr_t)&here < (uintptr_t)limit;
+#endif
+}
 // An internal invariant failed: a bug. Aborts.
 [[noreturn]] void bug(const char* file, int line, const char* what);
 #define CHECK(c) do { if (UNLIKELY(!(c))) bug(__FILE__, __LINE__, #c); } while (0)

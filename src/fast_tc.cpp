@@ -350,9 +350,63 @@ template <bool CHK> V FK::type_miss(u32 row, const V* top, u64 cx) {
 template V FK::type_closed<false>(u32 row, u32 sub);
 template V FK::type_open<false>(u32 row, const V* top, u64 cx);
 
+static bool is_eager_reduce(u32 row) {
+  // eagerReduce applied to its type and value
+  if (row_tag(row) != T_APP) return false;
+  row = G.nodes[row].a;
+  if (row_tag(row) != T_APP) return false;
+  row = G.nodes[row].a;
+  return row_tag(row) == T_CONST && G.nodes[row].a == WK.eagerReduce;
+}
+
+// Check an argument against its binder's domain. Returns its value, or the
+// placeholder if no later type mentions it.
+FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need) {
+  const u32 w = G.nodes[row].w;
+  V x = PH, A;
+  switch (w & 15u) {
+    case T_BVAR:
+      x = top[G.nodes[row].a];
+      A = type_of(x);
+      break;
+    case T_LAM:
+      check_fun(row, top, cx, eval(dom_row, dtop, dcx));
+      return need ? eval(row, top, cx) : PH;
+    default:
+      if (need) {
+        const u64 before = left_out;
+        x = eval(row, top, cx);
+        const bool all = left_out == before;
+        const u32 ty = at(x).ty;
+        if ((ty & TY_CHECKED) && all) {
+          count_hit();
+          A = ty & ID_MASK;
+          break;
+        }
+        A = type_row<true>(row, top, cx);
+        if (all && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
+      } else {
+        A = type_row<true>(row, top, cx);
+      }
+  }
+  const V D = eval(dom_row, dtop, dcx);
+  if (LIKELY(A == D)) return x;
+  bool ok;
+  if (UNLIKELY(is_eager_reduce(row))) {
+    const bool saved = eager_reduce;
+    eager_reduce = true;
+    ok = def_eq(A, D);
+    eager_reduce = saved;
+  } else {
+    ok = def_eq(A, D);
+  }
+  if (!ok) fast_fail("application type mismatch");
+  return x;
+}
+
 static const u32 ARGS_INLINE = 24;
 
-template <bool CHK> V FK::type_app(u32 row, const V* top, u64 cx) {
+template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
   V* const save = fsp;
   // The rows of the arguments, last first.
   u32 small[ARGS_INLINE];
@@ -460,58 +514,21 @@ template <bool CHK> V FK::type_app(u32 row, const V* top, u64 cx) {
   return T;
 }
 
-static bool is_eager_reduce(u32 row) {
-  // eagerReduce applied to its type and value
-  if (row_tag(row) != T_APP) return false;
-  row = G.nodes[row].a;
-  if (row_tag(row) != T_APP) return false;
-  row = G.nodes[row].a;
-  return row_tag(row) == T_CONST && G.nodes[row].a == WK.eagerReduce;
-}
-
-// Check an argument against its binder's domain. Returns its value, or the
-// placeholder if no later type mentions it.
-V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need) {
-  const u32 w = G.nodes[row].w;
-  V x = PH, A;
-  switch (w & 15u) {
-    case T_BVAR:
-      x = top[G.nodes[row].a];
-      A = type_of(x);
-      break;
-    case T_LAM:
-      check_fun(row, top, cx, eval(dom_row, dtop, dcx));
-      return need ? eval(row, top, cx) : PH;
-    default:
-      if (need) {
-        const u64 before = left_out;
-        x = eval(row, top, cx);
-        const bool all = left_out == before;
-        const u32 ty = at(x).ty;
-        if ((ty & TY_CHECKED) && all) {
-          count_hit();
-          A = ty & ID_MASK;
-          break;
-        }
-        A = type_row<true>(row, top, cx);
-        if (all && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
-      } else {
-        A = type_row<true>(row, top, cx);
-      }
-  }
-  const V D = eval(dom_row, dtop, dcx);
-  if (LIKELY(A == D)) return x;
-  bool ok;
-  if (UNLIKELY(is_eager_reduce(row))) {
-    const bool saved = eager_reduce;
-    eager_reduce = true;
-    ok = def_eq(A, D);
-    eager_reduce = saved;
+// An open row whose type is not known to be right is nearly always an application.
+template <> NOINLINE V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi) {
+  V v;
+  if (LIKELY(row_tag(row) == T_APP)) {
+    FK_CHECK_STACK();
+    tick();
+    st.checks++;
+    v = type_app<true>(row, top, cx);
   } else {
-    ok = def_eq(A, D);
+    v = type_miss<true>(row, top, cx);
   }
-  if (!ok) fast_fail("application type mismatch");
-  return x;
+  const vec::Key key{lo, hi};
+  if (!vec::is_key(e->key, key)) vec::put_key(e->key, key);
+  e->typ = v;
+  return v;
 }
 
 // The type of a function's variable, which must be a type and equal to D, the

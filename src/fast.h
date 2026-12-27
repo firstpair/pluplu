@@ -363,6 +363,7 @@ struct FK {
   // `newest` is the greatest id among the values that it is made of, or 0:
   // open values have greater ids than closed ones.
   V intern(u32 w, u64 first, const u32* p, u32 k, V newest);
+  V intern_here(u32 w, u64 first, const u32* p, u32 k, V newest);
   V intern_far(Tier& T, u32 h, u32 w, u64 first, const u32* p, u32 k);
   V intern_block(Tier& T, NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k);
   V find_near(const NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k) const;
@@ -729,11 +730,13 @@ struct FK {
 };
 
 #define FK_CHECK_STACK() \
-  do { if (UNLIKELY((const char*)__builtin_frame_address(0) < stack_limit)) stack_exhausted(); } while (0)
+  do { if (UNLIKELY(stack_below(stack_limit))) stack_exhausted(); } while (0)
 
 template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx);
 template <> V FK::miss<FK::TYPE>(u32 row, const V* top, u64 cx);
 template <> V FK::miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx);
+template <> V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi);
+template <> V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi);
 extern template V FK::type_closed<false>(u32 row, u32 sub);
 extern template V FK::type_open<false>(u32 row, const V* top, u64 cx);
 

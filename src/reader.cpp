@@ -437,6 +437,9 @@ FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
     default: return done(0);   // literals
   }
 }
+// Four rows of five are applications. The others keep apart: the two together
+// are more than a compiler takes care to inline.
+NOINLINE bool finish_other(u32 id, u32 w, u32 a, u32 b, u32 c) { return finish_row(id, w, a, b, c); }
 
 struct Chunk {
   bool known[3] = {false, false, false};   // 0 names, 1 levels, 2 expressions
@@ -606,7 +609,7 @@ struct Worker {
     for (u32 id = unfinished; id < end; id++) {
       const Row& n = G.nodes[id];
       const u32 w = get_field(n.w);
-      const bool done = LIKELY(w == T_APP) ? finish_row(id, T_APP, n.a, n.b, 0) : finish_row(id, w, n.a, n.b, n.c);
+      const bool done = LIKELY(w == T_APP) ? finish_row(id, T_APP, n.a, n.b, 0) : finish_other(id, w, n.a, n.b, n.c);
       if (UNLIKELY(!done)) ck->late.push(id);
     }
     unfinished = end;
@@ -2434,7 +2437,7 @@ void settle_row(u32 root, Vec<u32>& stack) {
     u32 id = stack.back();
     const Row& n = G.nodes[id];
     u32 w = row_word(id);
-    if ((w & F_READY) || finish_row(id, w, n.a, n.b, n.c)) {
+    if ((w & F_READY) || finish_other(id, w, n.a, n.b, n.c)) {
       stack.n--;
       continue;
     }

@@ -198,7 +198,7 @@ static FORCE_INLINE NearLine& block_line(Tier& T, u32 n, u32 h) {
   return T.blocks[(n >> 9) + (h >> 13 & ((1u << (n >> 4 & 31u)) - 1))];
 }
 
-V FK::intern(u32 w, u64 first, const u32* p, u32 k, V newest) {
+FORCE_INLINE V FK::intern_here(u32 w, u64 first, const u32* p, u32 k, V newest) {
   Tier& T = tier[newest >= OPEN];
   const u32 h = vec::hash_words(w, first, p, k);
   if (UNLIKELY(newest <= PH)) return intern_far(T, h, w, first, p, k);
@@ -209,6 +209,7 @@ V FK::intern(u32 w, u64 first, const u32* p, u32 k, V newest) {
   put_near(L, h, id);
   return id;
 }
+V FK::intern(u32 w, u64 first, const u32* p, u32 k, V newest) { return intern_here(w, first, p, k, newest); }
 // The line L is full, and does not have the value.
 NOINLINE V FK::intern_block(Tier& T, NearLine& L, u32 h, u32 w, u64 first, const u32* p, u32 k) {
   for (;;) {
@@ -733,6 +734,8 @@ V FK::eval_open(u32 row, const V* top, u64 cx) {
 
 template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx) { return eval_miss(row, top, cx); }
 
+static FORCE_INLINE u32 row_tag(u32 row) { return G.nodes[row].w & 15u; }
+
 V FK::eval_miss(u32 row, const V* top, u64 cx) {
   FK_CHECK_STACK();
   st.evals++;
@@ -756,7 +759,7 @@ V FK::eval_miss(u32 row, const V* top, u64 cx) {
   }
 }
 
-V FK::eval_app(u32 row, const V* top, u64 cx) {
+FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
   // Two to a word, as the record has them: the head, which is found last, with
   // the last argument, then the others from the back.
   u64 q[(APP_INLINE + SPARE) / 2 + 1];
@@ -788,7 +791,25 @@ V FK::eval_app(u32 row, const V* top, u64 cx) {
   if (UNLIKELY(tag(h) == V_APP || tag(h) == V_LAM)) return mk_app(h, (const V*)q + 1, n);
   q[0] |= h;
   newest = h > newest ? h : newest;
-  return intern(V_APP | (at(h).w & VF_HEAD) | n << VSUB_SHIFT, q[0], (const u32*)(q + 1), (n + 2) / 2, newest);
+  return intern_here(V_APP | (at(h).w & VF_HEAD) | n << VSUB_SHIFT, q[0], (const u32*)(q + 1), (n + 2) / 2, newest);
+}
+
+// An open row whose value is not known is nearly always an application.
+template <> NOINLINE V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, vec::Half lo, vec::Half hi) {
+  const u64 before = left_out;
+  V v;
+  if (LIKELY(row_tag(row) == T_APP)) {
+    FK_CHECK_STACK();
+    st.evals++;
+    steps++;
+    v = eval_app(row, top, cx);
+  } else {
+    v = eval_miss(row, top, cx);
+  }
+  const vec::Key key{lo, hi};
+  if (!vec::is_key(e->key, key)) vec::put_key(e->key, key);
+  e->val = v | mark<VALUE>(before);
+  return v;
 }
 
 NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {

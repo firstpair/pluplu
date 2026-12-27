@@ -358,7 +358,7 @@ V FK::apply(V f, const V* as, u32 n) {
   return mk_app(r, as, n - k);
 }
 
-V FK::whnf_core_miss(V v0, bool cheap_proj) {
+NOINLINE V FK::whnf_core_miss(V v0, bool cheap_proj) {
   FK_CHECK_STACK();
   V v = v0;
   for (;;) {
@@ -722,7 +722,7 @@ bool FK::reduce_list(V v, V* out) {
   return true;
 }
 
-V FK::whnf_miss(V v) {
+NOINLINE V FK::whnf_miss(V v) {
   FK_CHECK_STACK();
   V t = v;
   V r;
