@@ -746,6 +746,7 @@ bool RK::reduce_proj(E e, bool cheap_rec, bool cheap_proj, E* out) {
 // then expose Nat.add on a fresh variable. Evaluating f at zero alone
 // would give no information about its value on other arguments.
 E RK::nat_translation(E fn, E arg) {
+  CHECK_STACK();
   if (S.has_fvar(fn) || S.has_loose_bvars(fn) || S.has_fvar(arg)) return NONE;
   u32 depth = 1;
   E var = S.mk_bvar(0);
@@ -776,6 +777,29 @@ E RK::nat_translation(E fn, E arg) {
     }
     return NONE;
   }
+}
+
+// The arguments are in reverse order on stk, starting at base.
+// Substitute as many as there are leading lambdas and apply the rest.
+E RK::beta(E f, u32 base, bool cheap) {
+  const u32 nargs = stk.n - base;
+  DCHECK(nargs && S.tag(f) == T_LAM);
+  u32 m = 1;
+  while (m < nargs && S.tag(S.bind_body(f)) == T_LAM) {
+    f = S.bind_body(f);
+    m++;
+  }
+  E body = S.bind_body(f);
+  E b = NONE;
+  if (m == nargs && m >= 2 && !cheap && cur_task != NONE && !cur_is_block &&
+      P.op(OP_ADD) && S.is_app(body) && S.tag(S.app_fn(body)) == T_BVAR && S.bind_dom(f) == C_(Nat)) {
+    u32 i = S.n[S.app_fn(body)].a;
+    E inner = S.app_arg(body);
+    if (i && i < m && S.is_app(inner) && S.app_fn(inner) == S.app_fn(body) && S.app_arg(inner) == S.mk_bvar(0))
+      b = nat_translation(stk[base + i], stk[base]);
+  }
+  if (b == NONE) b = S.instantiate(body, stk.d + base + (nargs - m), m);
+  return S.mk_rev_app(b, stk.d + base, nargs - m);
 }
 
 E RK::whnf_core_cached(E e, bool cheap_rec, bool cheap_proj, bool update_cache) {
@@ -811,22 +835,7 @@ E RK::whnf_core_cached(E e, bool cheap_rec, bool cheap_proj, bool update_cache) 
       u32 nargs = stk.n - base;
       E f = whnf_core(f0, cheap_rec, cheap_proj);
       if (S.tag(f) == T_LAM) {
-        u32 m = 1;
-        while (S.tag(S.bind_body(f)) == T_LAM && m < nargs) {
-          f = S.bind_body(f);
-          m++;
-        }
-        E body = S.bind_body(f);
-        E b = NONE;
-        if (m == nargs && m >= 2 && !cheap_rec && !cheap_proj && cur_task != NONE && !cur_is_block &&
-            P.op(OP_ADD) && S.is_app(body) && S.tag(S.app_fn(body)) == T_BVAR && S.bind_dom(f) == C_(Nat)) {
-          u32 i = S.n[S.app_fn(body)].a;
-          E inner = S.app_arg(body);
-          if (i && i < m && S.is_app(inner) && S.app_fn(inner) == S.app_fn(body) && S.app_arg(inner) == S.mk_bvar(0))
-            b = nat_translation(stk[base + i], stk[base]);
-        }
-        if (b == NONE) b = S.instantiate(body, stk.d + base + (nargs - m), m);
-        E app = S.mk_rev_app(b, stk.d + base, nargs - m);
+        E app = beta(f, base, cheap_rec || cheap_proj);
         stk.n = base;
         r = whnf_core_cached(app, cheap_rec, cheap_proj, false);
       } else if (S.eq(f, f0)) {
@@ -920,14 +929,16 @@ bool RK::unfold_definition_core(E e, E* out) {
   return true;
 }
 
-bool RK::unfold_definition(E e, E* out) {
+bool RK::unfold_definition(E e, E* out, bool cheap) {
   if (S.tag(e) == T_APP) {
     E f0 = S.get_app_fn(e);
     E f;
     if (!unfold_definition_core(f0, &f)) return false;
     u32 base = stk.n;
     S.get_app_rev_args(e, stk);
-    *out = S.mk_rev_app(f, stk.d + base, stk.n - base);
+    // Each caller next takes weak head normal form. Consume leading
+    // lambdas here instead of building and then splitting the application.
+    *out = S.tag(f) == T_LAM ? beta(f, base, cheap) : S.mk_rev_app(f, stk.d + base, stk.n - base);
     stk.n = base;
     return true;
   }
@@ -1517,32 +1528,34 @@ RK::Status RK::lazy_delta_reduction_step(E& t_n, E& s_n) {
   const Decl* d_t = is_delta(t_n);
   const Decl* d_s = is_delta(s_n);
   if (!d_t && !d_s) return ST_UNKNOWN;
-  E u;
+  // The first beta step follows the same cheap projection policy as
+  // the rest of this reduction.
+  auto step = [&](E e) {
+    E u;
+    if (UNLIKELY(!unfold_definition(e, &u, true))) decline("definition unavailable during reduction");
+    return whnf_core(u, false, true);
+  };
   if (d_t && !d_s) {
     // If s_n is a projection application, unfold that instead.
     E s_new;
     if (try_unfold_proj_app(s_n, &s_new)) {
       s_n = s_new;
     } else {
-      unfold_definition(t_n, &u);
-      t_n = whnf_core(u, false, true);
+      t_n = step(t_n);
     }
   } else if (!d_t && d_s) {
     E t_new;
     if (try_unfold_proj_app(t_n, &t_new)) {
       t_n = t_new;
     } else {
-      unfold_definition(s_n, &u);
-      s_n = whnf_core(u, false, true);
+      s_n = step(s_n);
     }
   } else {
     int c = compare_hints(d_t, d_s);
     if (c < 0) {
-      unfold_definition(t_n, &u);
-      t_n = whnf_core(u, false, true);
+      t_n = step(t_n);
     } else if (c > 0) {
-      unfold_definition(s_n, &u);
-      s_n = whnf_core(u, false, true);
+      s_n = step(s_n);
     } else {
       if (S.tag(t_n) == T_APP && S.tag(s_n) == T_APP && d_t == d_s && d_t->hint == HINT_REGULAR) {
         // Same head: equal arguments settle it without unfolding.
@@ -1555,10 +1568,8 @@ RK::Status RK::lazy_delta_reduction_step(E& t_n, E& s_n) {
           }
         }
       }
-      unfold_definition(t_n, &u);
-      t_n = whnf_core(u, false, true);
-      unfold_definition(s_n, &u);
-      s_n = whnf_core(u, false, true);
+      t_n = step(t_n);
+      s_n = step(s_n);
     }
   }
   switch (quick_is_def_eq(t_n, s_n)) {

@@ -225,6 +225,27 @@ def export(case, wrong):
             lhs = apply(fn, lit(3), lit(7))
         expected = {"wrap read": 19, "wrap swap": 18}.get(case, 3)
         rhs = lit((3 if expected != 3 else 19) if wrong else expected)
+    elif case.startswith("unfold "):
+        # Supply fewer, exactly as many, or more arguments than the
+        # definition has leading lambdas. Argument order matters here.
+        fn = binder(nat, nat, "forallE")
+        y, x = expr(bvar=0), expr(bvar=1)
+        key = name("combine")
+        if case == "unfold extra":
+            ty = binder(fn, fn, "forallE")
+            body = binder(fn, y)
+        else:
+            ty = binder(nat, fn, "forallE")
+            body = binder(nat, binder(nat, call("Nat.add", call("Nat.mul", x, lit(10)), y)))
+        rows.append({"def": dict(name=key, type=ty, value=body, all=[key],
+                                 levelParams=[], safety="safe", hints="abbrev")})
+        if case == "unfold partial":
+            lhs = call("combine", lit(5))
+            rhs = binder(nat, call("Nat.add", lit(51 if wrong else 50), y))
+            result_type = fn
+        else:
+            lhs = call("combine", call("Nat.add", lit(50)) if case == "unfold extra" else lit(5), lit(7))
+            rhs = lit(75 if wrong else 57)
     elif case.startswith("iterate"):
         x, f = expr(bvar=0), expr(bvar=1)
         fn = binder(nat, nat, "forallE")
@@ -339,6 +360,7 @@ def main():
                      "rec prefixes", "rec fields", "rec function", "rec local",
                      "omit rec prefixes", "omit rec fields",
                      "lets nested", "lets shared",
+                     "unfold partial", "unfold all", "unfold extra",
                      "wrap ignore", "wrap read", "wrap swap", "wrap partial",
                      "size nested", "size outside", "size extending", "size opaque",
                      "concat empty", "concat nonempty", "concat opaque",
