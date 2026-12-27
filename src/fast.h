@@ -697,7 +697,8 @@ struct FK {
 
   // ---- conversion (fast_tc.cpp)
   bool def_eq(V a, V b);
-  bool closed_bool(V v, u32 expected) noexcept;   // it catches what it throws, and FTLC wants to be told
+  int closed_bool(V v, u32 expected, u64 budget) noexcept;   // it catches what it throws, and FTLC wants to be told
+  bool decide(V v, u32 expected);
   bool nat_translation(V fn, V a, V* out);
   bool reduce_list(V v, V* out);
   bool def_eq_core(V a, V b);

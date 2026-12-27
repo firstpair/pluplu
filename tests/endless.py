@@ -9,20 +9,25 @@ by turns. Here comparing a and b takes some hundred thousand steps, d and e some
 ten thousand; and F is a recursion on a large number, or takes long to unfold,
 or does not depend on its argument. What Lean accepts the fast kernel has to
 accept by itself.
+
+And decisions that come back to the same computation 2^64 times. There are two
+ways to evaluate a closed decision too, and only one of them remembers results.
 """
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
 
 SOURCE = Path(".data/arena/good/perf/short-circuit-and.ndjson")
-NEEDED = {"Nat.add", "Nat.mul", "Nat.casesOn", "Prod.casesOn"}
+NEEDED = {"Nat.add", "Nat.mul", "Nat.casesOn", "Prod.casesOn", "Nat.decEq", "Decidable.decide"}
 HUGE = 10**9
 DEPTH = 13          # the numbers a, b and c are sums over 2^13 leaves,
 LESS = 10           # and d, e and f over 2^10
+MOST = 2            # million steps, while no case needs half of that
 
 
 def export(lhs, rhs):
@@ -128,13 +133,26 @@ def export(lhs, rhs):
     declare("late", fn, late(nat, var))
     declare("latePair", pi(nat, pair), late(pair, lambda i: mk(lit(5), var(i))))
 
+    # Nothing but zeros to add up, 2^64 of them.
+    deeper = apply(var(1), call("Nat.succ", var(0)))
+    declare("zeros", nat, call(
+        "Nat.rec", lam(nat, fn), lam(nat, lit(0)), lam(nat, lam(fn, lam(nat, call("Nat.add", deeper, apply(
+            var(1), call("Nat.succ", var(0))))))), lit(64), lit(0), us=[one]))
+
     def side(text):
-        head, arg, *which = text.split()
-        t = call(head, number[arg])
+        head, *which = text.split()
+        if not which:
+            return call(head)
+        if head == "zeros=":
+            n = lit(int(which[0]))
+            return call("Decidable.decide", call("Eq", nat, call("zeros"), n, us=[one]),
+                        call("Nat.decEq", call("zeros"), n))
+        t = call(head, number[which.pop(0)])
         return project(t, int(which[0])) if which else t
 
+    ty = call("Bool") if rhs.startswith("Bool.") else nat
     lhs, rhs = side(lhs), side(rhs)
-    declare("probe", call("Eq", nat, lhs, rhs, us=[one]), call("Eq.refl", nat, rhs, us=[one]))
+    declare("probe", call("Eq", ty, lhs, rhs, us=[one]), call("Eq.refl", ty, rhs, us=[one]))
     return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
 
 
@@ -157,6 +175,10 @@ CASES = [
     ("latePair d 0", "latePair f 0", True),
     ("latePair d 1", "latePair e 1", True),
     ("latePair d 1", "latePair f 1", False),
+    ("zeros= 0", "Bool.true", True),
+    ("zeros= 0", "Bool.false", False),
+    ("zeros= 1", "Bool.false", True),
+    ("zeros= 1", "Bool.true", False),
 ]
 
 
@@ -175,6 +197,8 @@ def main():
                 p = subprocess.run(cmd, env=dict(env, **more), text=True, capture_output=True, timeout=60)
                 if p.returncode != int(not right) or said not in p.stderr:
                     raise SystemExit(f"{lhs} = {rhs}: {cmd} {more} got {p.returncode}\n{p.stdout}\n{p.stderr}")
+                if "given up" in said and float(re.search(r"([\d.]+)M steps", p.stderr)[1]) > MOST:
+                    raise SystemExit(f"{lhs} = {rhs}: took too many steps\n{p.stderr}")
     print(len(CASES), "comparisons right")
 
 

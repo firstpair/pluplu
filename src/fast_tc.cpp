@@ -1080,6 +1080,23 @@ bool FK::step_or_settle(V v, V* out, bool far, Unsettled& pair) {
   return false;
 }
 
+// Is the closed v this constructor of Bool? The evaluator of closed.cpp keeps
+// no results, and only what it still needs of the values: that is much faster
+// where a computation goes through very many or very large ones, and hopeless
+// where it comes back to the same again and again. Nobody can say beforehand. So
+// it and the ordinary reduction have longer and longer turns. In what people
+// prove the latter wins nearly always, and gets most of the time. False if v is
+// something else, or if this evaluator is of no use.
+bool FK::decide(V v, u32 expected) {
+  for (u64 budget = 1u << 13;; budget *= 4) {
+    const int r = closed_bool(v, expected, budget);
+    if (r >= 0) return r == 1;
+    if (steps >= step_limit) return false;
+    V x;
+    if (step_on_budget(v, &x, 8 * budget, true) == 1) return is_const0(x, expected);
+  }
+}
+
 FK::Status FK::lazy_delta_step(V& t_n, V& s_n, Unsettled& pair) {
   const Decl* d_t = is_delta(t_n);
   const Decl* d_s = is_delta(s_n);
@@ -1492,8 +1509,8 @@ bool FK::def_eq_core(V t, V s) {
     if (d && d->kind == DK_CTOR && (info(at(t).a) & CI_DATA)) return def_eq_call(t, s);
   }
 
-  if ((is_const0(t, WK.Bool_true) || is_const0(t, WK.Bool_false)) && closed_bool(s, at(t).a)) return true;
-  if ((is_const0(s, WK.Bool_true) || is_const0(s, WK.Bool_false)) && closed_bool(t, at(s).a)) return true;
+  if ((is_const0(t, WK.Bool_true) || is_const0(t, WK.Bool_false)) && decide(s, at(t).a)) return true;
+  if ((is_const0(s, WK.Bool_true) || is_const0(s, WK.Bool_false)) && decide(t, at(s).a)) return true;
 
   // Proofs by reflection: a closed t against Bool.true is evaluated outright.
   if ((!is_open(t) || eager_reduce) && is_const(s, WK.Bool_true)) {
