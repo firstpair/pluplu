@@ -1,6 +1,7 @@
 // Self-check of the bignum code against Python-generated vectors.
 #include "../src/bignum.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -29,6 +30,16 @@ int main(int argc, char** argv) {
     else if (op == "pow") r = bn_pow(A, a, bn_low(b));
     else if (op == "shl") r = bn_shl(A, a, bn_low(b));
     else if (op == "shr") r = bn_shr(A, a, bn_low(b));
+    else if (op == "shr_and" || op == "shr_mul") {
+      if (tok.size() != (op == "shr_mul" ? 6 : 5)) return 2;
+      r = bn_shr_and(A, a, strtoull(tok[4].c_str(), nullptr, 10), bn_index(A, b));
+      if (op == "shr_mul") {
+        const BN* c = bn_from_decimal(A, (const u8*)tok[5].data(), tok[5].size());
+        const BN* copy = bn_copy(A, r);
+        if (copy->nz != r->nz || !bn_eq(copy, r)) return 1;
+        r = bn_mul(A, copy, c);
+      }
+    }
     else if (op == "and") r = bn_and(A, a, b);
     else if (op == "or") r = bn_or(A, a, b);
     else if (op == "xor") r = bn_xor(A, a, b);

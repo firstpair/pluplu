@@ -33,13 +33,15 @@ struct Cell {
 // decision, on the other hand, may keep only a handful of its large
 // intermediates alive. Copy these with the thunks that still need them.
 struct Numbers {
-  struct Entry { const BN* value; u32 moved; };
+  // A BIG denotes value >> shift. It must remain too large for NUM.
+  // In particular, a constructor case can rely on it being positive.
+  struct Entry { const BN* value; u32 moved, shift; };
   Arena digits;
   Vec<Entry> table;
   ~Numbers() { digits.free_all(); }
 
-  u32 add(const BN* value) {
-    table.push({value, NONE});
+  u32 add(const BN* value, u32 shift = 0) {
+    table.push({value, NONE, shift});
     return table.n - 1;
   }
 };
@@ -123,7 +125,9 @@ struct Machine {
       if (c.kind == BIG) {
         auto& item = nums->table[c.x];
         if (item.moved == NONE) {
-          item.moved = dest.add(bn_from_limbs(dest.digits, item.value->d, item.value->n));
+          // A pending shift is nonzero, so bn_shr copies into the new space.
+          const BN* v = item.shift ? bn_shr(dest.digits, item.value, item.shift) : bn_copy(dest.digits, item.value);
+          item.moved = dest.add(v);
           if (dest.digits.total > DIGITS / 2) stop();
         }
         c.x = item.moved;
@@ -262,13 +266,47 @@ struct Machine {
   const BN* big(Cell v) {
     if (v.kind == NUM) return bn_from_u64(nums->digits, v.x);
     if (v.kind != BIG) stop();
-    return nums->table[v.x].value;
+    auto& item = nums->table[v.x];
+    if (item.shift) {
+      item.value = bn_shr(nums->digits, item.value, item.shift);
+      item.shift = 0;
+    }
+    return item.value;
+  }
+
+  Cell shifted(Cell lhs, Cell rhs) {
+    if (rhs.kind == BIG) return {NUM, 0, 0};  // at least 2^32 bits
+    if (!rhs.x) return lhs;
+    DCHECK(lhs.kind == BIG);
+    const auto item = nums->table[lhs.x];
+    const u64 n = (u64)item.shift + rhs.x;
+    if (bn_bits(item.value) <= n + 32) return numeral(bn_shr(nums->digits, item.value, n));
+    // The result is still BIG. Delay the shift in case a mask will
+    // discard most of it. The bit length of the input bounds n.
+    if (nums->table.n >= LIMIT) stop();
+    return {BIG, nums->add(item.value, (u32)n), 0};
+  }
+
+  Cell masked(Cell lhs, Cell rhs) {
+    // The mask may name the same entry. Save the view before forcing it.
+    const auto item = nums->table[lhs.x];
+    const BN* mask = big(rhs);
+    if (rhs.kind == BIG && mask->n <= 2 * (item.value->n - item.shift / 64)) {
+      mask = bn_index(nums->digits, mask);
+      nums->table[rhs.x].value = mask;
+    }
+    return numeral(bn_shr_and(nums->digits, item.value, item.shift, mask));
   }
 
   // Stay well below the kernel's literal size limits. A computation
   // outside this budget is retried by the ordinary reduction engine.
   Cell wide_op(NatOp op, Cell lhs, Cell rhs) {
     Arena& a = nums->digits;
+    if (op == OP_SHR) return shifted(lhs, rhs);
+    if (op == OP_LAND) {
+      if (lhs.kind == BIG && nums->table[lhs.x].shift) return masked(lhs, rhs);
+      if (rhs.kind == BIG && nums->table[rhs.x].shift) return masked(rhs, lhs);
+    }
     const BN* x = big(lhs);
     const BN* y = big(rhs);
     switch (op) {
@@ -282,9 +320,6 @@ struct Machine {
       case OP_LAND: return numeral(bn_and(a, x, y));
       case OP_LOR: return numeral(bn_or(a, x, y));
       case OP_XOR: return numeral(bn_xor(a, x, y));
-      case OP_SHR:
-        if (rhs.kind == BIG) return {NUM, 0, 0};  // at least 2^32 bits
-        return numeral(bn_shr(a, x, rhs.x));
       case OP_SHL:
         if (rhs.kind != NUM || bn_bytes(x) + rhs.x / 8 + 1 > MAX_BYTES) stop();
         return numeral(bn_shl(a, x, rhs.x));

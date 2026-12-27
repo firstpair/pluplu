@@ -396,15 +396,6 @@ bool RK::is_prop(E e) {
 // ---------------------------------------------------------------------------
 // Literals as constructor applications.
 
-E RK::nat_lit_to_constructor(E e) {
-  if (S.nat_is_small(e)) {
-    u64 v = S.nat_small(e);
-    if (v == 0) return C_(Nat_zero);
-    return S.mk_app(C_(Nat_succ), S.mk_nat_u64(v - 1));
-  }
-  return S.mk_app(C_(Nat_succ), S.mk_nat(bn_pred(S.arena, S.nat_big(e))));
-}
-
 E RK::string_lit_bytes(E e) { return S.mk_bytes(S.str_value(e)); }
 
 // Lean 4.37: `String.ofList [Char.ofNat c₁, ..]` for the code points of the literal.
@@ -561,9 +552,21 @@ bool RK::inductive_reduce_rec(E e, bool cheap_rec, bool cheap_proj, E* out) {
   const u32 major_idx = (u32)pos;
   E major = stk[base + major_idx];
   if (rec->flags & RF_K) major = to_cnstr_when_K(induct, rec->n1, major, cheap_rec, cheap_proj);
-  if (!is_prop(infer(major))) major = cheap_rec ? whnf_core(major, cheap_rec, cheap_proj) : whnf(major);
+  if (S.tag(major) == T_NAT) {
+    // The literal is already in weak head normal form. Check it as
+    // usual without caching a new type inference for every predecessor.
+    tick();
+    infer_lit(major);
+  } else if (!is_prop(infer(major))) {
+    major = cheap_rec ? whnf_core(major, cheap_rec, cheap_proj) : whnf(major);
+  }
+  E predecessor = NONE;
   if (S.tag(major) == T_NAT && P.nat_ok) {
-    major = nat_lit_to_constructor(major);
+    if (S.nat_is_small(major)) {
+      const u64 n = S.nat_small(major);
+      if (n) predecessor = S.mk_nat_u64(n - 1);
+    } else predecessor = S.mk_nat(bn_pred(S.arena, S.nat_big(major)));
+    major = predecessor == NONE ? C_(Nat_zero) : C_(Nat_succ);
   } else if (S.tag(major) == T_STR && format < 32) {
     if (P.str_expand) {
       E c = string_lit_to_constructor(major);
@@ -590,7 +593,8 @@ bool RK::inductive_reduce_rec(E e, bool cheap_rec, bool cheap_proj, E* out) {
     return false;
   }
   u32 mbase = stk.n;
-  S.get_app_args(major, stk);
+  if (predecessor != NONE) stk.push(predecessor);
+  else S.get_app_args(major, stk);
   u32 nmajor = stk.n - mbase;
   u32 nfields = rule[1];
   if (nfields > nmajor || S.const_lvls(rec_fn)[0] != rec->nlp) {
@@ -629,6 +633,21 @@ bool RK::inductive_reduce_rec(E e, bool cheap_rec, bool cheap_proj, E* out) {
     if (u32* old = c_rule.find(key)) rhs = *old;
     else {
       rhs = S.instantiate_core(body(), nfields, stk.d + base, nfixed, true);
+      // Reduce a fully applied minor once per rule, with the fields
+      // still loose. Leave partial applications to beta so it can see
+      // all arguments together, e.g. for a repeated function in Nat.rec.
+      if (nfields && S.is_app(rhs)) {
+        const u32 begin = stk.n;
+        E b = S.get_app_rev_args(rhs, stk);
+        u32 i = begin;
+        while (i < stk.n && S.tag(b) == T_LAM) {
+          b = S.bind_body(b);
+          i++;
+        }
+        if (i == stk.n && S.tag(b) != T_LAM)
+          rhs = S.instantiate(b, stk.d + begin, stk.n - begin);
+        stk.n = begin;
+      }
       c_rule.put(key, rhs);
     }
     rhs = S.instantiate_rev(rhs, stk.d + fields, nfields);

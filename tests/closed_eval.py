@@ -124,6 +124,22 @@ def arithmetic(wrong):
         check(call("Nat.beq", call("Nat." + op, lit(x), lit(y)), lit(z)))
     check(call("Nat.ble", lit(a), lit(b)), False)
     check(call("Nat.ble", lit(b), lit(a)))
+    # A shift used on the left, on the right and on both sides of a mask.
+    shifted = call("Nat.shiftRight", lit(a), lit(63))
+    for x, y, z in [(shifted, lit(b), (a >> 63) & b),
+                    (lit(15), shifted, (a >> 63) & 15),
+                    (shifted, shifted, a >> 63),
+                    (shifted, call("Nat.shiftRight", lit(b), lit(3)), (a >> 63) & (b >> 3))]:
+        check(call("Nat.beq", call("Nat.land", x, y), lit(z)))
+    # Cross the small numeral boundary and the 32-bit shift-count limit.
+    for k in [0, 32, 33, 34, 2**32 - 1]:
+        check(call("Nat.beq", call("Nat.shiftRight", shifted, lit(k)), lit((a >> 63) >> k)))
+    # Picking one bit per 600-bit block and multiplying by a block
+    # of ones fills the original blocks again.
+    block, ones = 2**600 - 1, 2**10800 - 1
+    shifted = call("Nat.shiftRight", call("Nat.shiftLeft", lit(ones), lit(17)), lit(17))
+    column = call("Nat.land", shifted, lit(ones // block))
+    check(call("Nat.beq", call("Nat.mul", column, lit(block)), lit(ones)))
     for x in [2**32 - 1, 2**64 - 1, a]:
         succ = call("Nat.succ", lit(x))
         # strictN reassembles a numeral from the fields of its constructor.
@@ -132,7 +148,7 @@ def arithmetic(wrong):
 
     # Keep a computed left operand live across repeated collections on
     # the right. Dropping the high limbs would also give the wrong verdict.
-    left = call("Nat.add", lit(a-1), lit(1))
+    left = call("Nat.shiftRight", call("Nat.add", lit(2*a-1), lit(2)), lit(1))
     right = lit(a if not wrong else a % 2**64)
     for _ in range(80):
         shifted = call("Nat.shiftLeft", right, lit(2_000_000))

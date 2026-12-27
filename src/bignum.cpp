@@ -7,7 +7,14 @@ static FORCE_INLINE BN* bn_new(Arena& A, size_t n) {
   if (n > 0x7FFFFFFFu) decline("natural number too large");
   BN* r = (BN*)A.alloc(8 + (n ? n : 1) * 8);
   r->n = (u32)n;
-  r->pad = 0;
+  r->nz = 0;
+  return r;
+}
+
+const BN* bn_copy(Arena& A, const BN* a) {
+  const size_t words = (size_t)a->n + a->nz;
+  BN* r = bn_new(A, words);
+  memcpy(r, a, 8 + words * 8);
   return r;
 }
 
@@ -160,18 +167,22 @@ static u64 lshift(u64* r, const u64* a, size_t n, unsigned s) {
 // of b, a*b is just a sequence of disjoint shifted copies of b. Two
 // adjacent copies may still share one limb. If there is any overlap,
 // the ordinary multiplication below overwrites the whole output.
-static bool mul_shifts(u64* r, const u64* a, size_t an, const u64* b, size_t bn) {
+static bool mul_shifts(u64* r, const u64* a, size_t an, const u64* b, size_t bn, u32 nz) {
   if (!b[bn - 1] || (a[an - 1] & (a[an - 1] - 1))) return false;
   const size_t width = bn * 64 - __builtin_clzll(b[bn - 1]);
   size_t end = 0;
   memset(r, 0, (an + bn) * 8);
-  for (size_t i = 0; i < an; i++) {
-    if (an - i >= 8 && !(a[i] | a[i + 1] | a[i + 2] | a[i + 3] |
-                         a[i + 4] | a[i + 5] | a[i + 6] | a[i + 7])) {
-      i += 7;
-      continue;
+  const size_t count = nz ? nz : an;
+  for (size_t j = 0; j < count; ++j) {
+    size_t i;
+    if (nz) i = a[an + j];
+    else {
+      while (an - j >= 8 && !(a[j] | a[j + 1] | a[j + 2] | a[j + 3] |
+                               a[j + 4] | a[j + 5] | a[j + 6] | a[j + 7])) j += 8;
+      while (j < an && !a[j]) ++j;
+      if (j == an) break;
+      i = j;
     }
-    if (!a[i]) continue;
     if (a[i] & (a[i] - 1)) return false;
     const unsigned s = __builtin_ctzll(a[i]);
     const size_t bit = 64 * i + s;
@@ -191,9 +202,11 @@ static size_t nonzero_limbs(const u64* a, size_t n) {
 }
 // The product by the limbs of a that are not 0: powers of two, and numbers that
 // are tables of bits of which a column was cut out, have few of these.
-static void mul_sparse(u64* r, const u64* a, size_t an, const u64* b, size_t bn) {
+static void mul_sparse(u64* r, const u64* a, size_t an, const u64* b, size_t bn, u32 nz = 0) {
   memset(r, 0, (an + bn) * 8);
-  for (size_t i = 0; i < an; i++) {
+  const size_t count = nz ? nz : an;
+  for (size_t j = 0; j < count; ++j) {
+    const size_t i = nz ? a[an + j] : j;
     if (!a[i]) continue;
     const u64 c = addmul_1(r + i, b, bn, a[i]);
     if (c) add_1(r + i + bn, r + i + bn, an - i, c);
@@ -201,15 +214,16 @@ static void mul_sparse(u64* r, const u64* a, size_t an, const u64* b, size_t bn)
 }
 
 // r[0..an+bn) = a * b, an >= bn >= 1, r disjoint from the inputs.
-static void mul_any(u64* r, const u64* a, size_t an, const u64* b, size_t bn) {
+static void mul_any(u64* r, const u64* a, size_t an, const u64* b, size_t bn, u32 nz = 0) {
   if (an >= 8) {
-    if (bn > 1 && mul_shifts(r, a, an, b, bn)) return;
+    if (bn > 1 && mul_shifts(r, a, an, b, bn, nz)) return;
     // What the other ways take, in products of two limbs: three quarters of it
     // with each step of Karatsuba's.
     size_t each = bn;
     for (size_t x = bn; x >= KARATSUBA; x /= 2) each -= each / 4;
     const size_t all = an * each;
-    if ((nonzero_limbs(a, an) * (bn + 6) + an) * 5 < all * 4) { mul_sparse(r, a, an, b, bn); return; }
+    const size_t count = nz ? nz : nonzero_limbs(a, an);
+    if ((count * (bn + 6) + an) * 5 < all * 4) { mul_sparse(r, a, an, b, bn, nz); return; }
     if ((nonzero_limbs(b, bn) * (an + 6) + bn) * 5 < all * 4) { mul_sparse(r, b, bn, a, an); return; }
   }
   if (bn < KARATSUBA) { mul_base(r, a, an, b, bn); return; }
@@ -565,7 +579,7 @@ const BN* bn_mul(Arena& A, const BN* a, const BN* b) {
   if (b->n == 1) {
     r->d[a->n] = mul_1(r->d, a->d, a->n, b->d[0]);
   } else {
-    mul_any(r->d, a->d, a->n, b->d, b->n);
+    mul_any(r->d, a->d, a->n, b->d, b->n, a->nz);
   }
   bn_trim(r);
   return r;
@@ -734,6 +748,60 @@ const BN* bn_and(Arena& A, const BN* a, const BN* b) {
   size_t n = a->n < b->n ? a->n : b->n;
   BN* r = bn_new(A, n);
   combine(r->d, a->d, b->d, n, [](u64 x, u64 y) { return x & y; });
+  bn_trim(r);
+  return r;
+}
+
+// Masks reused to take columns out of a table often leave most
+// limbs zero. The optional index is local to this immutable number.
+const BN* bn_index(Arena& A, const BN* mask) {
+  const size_t n = mask->n;
+  if (n < 128 || mask->nz) return mask;
+  const size_t count = nonzero_limbs(mask->d, n);
+  if (count > n / 8) return mask;
+  BN* r = bn_new(A, n + count);
+  r->n = mask->n;
+  memcpy(r->d, mask->d, n * 8);
+  for (u32 i = 0; i < n; ++i) if (r->d[i]) r->d[n + r->nz++] = i;
+  return r;
+}
+
+// (a >> k) & mask. Do not construct the limbs discarded by the mask.
+const BN* bn_shr_and(Arena& A, const BN* a, u64 k, const BN* mask) {
+  if (k / 64 >= a->n || !mask->n) return bn_from_u64(A, 0);
+  const u64* x = a->d + k / 64;
+  const size_t left = a->n - k / 64;
+  const size_t n = left < mask->n ? left : mask->n;
+  const unsigned s = (unsigned)(k % 64);
+  if (mask->nz) {
+    // Build the index past the maximum possible end of the digits.
+    // A shorter result can still be sparse and used in a product.
+    BN* r = bn_new(A, n + (mask->nz < n ? mask->nz : n));
+    r->n = 0;
+    memset(r->d, 0, n * 8);
+    for (u32 j = 0; j < mask->nz; ++j) {
+      const size_t i = mask->d[mask->n + j];
+      if (i >= n) break;
+      u64 v = x[i] >> s;
+      if (s && i + 1 < left) v |= x[i + 1] << (64 - s);
+      v &= mask->d[i];
+      if (v) {
+        r->d[i] = v;
+        r->d[n + r->nz++] = i;
+        r->n = i + 1;
+      }
+    }
+    memmove(r->d + r->n, r->d + n, r->nz * 8);
+    return r;
+  }
+  BN* r = bn_new(A, n);
+  if (!s) combine(r->d, x, mask->d, n, [](u64 u, u64 v) { return u & v; });
+  else {
+    size_t i = 0;
+    for (; i < n && i + 1 < left; ++i)
+      r->d[i] = ((x[i] >> s) | (x[i + 1] << (64 - s))) & mask->d[i];
+    if (i < n) r->d[i] = (x[i] >> s) & mask->d[i];
+  }
   bn_trim(r);
   return r;
 }

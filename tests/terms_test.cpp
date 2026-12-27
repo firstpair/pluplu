@@ -69,6 +69,19 @@ int main() {
     assert(s.instantiate1(xs[4], a) == xs[3]);
     assert(s.instantiate1(s.mk_lam(0, a, xs[0]), xs[3]) == s.mk_lam(0, a, xs[0]));
 
+    // A replacement can itself be open. Substitute once, in the right
+    // order, including when the head of the application is a variable.
+    E args[3] = {xs[1], xs[7], a};
+    E spine = s.mk_app(s.mk_app(a, xs[2]), xs[0]);
+    assert(s.instantiate(spine, args, 3) == s.mk_app(s.mk_app(a, a), xs[1]));
+    assert(s.instantiate_rev(spine, args, 3) == s.mk_app(s.mk_app(a, xs[1]), a));
+    assert(s.instantiate(s.mk_app(xs[1], a), args, 3) == s.mk_app(xs[7], a));
+    assert(s.instantiate_rev(pair, args, 3) == s.mk_app(xs[7], a));
+    // A partial substitution lowers the remaining outer indices. A
+    // nonzero start leaves the variables below it untouched.
+    assert(s.instantiate(spine, args, 2) == s.mk_app(s.mk_app(a, xs[0]), xs[1]));
+    assert(s.instantiate_core(spine, 1, args, 2, false) == s.mk_app(s.mk_app(a, xs[7]), xs[0]));
+
     // Nested inductives keep names apart but still compare modulo names.
     for (u32 i = 1; i < size; i++) {
       E x = s.mk_pi(i, a, xs[i]), y = s.mk_pi(i + 1, a, xs[i]);

@@ -14,6 +14,22 @@ def rnd(bits):
     return v
 import math
 out = []
+# A partial top limb may draw bits from one word beyond the mask.
+for bits in [0, 64, 65, 127, 128, 129, 1089]:
+    a = (1 << bits) - 1
+    for k in [0, 1, 31, 32, 63, 64, 65, bits, 2**32, 2**64 - 1]:
+        for mask in [0, 2**64 - 1, (1 << 256) // 3, 1 << 1100]:
+            out.append(f"shr_and {a} {mask} {(a >> k) & mask} {k}")
+# Keep the index through a product. Try disjoint, touching and
+# overlapping copies and masks that select several bits per limb.
+for gap in [577, 640, 781]:
+    column = sum(1 << (j * gap) for j in range(20))
+    for k in [1, 64, 129]:
+        for mask in [column, 3 * column]:
+            for a in [(1 << (20*gap)) - 1, (1 << (15*gap)) // 7, 1 << k]:
+                for width in [gap - 1, gap, gap + 1]:
+                    b = (1 << width) - 1
+                    out.append(f"shr_mul {a} {mask} {((a >> k) & mask) * b} {k} {b}")
 # Touching copies of b can share a limb. An overlap of even one bit,
 # or a second bit in a nonzero limb, needs the ordinary product.
 for width in [65, 127, 128, 129, 511, 512, 513, 1801]:

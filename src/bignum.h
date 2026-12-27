@@ -6,13 +6,14 @@
 // zero limb. Zero has n == 0.
 struct BN {
   u32 n;
-  u32 pad;
+  u32 nz;  // if nonzero, d[n..n+nz) gives the positions of all nonzero limbs in order
   u64 d[1];
 };
 
 // Results are allocated in the arena given.
 const BN* bn_from_u64(Arena& A, u64 v);
 const BN* bn_from_limbs(Arena& A, const u64* d, size_t n);   // normalizes
+const BN* bn_copy(Arena& A, const BN* a);                  // preserves an optional limb index
 // Decimal digits only; the caller has validated them. Leading zeros allowed.
 const BN* bn_from_decimal(Arena& A, const u8* s, size_t len);
 const BN* bn_from_bytes_le(Arena& A, const u8* s, size_t len);
@@ -39,6 +40,9 @@ const BN* bn_gcd(Arena& A, const BN* a, const BN* b);
 const BN* bn_pow(Arena& A, const BN* a, u64 e);
 const BN* bn_shl(Arena& A, const BN* a, u64 k);
 const BN* bn_shr(Arena& A, const BN* a, u64 k);
+// Return a copy with a limb index when this is a large sparse mask.
+const BN* bn_index(Arena& A, const BN* mask);
+const BN* bn_shr_and(Arena& A, const BN* a, u64 k, const BN* mask);
 const BN* bn_and(Arena& A, const BN* a, const BN* b);
 const BN* bn_or(Arena& A, const BN* a, const BN* b);
 const BN* bn_xor(Arena& A, const BN* a, const BN* b);

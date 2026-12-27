@@ -336,7 +336,6 @@ struct RK {
   bool is_unit_like(E t);
   bool is_unit_like_core(E t);
   bool is_def_eq_unit_like(E t, E s);
-  E nat_lit_to_constructor(E e);
   E string_lit_bytes(E e);
   E string_lit_to_constructor(E e);
   LBool try_string_lit_expansion_core(E t, E s);
