@@ -56,6 +56,19 @@ int main() {
         assert(s.mk_app(xs[i], xs[j]) == apps.pop());
     assert(count == s.n.n);
 
+    // The same open application under zero and one binder must be
+    // instantiated at different offsets. The replacement also has a
+    // loose variable, which must move past the binder.
+    E pair = s.mk_app(xs[1], xs[0]);
+    E both = s.mk_app(pair, s.mk_lam(0, a, pair));
+    E repl[2] = {xs[3], a};
+    E shifted = s.mk_lam(0, a, s.mk_app(xs[4], xs[0]));
+    assert(s.instantiate(both, repl, 2) == s.mk_app(s.mk_app(a, xs[3]), shifted));
+    E closed = s.mk_lam(0, a, s.mk_app(a, xs[0]));
+    assert(s.instantiate_rev(both, repl, 2) == s.mk_app(s.mk_app(xs[3], a), closed));
+    assert(s.instantiate1(xs[4], a) == xs[3]);
+    assert(s.instantiate1(s.mk_lam(0, a, xs[0]), xs[3]) == s.mk_lam(0, a, xs[0]));
+
     // Nested inductives keep names apart but still compare modulo names.
     for (u32 i = 1; i < size; i++) {
       E x = s.mk_pi(i, a, xs[i]), y = s.mk_pi(i + 1, a, xs[i]);

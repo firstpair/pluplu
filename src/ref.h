@@ -171,6 +171,7 @@ struct RStore {
   u32 intern_levels(const Lv* ls, u32 k);
   u32 intern_lit(u32 kind, const void* p);
   E inst_rec(E e, u32 offset);
+  E inst_open(E e, u32 offset);
   E lift_rec(E e, u32 offset);
   E lower_rec(E e, u32 offset);
   E abs_rec(E e, u32 offset);

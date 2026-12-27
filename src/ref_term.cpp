@@ -337,7 +337,9 @@ E RStore::rebuild(E e, const Node& x, u32 a, u32 b, u32 c) {
 
 #define MEMO_KEY(e, off) (((u64)(off) << 32) | (u64)(e))
 
-E RStore::inst_rec(E e, u32 offset) {
+// Answer at a closed child or a bound variable before opening another
+// recursive frame. The depth still matters when the replacement is open.
+FORCE_INLINE E RStore::inst_rec(E e, u32 offset) {
   u32 s1 = sub_start + offset;
   if (s1 >= lbr(e)) return e;
   CHECK_STACK();
@@ -348,23 +350,29 @@ E RStore::inst_rec(E e, u32 offset) {
     if (vidx < s1) return e;
     if (vidx - s1 < sub_n) {
       E r = sub[sub_rev ? sub_n - (vidx - s1) - 1 : vidx - s1];
-      return lift_loose_bvars(r, 0, offset);
+      return !offset || !lbr(r) ? r : lift_loose_bvars(r, 0, offset);
     }
     return mk_bvar(vidx - sub_n);
   }
+  return inst_open(e, offset);
+}
+
+NOINLINE E RStore::inst_open(E e, u32 offset) {
+  Node x = n[e];
+  u32 t = x.w & 15u;
   if (u32* m = memo_inst.find(MEMO_KEY(e, offset))) return *m;
   E r;
   switch (t) {
     case T_APP: {
       E a = inst_rec(x.a, offset);
       E b = inst_rec(x.b, offset);
-      r = rebuild(e, x, a, b, 0);
+      r = a == x.a && b == x.b ? e : mk_app(a, b);
       break;
     }
     case T_LAM: case T_PI: {
       E a = inst_rec(x.a, offset);
       E b = inst_rec(x.b, offset + 1);
-      r = rebuild(e, x, a, b, 0);
+      r = a == x.a && b == x.b ? e : mk_binder(t, x.c, a, b);
       break;
     }
     case T_LET: {
