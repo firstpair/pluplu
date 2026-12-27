@@ -101,16 +101,20 @@ bool file_order_is_replayable(int threads) {
     }
   });
 
-  // Is every block within one record?
+  // Is every block within one record, and alone there? Of two in one record
+  // neither would come before the other.
   std::atomic<bool> spread{false};
   in_parallel(threads, G.ntasks, 1u << 12, [&](u64 lo, u64 hi) {
     for (u64 t = lo; t < hi; t++) {
       const Task& T = G.tasks[t];
       if (T.kind != TK_INDUCT) continue;
-      u32 n = T.ntypes + T.nctors + T.nrecs;
+      u32 n = T.ntypes + T.nctors + T.nrecs, block = NONE;
       for (u32 i = 0; i < n; i++) {
         const Decl* d = &G.decls[T.first + i];
-        if (d->safety == SAFE && G.decls[rep_of(d)].task != (u32)t) spread.store(true, std::memory_order_relaxed);
+        if (d->safety != SAFE) continue;
+        const u32 rep = rep_of(d);
+        if (G.decls[rep].task != (u32)t || (block != NONE && rep != block)) spread.store(true, std::memory_order_relaxed);
+        block = rep;
       }
     }
   });
