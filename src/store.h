@@ -1,8 +1,9 @@
 // The frozen store: every name, level, expression and declaration of the
 // export, with all that is worked out about them, written while the file is
 // read and then shared by all workers without locks: nothing in it changes
-// once read_export has returned, but for Task::careful and the notes of
-// constant rows, which order.cpp settles before the workers start.
+// once the workers start. Before that, implicit.cpp can add recursors the
+// file leaves out and order.cpp settles Task::careful and the notes of
+// constant rows.
 #pragma once
 #include "base.h"
 #include "bignum.h"

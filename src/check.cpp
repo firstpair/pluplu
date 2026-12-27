@@ -195,25 +195,25 @@ static u8 fast_answer(WorkerState& W, u32 t) {
   return ref_answer(*W.K, t, &msg, typed) == R_ACCEPT ? R_ACCEPT : R_GAVE_UP;
 }
 
+static bool stands_on_rejected(u32 t, bool direct = false);
+static std::atomic<bool> g_has_rejection{false};
+
 static void run_both(WorkerState& W, u32 t) {
   BothRow& R = g_rows[t];
-  // A record that names a rejected one is passed over: the kernels could run
-  // for ever on what it stands on.
-  Vec<u32> deps;
-  record_deps(t, deps);
-  for (u32 i = 0; i < deps.n; i++) {
-    u8 r = g_rows[G.decls[deps[i]].task].ref.load();
-    if (r == R_REJECT || r == R_SKIP) {
-      R.ref.store(R_SKIP);
-      return;
-    }
+  // Before the first rejection there is nothing to skip. Outside file
+  // order a dependency can have passed before its own dependency failed.
+  if (g_has_rejection.load() && stands_on_rejected(t, g_ordered)) {
+    R.ref.store(R_SKIP);
+    return;
   }
   R.fast.store(fast_answer(W, t));
-  R.ref.store(ref_answer(*W.K, t, &R.msg));
+  const u8 r = ref_answer(*W.K, t, &R.msg);
+  R.ref.store(r);
+  if (r == R_REJECT) g_has_rejection.store(true);
 }
 
 // Does the record stand, by however many steps, on one that was not accepted?
-static bool stands_on_rejected(u32 t) {
+static bool stands_on_rejected(u32 t, bool direct) {
   GenMap seen;
   Vec<u32> work;
   work.push(t);
@@ -224,6 +224,7 @@ static bool stands_on_rejected(u32 t) {
     if (x != t) {
       u8 r = g_rows[x].ref.load();
       if (r == R_REJECT || r == R_SKIP) return true;
+      if (direct) continue;
     }
     Vec<u32> deps;
     record_deps(x, deps);
@@ -268,6 +269,7 @@ static int report_both(const pthread_attr_t* attr) {
     rejected += r == R_REJECT;
     skipped += r == R_SKIP;
     undecided += r == R_DECLINE;
+    if (r != R_REJECT || (!g_verbose && f != R_ACCEPT)) continue;
     char* n = name_to_string(G.decls[G.tasks[t].first].name);
     if (f == R_ACCEPT && r == R_REJECT) {
       if (stands_on_rejected(t)) {
@@ -595,6 +597,7 @@ struct First {
 };
 static void first_thread(void* p) {
   First& F = *(First*)p;
+  supply_recursors(g_quot_init, g_verbose);
   // What this export's prelude lets the kernel compute natively.
   prelude_admit(g_verbose);
 

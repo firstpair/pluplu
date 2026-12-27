@@ -331,13 +331,18 @@ void RK::check_rec_record(const Decl* R) {
   if (!type_of_recursor(R->name)) kfail("no such recursor");
 }
 
+void RK::check_missing_recursor(u32 name) {
+  if (name < G.nnames && G.decl_of_name[name] == NONE)
+    if (const Decl* I = type_of_recursor(name))
+      if (!(cur_is_block && rep_of(I) == cur_block)) decline("a recursor is used that the file does not state");
+}
+
 void RK::unknown_constant(u32 name) {
   // Lean makes the recursors of a block even if the file does not state them,
   // and all four quotient constants if it states one. Later declarations may
   // use them.
   if (name < G.nnames && G.decl_of_name[name] == NONE) {
-    if (const Decl* I = type_of_recursor(name))
-      if (!(cur_is_block && rep_of(I) == cur_block)) decline("a recursor is used that the file does not state");
+    check_missing_recursor(name);
     if (quot_init && (name == WK.Quot || name == WK.Quot_mk || name == WK.Quot_lift || name == WK.Quot_ind))
       decline("a quotient constant is used that the file does not state");
   }

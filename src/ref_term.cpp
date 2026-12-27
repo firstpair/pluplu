@@ -26,6 +26,7 @@ void RStore::reset(bool keep_names_apart) {
   names.reset();
   lv.reset();
   n.clear();
+  first_app.clear();
   cons.clear();
   cons_cls.clear();
   lcons.clear();
@@ -83,12 +84,13 @@ FORCE_INLINE E RStore::add_node(u32 where, Node x, u32 let) {
   if (n.n >= 0x0FFFFFF0u) decline("term store too large");
   const E id = n.n;
   n.push(x);
+  first_app.push(0);
   if (names_matter) {
     let_name.push(node_tag(x.w) == T_LET ? let : 0);
     cls.push(id);
     set_class(id);
   }
-  cons.add(where, id, [&](u32 o) {
+  if (where != NONE) cons.add(where, id, [&](u32 o) {
     const Node& y = n[o];
     return node_hash(y.w, y.a, y.b, y.c, names_matter ? let_name[o] : 0);
   });
@@ -178,13 +180,23 @@ E RStore::mk_const(u32 name, const Lv* ls, u32 nls) {
 }
 
 E RStore::mk_app(E f, E a) {
-  // On a hit there is no need to read either child.
-  u32 where;
-  E r = cons.find(app_hash(f, a), [&](u32 id) {
-    const Node& x = n[id];
-    return node_tag(x.w) == T_APP && x.a == f && x.b == a;
-  }, &where);
-  if (r != NONE) return r;
+  // Most new applications use a child just made. Keep the first pair
+  // for each newer child out of the hash table. It is never displaced,
+  // so an empty slot proves the pair is new. Zero is never an application
+  // id since both children must already exist.
+  u32 where = NONE;
+  const E newer = f > a ? f : a;
+  const E first = first_app[newer];
+  if (!first) first_app[newer] = n.n;
+  else {
+    const Node& p = n[first];
+    if (p.a == f && p.b == a) return first;
+    E r = cons.find(app_hash(f, a), [&](u32 id) {
+      const Node& x = n[id];
+      return node_tag(x.w) == T_APP && x.a == f && x.b == a;
+    }, &where);
+    if (r != NONE) return r;
+  }
   u32 wf = n[f].w, wa = n[a].w;
   u32 lf = wf >> LBR_SHIFT, la = wa >> LBR_SHIFT;
   u32 w = T_APP | ((wf | wa) & (F_LPARAM | F_FVAR)) | ((lf > la ? lf : la) << LBR_SHIFT);
@@ -325,7 +337,9 @@ E RStore::rebuild(E e, const Node& x, u32 a, u32 b, u32 c) {
 
 #define MEMO_KEY(e, off) (((u64)(off) << 32) | (u64)(e))
 
-E RStore::inst_rec(E e, u32 offset) {
+// Answer at a closed child or a bound variable before opening another
+// recursive frame. The depth still matters when the replacement is open.
+FORCE_INLINE E RStore::inst_rec(E e, u32 offset) {
   u32 s1 = sub_start + offset;
   if (s1 >= lbr(e)) return e;
   CHECK_STACK();
@@ -336,23 +350,29 @@ E RStore::inst_rec(E e, u32 offset) {
     if (vidx < s1) return e;
     if (vidx - s1 < sub_n) {
       E r = sub[sub_rev ? sub_n - (vidx - s1) - 1 : vidx - s1];
-      return lift_loose_bvars(r, 0, offset);
+      return !offset || !lbr(r) ? r : lift_loose_bvars(r, 0, offset);
     }
     return mk_bvar(vidx - sub_n);
   }
+  return inst_open(e, offset);
+}
+
+NOINLINE E RStore::inst_open(E e, u32 offset) {
+  Node x = n[e];
+  u32 t = x.w & 15u;
   if (u32* m = memo_inst.find(MEMO_KEY(e, offset))) return *m;
   E r;
   switch (t) {
     case T_APP: {
       E a = inst_rec(x.a, offset);
       E b = inst_rec(x.b, offset);
-      r = rebuild(e, x, a, b, 0);
+      r = a == x.a && b == x.b ? e : mk_app(a, b);
       break;
     }
     case T_LAM: case T_PI: {
       E a = inst_rec(x.a, offset);
       E b = inst_rec(x.b, offset + 1);
-      r = rebuild(e, x, a, b, 0);
+      r = a == x.a && b == x.b ? e : mk_binder(t, x.c, a, b);
       break;
     }
     case T_LET: {

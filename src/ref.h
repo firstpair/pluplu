@@ -40,11 +40,15 @@ extern thread_local char* g_stack_limit;
 // Call once in each thread that runs a kernel; size is the thread's stack size.
 void set_stack_limit(size_t stack_size);
 
+// Before the prelude and the order checks, while the store has one owner.
+void supply_recursors(bool quot_init, bool verbose);
+
 struct RStore {
   Arena arena{(size_t)1 << 18};
   Names names;
   Levels lv;
   Vec<Node> n;
+  Vec<E> first_app;        // first application with this id as its newer child, or zero
   IdTable cons;
   // "names matter" mode: binder names and annotations are part of a term's
   // identity, and cls[e] names the class of terms equal to e up to them.
@@ -167,6 +171,7 @@ struct RStore {
   u32 intern_levels(const Lv* ls, u32 k);
   u32 intern_lit(u32 kind, const void* p);
   E inst_rec(E e, u32 offset);
+  E inst_open(E e, u32 offset);
   E lift_rec(E e, u32 offset);
   E lower_rec(E e, u32 offset);
   E abs_rec(E e, u32 offset);
@@ -347,6 +352,7 @@ struct RK {
   void check_block(u32 task, const Decl* T, bool names_apart);
   void check_ctor_record(const Decl* C);
   void check_rec_record(const Decl* R);
+  void check_missing_recursor(u32 name);
   [[noreturn]] void unknown_constant(u32 name);
   void check_quot(const Decl* d);
   Overlay ov_new, ov_tmp;
