@@ -97,6 +97,7 @@ struct Val {
   union {
     u32 corec;  // the same as core, structures of projections reduced without unfolding
     u32 sub;    // V_CONST: the substitution its levels are for the declaration, + 1
+    u32 pass;   // V_LAM: target of a call that drops its second argument, PH if none
   };
   union {
     u32 whnf;
@@ -284,6 +285,8 @@ struct FK {
   // ---- open binders
   Vec<V> open_ty;             // the types of the locals in scope
   GenMap lcount;              // type -> how many locals of it are open
+  V sized_list = 0;           // last list seen all the way to nil
+  u64 list_size = 0;
   // ---- scratch
   Vec<u32> stk;               // used as a stack
   V wkv[WKI_COUNT];           // constants without levels, made once a session
@@ -701,6 +704,7 @@ struct FK {
   bool decide(V v, u32 expected);
   bool nat_translation(V fn, V a, V* out);
   bool reduce_list(V v, V* out);
+  bool reduce_length(V v, V* out);
   bool def_eq_core(V a, V b);
   int quick(V a, V b);
   bool known_eq(V a, V b);

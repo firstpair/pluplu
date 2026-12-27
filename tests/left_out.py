@@ -191,6 +191,10 @@ def cases(good):
         ("domain of an argument", A, app(c("use"), lam("x", dom, v("x")))),
         ("function made by a function", P(a), p(app(app(lam("y", A, const_fn(a)), X), a2))),
         ("argument of a function's result", P(a), p(app(app(lam("y", A, const_fn(a)), a2), X))),
+        ("argument dropped through a wrapper", P(a),
+         let("g", arrows(2, A), lam("i", A, lam("h", A, v("i"))),
+             let("f", arrows(2, A), lam("i", A, lam("h", A, app(v("g"), v("i"), app(const_fn(v("h")), X)))),
+                 p(app(v("f"), a, a2))))),
     ]
     # Terms that read n variables: the caches of values by what a term reads
     # have entries of several sizes.

@@ -318,11 +318,53 @@ bool FK::reduce_proj_core(V c, u32 sname, u32 idx, V* out) {
 // ---------------------------------------------------------------------------
 // Weak head normal form without unfolding.
 
+// A fold can wrap its predicate in a new function at every step:
+//   fun i h => g i (proof i h)
+// When g ignores its second argument the two calls compute the same
+// value. The functions themselves may even have different domains.
+// Follow only captured functions, recording the result for every link.
+static NOINLINE V dropping_second(FK& k, V f) {
+  const u32 base = k.stk.n;
+  V target = PH;
+  while (!k.at(f).pass) {
+    const Row& inner = G.nodes[k.body_row(f)];
+    if (node_tag(inner.w) != T_LAM) break;
+    if (!FK::reads0(inner.b)) { target = f; break; }
+    const Row& body = G.nodes[inner.b];
+    if (node_tag(body.w) != T_APP) break;
+    const Row& call = G.nodes[body.a];
+    if (node_tag(call.w) != T_APP) break;
+    const Row& arg = G.nodes[call.b];
+    const Row& fn = G.nodes[call.a];
+    if (node_tag(arg.w) != T_BVAR || arg.a != 1 || node_tag(fn.w) != T_BVAR || fn.a < 2 || fn.a >= 65) break;
+    const u64 bit = 1ull << (fn.a - 2);
+    const u64 mask = k.reads(k.at(f).a);
+    if (!(mask & bit)) break;
+    V g = k.rest(f)[vec::count(mask & (bit - 1))];
+    if (k.tag(g) != V_LAM) break;
+    k.tick();
+    k.stk.push(f);
+    f = g;
+  }
+  if (k.at(f).pass) target = k.at(f).pass;
+  else k.at(f).pass = target;
+  while (k.stk.n > base) {
+    V link = k.stk.pop();
+    k.at(link).pass = k.keep(link, target);
+  }
+  return target;
+}
+
 // The body with the arguments in place, for as many as f takes.
 V FK::apply(V f, const V* as, u32 n) {
   vec::Kept wait;
   tick();
   left_out++;
+  if (n >= 2) {
+    V g = at(f).pass;
+    if (!g) g = dropping_second(*this, f);
+    if (g != PH) f = g;
+  }
   u32 row = at(f).a, k = 0;
   do {
     row = G.nodes[row].b;
@@ -674,6 +716,46 @@ V FK::read_field(V s, u32 sname, u32 idx) {
 
 // Only the list operations admitted in prelude.cpp. Work on values in
 // whnf. Reducing during row evaluation could hide unchecked arguments.
+// An in-bounds set changes one head, leaving the rest of the spine
+// intact. The cons equations suffice. Nothing is assumed about set on nil.
+bool FK::reduce_length(V v, V* out) {
+  const V raw = arg(v, 1);
+  if (sized_list && list_size && P.list_set != NONE) {
+    V p = whnf_core(raw);
+    if (nargs(p) == 2 && unfold(p, &p)) p = whnf_core(p);  // e.g. Array.toList
+    if (nargs(p) == 4 && is_const(head(p), P.list_set) && lvls(head(p))[0] == 1 &&
+        arg(p, 1) == sized_list && find(P.list_set)) {
+      const u64 n = list_size;  // the index may compute another length
+      V i = whnf(arg(p, 2));
+      if (tag(i) == V_NAT && nat_small(i) && nat_u64(i) < n) {
+        sized_list = raw;
+        list_size = n;
+        *out = mk_nat(n);
+        return true;
+      }
+    }
+  }
+  V xs = raw;
+  for (u64 n = 0;; n++) {
+    tick();
+    V list = whnf(xs);
+    if (nargs(list) == 1 && is_const(head(list), WK.List_nil) && lvls(head(list))[0] == 1) {
+      sized_list = raw;
+      list_size = n;
+      *out = mk_nat(n);
+      return true;
+    }
+    if (nargs(list) != 3 || !is_const(head(list), WK.List_cons) || lvls(head(list))[0] != 1) {
+      if (!n) return false;
+      V r = mk_app2(head(v), arg(v, 0), xs);
+      while (n--) r = mk_app1(WKV(Nat_succ), r);
+      *out = r;
+      return true;
+    }
+    xs = arg(list, 2);
+  }
+}
+
 bool FK::reduce_list(V v, V* out) {
   if (tag(v) != V_APP) return false;
   V f = head(v);
@@ -708,46 +790,75 @@ bool FK::reduce_list(V v, V* out) {
     return true;
   }
   if (!P.list_op(name) || nargs(v) != P.list_arity(name) || lvls(f)[0] != 1) return false;
-  V alpha = arg(v, 0), xs = whnf(arg(v, 1));
+  if (name == P.list_length) return reduce_length(v, out);
+  V alpha = arg(v, 0);
   auto cons = [&](V h, V t) {
     V args[] = {t, h, alpha};
     return mk_app(mk_const(WK.List_cons, at(f).b), args, 3);
   };
-  if (nargs(xs) == 1 && is_const(head(xs), WK.List_nil) && lvls(head(xs))[0] == 1) {
-    if (name == P.list_length) *out = mk_nat(0);
-    else if (name == P.list_concat) *out = cons(arg(v, 2), xs);
-    else return false;
-    return true;
-  }
-  if (nargs(xs) != 3 || !is_const(head(xs), WK.List_cons) || lvls(head(xs))[0] != 1) return false;
-  V h = arg(xs, 1), tail = arg(xs, 2);
-  if (name == P.list_length) *out = mk_app1(WKV(Nat_succ), mk_app2(f, alpha, tail));
-  else if (name == P.list_concat) {
-    V args[] = {arg(v, 2), tail, alpha};
-    *out = cons(h, mk_app(f, args, 3));
-  } else {
-    V i = arg(v, 2);
-    if (name == P.list_get_fin) {
-      V fin = whnf(i);
-      if (nargs(fin) != 3 || !is_const0(head(fin), P.fin_mk)) return false;
-      i = arg(fin, 1);
-    }
-    i = whnf(i);
-    if (tag(i) != V_NAT || !nat_small(i)) return false;
-    u64 n = nat_u64(i);
-    if (name == P.list_get_fin || name == P.list_get_d) {
-      while (n) {
-        tick();
-        xs = whnf(arg(xs, 2));
-        if (nargs(xs) != 3 || !is_const(head(xs), WK.List_cons) || lvls(head(xs))[0] != 1) return false;
-        n--;
+  if (name == P.list_concat) {
+    // Each push onto an array hides another concat behind a projection.
+    // Keep the elements last first, with one unfolding to see each link.
+    auto link = [&](V p) { return nargs(p) == 3 && head(p) == f && arg(p, 0) == alpha; };
+    const u32 base = stk.n;
+    V xs;
+    for (;;) {
+      tick();
+      stk.push(arg(v, 2));
+      xs = arg(v, 1);
+      V p = whnf_core(xs);
+      if (!link(p)) {
+        if (nargs(p) != 2 || !unfold(p, &p)) break;
+        p = whnf_core(p);
+        if (!link(p)) break;
       }
-      *out = arg(xs, 1);
-    } else if (!n) *out = cons(arg(v, 3), tail);
-    else {
-      V args[] = {arg(v, 3), mk_nat(n - 1), tail, alpha};
-      *out = cons(h, mk_app(f, args, 4));
+      v = p;
     }
+    xs = whnf(xs);
+    if (nargs(xs) == 1 && is_const(head(xs), WK.List_nil) && lvls(head(xs))[0] == 1) {
+      // All the way from nil: build each cons just once.
+      for (u32 i = base; i < stk.n; i++) xs = cons(stk[i], xs);
+      stk.n = base;
+      *out = xs;
+      return true;
+    }
+    if (nargs(xs) == 3 && is_const(head(xs), WK.List_cons) && lvls(head(xs))[0] == 1) {
+      // Push each concat past the same head, leaving the tail alone.
+      V tail = arg(xs, 2);
+      while (stk.n > base) {
+        V args[] = {stk.pop(), tail, alpha};
+        tail = mk_app(f, args, 3);
+      }
+      *out = cons(arg(xs, 1), tail);
+      return true;
+    }
+    stk.n = base;
+    return false;
+  }
+  V xs = whnf(arg(v, 1));
+  if (nargs(xs) != 3 || !is_const(head(xs), WK.List_cons) || lvls(head(xs))[0] != 1) return false;
+  V tail = arg(xs, 2);
+  V i = arg(v, 2);
+  if (name == P.list_get_fin) {
+    V fin = whnf(i);
+    if (nargs(fin) != 3 || !is_const0(head(fin), P.fin_mk)) return false;
+    i = arg(fin, 1);
+  }
+  i = whnf(i);
+  if (tag(i) != V_NAT || !nat_small(i)) return false;
+  u64 n = nat_u64(i);
+  if (name == P.list_get_fin || name == P.list_get_d) {
+    while (n) {
+      tick();
+      xs = whnf(arg(xs, 2));
+      if (nargs(xs) != 3 || !is_const(head(xs), WK.List_cons) || lvls(head(xs))[0] != 1) return false;
+      n--;
+    }
+    *out = arg(xs, 1);
+  } else if (!n) *out = cons(arg(v, 3), tail);
+  else {
+    V args[] = {arg(v, 3), mk_nat(n - 1), tail, alpha};
+    *out = cons(arg(xs, 1), mk_app(f, args, 4));
   }
   return true;
 }
