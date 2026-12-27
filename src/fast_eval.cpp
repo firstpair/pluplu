@@ -220,6 +220,7 @@ static const u32 APP_INLINE = 22;   // arguments that a local array takes
 
 V FK::mk_app(V h, const V* as, u32 n) {
   if (n == 0) return h;
+  if (tag(h) == V_LAM) return apply(h, as, n);
   // An application never heads an application: the runs are joined.
   u32 hn = 0;
   const V* hs = nullptr;
@@ -571,7 +572,7 @@ NOINLINE V FK::eval_closed_miss(u32 row, u32 sub) {
 
 V FK::eval_open(u32 row, const V* top, u64 cx) {
   const u32 t = G.nodes[row].w & 15u;
-  if (t == T_LAM || t == T_PI) return mk_closure(t == T_LAM ? V_LAM | VF_CORE : V_PI, row, top, cx);
+  if (t == T_LAM || t == T_PI) return mk_closure(t == T_LAM ? V_LAM : V_PI, row, top, cx);
   return cached<VALUE>(row, top, cx);
 }
 
@@ -614,7 +615,7 @@ V FK::eval_app(u32 row, const V* top, u64 cx) {
     x = &G.nodes[fn];
   } while ((x->w & 15u) == T_APP);
   const V h = eval(fn, top, cx);
-  if (UNLIKELY(tag(h) == V_APP)) return mk_app(h, p + 1, n);
+  if (UNLIKELY(tag(h) == V_APP || tag(h) == V_LAM)) return mk_app(h, p + 1, n);
   p[0] = h;
   p[n + 1] = 0;
   return intern(V_APP | (at(h).w & VF_HEAD) | n << VSUB_SHIFT, p, (n + 2) / 2, o | h);

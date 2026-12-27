@@ -279,11 +279,9 @@ bool FK::reduce_proj_core(V c, u32 sname, u32 idx, V* out) {
 // ---------------------------------------------------------------------------
 // Weak head normal form without unfolding.
 
-// v is an application whose head is a function value.
-V FK::beta(V v) {
-  const V f = at(v).a;
-  const u32 n = nargs(v);
-  const V* as = rest(v);
+// The body with the arguments in place, for as many as f takes.
+V FK::apply(V f, const V* as, u32 n) {
+  tick();
   u32 row = at(f).a, k = 0;
   do {
     row = G.nodes[row].b;
@@ -320,9 +318,7 @@ V FK::whnf_core_miss(V v0, bool cheap_proj) {
       }
     } else {
       const u32 ht = tag(h0);
-      if (ht == V_LAM) {
-        next = beta(v);
-      } else if (ht == V_CONST) {
+      if (ht == V_CONST) {
         // iota and quotient steps
         if (!reduce_rec(v, cheap_proj, &next)) break;
       } else if (ht == V_PROJ) {

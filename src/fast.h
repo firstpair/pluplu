@@ -7,7 +7,8 @@
 // circular is settled before it starts (order.h).
 //
 // A value is a term of the export with values put in for its loose variables:
-// evaluation builds, it never reduces. Applications are flat, functions and
+// evaluation puts arguments into functions and takes fields of constructor
+// applications, and unfolds nothing. Applications are flat, functions and
 // function types are closures over the export's own rows, and every value is
 // interned, so equal values have equal ids and what is known about a value
 // (its type, its weak head normal forms, its unfolding) sits in its record.
@@ -46,7 +47,7 @@ enum : u32 {
   V_PH,       // the placeholder: stands for a variable that nothing reads
   V_SORT,     // a = level
   V_CONST,    // a = name, b = level list, then what const_info says
-  V_APP,      // a = head (never an application), then the arguments, last first
+  V_APP,      // a = head (never an application nor a function), then the arguments, last first
   V_PROJ,     // a = structure name, b = structure; the field is above VSUB_SHIFT
   V_LAM,      // a = the row of the function, then the values that it reads
   V_PI,       // the same for a function type
@@ -60,7 +61,7 @@ enum : u32 {
 static const u32 VF_BIG = 1u << 4;
 // What a term with this head may do. An application has the flags of its head,
 // so that one word tells what need not be tried.
-static const u32 VF_CORE = 1u << 4;     // whnf_core may reduce it: a function, a projection, a recursor
+static const u32 VF_CORE = 1u << 4;     // whnf_core may reduce it: a projection, a recursor
 static const u32 VF_DELTA = 1u << 5;    // it unfolds
 static const u32 VF_NAT = 1u << 6;      // a function on numbers with a native version
 static const u32 VF_FORMER = 1u << 7;   // an inductive type: equal just if the arguments are
@@ -314,14 +315,19 @@ struct FK {
     V as[2] = {b, a};
     return mk_app(h, as, 2);
   }
-  // The first word of a closure: t is V_LAM with VF_CORE, V_PI, V_PILAM or V_RUN.
+  // The first word of a closure: t is V_LAM, V_PI, V_PILAM or V_RUN.
   FORCE_INLINE static u32 closure_word(u32 t, u32 row, u64 cx) {
     return t | ((G.nodes[row].w & F_LPARAM) ? (u32)cx << VSUB_SHIFT : 0);
   }
   V mk_closure(u32 t, u32 row, const V* top, u64 cx);
-  V mk_lam(u32 row, const V* top, u64 cx) { return mk_closure(V_LAM | VF_CORE, row, top, cx); }
+  V mk_lam(u32 row, const V* top, u64 cx) { return mk_closure(V_LAM, row, top, cx); }
   V mk_proj(u32 sname, u32 idx, V s) {
     if (UNLIKELY(idx > VSUB_MAX)) fast_fail("projection index too large");
+    // Of a constructor's application the field itself. Proofs can wait.
+    if (tag(s) == V_APP && !(at(s).w & VF_HEAD) && tag(at(s).a) == V_CONST && (info(at(s).a) & CI_DATA)) {
+      V r;
+      if (reduce_proj_core(s, sname, idx, &r)) return r;
+    }
     return intern1(V_PROJ | VF_CORE | (idx << VSUB_SHIFT), sname, s, s);
   }
   // Native functions; a constant that is one has it above VSUB_SHIFT.
@@ -469,7 +475,7 @@ struct FK {
   // Its declaration if it unfolds.
   const Decl* is_delta(V v) const { return may_unfold(v) ? decl_of(head(v)) : nullptr; }
   bool unfold(V v, V* out);                // delta, and beta with the arguments at hand
-  V beta(V v);                             // v is an application of a function value
+  V apply(V f, const V* as, u32 n);        // a function value to arguments, last first
   bool reduce_rec(V v, bool cheap_proj, V* out);
   bool quot_reduce(V v, V* out);
   bool ind_reduce(V v, bool cheap_proj, V* out);

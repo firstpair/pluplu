@@ -778,7 +778,7 @@ bool FK::same_call(V a, V b) const {
   const Val& f = at(at(a).a);
   const Val& g = at(at(b).a);
   const u32 tf = f.w & 15u;
-  if (at(a).a == at(b).a) return tf != V_LAM;
+  if (at(a).a == at(b).a) return true;
   if (f.w != g.w) return false;
   if (tf == V_CONST) return f.a == g.a;
   // f.i a and g.i b: worth a look if f and g are the same call in turn.
