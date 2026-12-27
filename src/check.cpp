@@ -732,6 +732,7 @@ struct First {
 static void first_thread(void* p) {
   First& F = *(First*)p;
   supply_recursors(g_quot_init, g_verbose);
+  CHECK(!G.decl_cap || G.ndecls <= G.decl_cap);   // see const_info
   // What this export's prelude lets the kernel compute natively.
   prelude_admit(g_verbose);
 
