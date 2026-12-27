@@ -706,24 +706,60 @@ bool FK::reduce_list(V v, V* out) {
     return true;
   }
   if (!P.list_op(name) || nargs(v) != P.list_arity(name) || lvls(f)[0] != 1) return false;
-  V alpha = arg(v, 0), xs = whnf(arg(v, 1));
+  V alpha = arg(v, 0);
   auto cons = [&](V h, V t) {
     V args[] = {t, h, alpha};
     return mk_app(mk_const(WK.List_cons, at(f).b), args, 3);
   };
+  if (name == P.list_concat) {
+    // Each push onto an array hides another concat behind a projection.
+    // Keep the elements last first, with one unfolding to see each link.
+    auto link = [&](V p) { return nargs(p) == 3 && head(p) == f && arg(p, 0) == alpha; };
+    const u32 base = stk.n;
+    V xs;
+    for (;;) {
+      tick();
+      stk.push(arg(v, 2));
+      xs = arg(v, 1);
+      V p = whnf_core(xs);
+      if (!link(p)) {
+        if (nargs(p) != 2 || !unfold(p, &p)) break;
+        p = whnf_core(p);
+        if (!link(p)) break;
+      }
+      v = p;
+    }
+    xs = whnf(xs);
+    if (nargs(xs) == 1 && is_const(head(xs), WK.List_nil) && lvls(head(xs))[0] == 1) {
+      // All the way from nil: build each cons just once.
+      for (u32 i = base; i < stk.n; i++) xs = cons(stk[i], xs);
+      stk.n = base;
+      *out = xs;
+      return true;
+    }
+    if (nargs(xs) == 3 && is_const(head(xs), WK.List_cons) && lvls(head(xs))[0] == 1) {
+      // Push each concat past the same head, leaving the tail alone.
+      V tail = arg(xs, 2);
+      while (stk.n > base) {
+        V args[] = {stk.pop(), tail, alpha};
+        tail = mk_app(f, args, 3);
+      }
+      *out = cons(arg(xs, 1), tail);
+      return true;
+    }
+    stk.n = base;
+    return false;
+  }
+  V xs = whnf(arg(v, 1));
   if (nargs(xs) == 1 && is_const(head(xs), WK.List_nil) && lvls(head(xs))[0] == 1) {
     if (name == P.list_length) *out = mk_nat(0);
-    else if (name == P.list_concat) *out = cons(arg(v, 2), xs);
     else return false;
     return true;
   }
   if (nargs(xs) != 3 || !is_const(head(xs), WK.List_cons) || lvls(head(xs))[0] != 1) return false;
   V h = arg(xs, 1), tail = arg(xs, 2);
   if (name == P.list_length) *out = mk_app1(WKV(Nat_succ), mk_app2(f, alpha, tail));
-  else if (name == P.list_concat) {
-    V args[] = {arg(v, 2), tail, alpha};
-    *out = cons(h, mk_app(f, args, 3));
-  } else {
+  else {
     V i = arg(v, 2);
     if (name == P.list_get_fin) {
       V fin = whnf(i);

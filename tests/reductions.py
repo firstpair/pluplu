@@ -153,8 +153,30 @@ def export(case, wrong):
             return call("List." + op, nat, *args, us=[0])
 
         xs = ls("cons", lit(7), ls("cons", lit(4), ls("nil")))
-        if stop in ("List.set", "List.concat") and case.startswith("replace "):
-            lhs = ls("set", xs, lit(1), lit(9)) if stop == "List.set" else ls("concat", xs, lit(9))
+        if case.startswith("concat "):
+            result_type = call("List", nat, us=[0])
+            base = ls("nil")
+            if case == "concat opaque":
+                rows.append({"axiom": dict(type=result_type, name=name("tail"), levelParams=[], isUnsafe=False)})
+                base = call("tail")
+            prefix = [] if case == "concat empty" else [7, 4]
+            lhs = base
+            for x in reversed(prefix):
+                lhs = ls("cons", lit(x), lhs)
+            for x in (2, 3, 5):
+                lhs = ls("concat", lhs, lit(x))
+            rhs = base
+            if case == "concat opaque":
+                for x in (2, 3, 5):
+                    rhs = ls("concat", rhs, lit(x))
+            else:
+                prefix += [2, 3, 5]
+            if wrong:
+                prefix.reverse()
+            for x in reversed(prefix):
+                rhs = ls("cons", lit(x), rhs)
+        elif stop in ("List.set", "List.concat") and case.startswith("replace "):
+            lhs = ls("set", xs, lit(1), lit(9)) if stop == "List.set" else ls("concat", ls("concat", xs, lit(8)), lit(9))
             rhs = xs if not wrong else ls("nil")
             result_type = call("List", nat, us=[0])
         elif stop == "List.length":
@@ -181,6 +203,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.ndjson"
         for case in ("iterate", "iterate nonlinear", "iterate dependent", "iterate once", "iterate overflow",
+                     "concat empty", "concat nonempty", "concat opaque",
                      "lists", "elem hit", "elem miss", "elem nil", "elem reversed", "elem tail",
                      "replace List.length", "replace List.set", "replace List.concat", "replace List.get"):
             for wrong in (False, True):

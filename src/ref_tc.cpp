@@ -1075,25 +1075,56 @@ bool RK::reduce_list(E e, E* out) {
   if (S.const_lvls(f)[0] != 1 || S.get_app_num_args(e) != arity || !find(name)) return false;
   E call = arity == 2 ? e : arity == 3 ? S.app_fn(e) : S.app_fn(S.app_fn(e));
   E fa = S.app_fn(call);
+  if (name == P.list_concat) {
+    // A chain of calls to this same List.concat at this type. A projection
+    // such as Array.toList may sit between calls. Try one unfolding.
+    auto link = [&](E p) { return S.is_app(p) && S.is_app(S.app_fn(p)) && S.app_fn(S.app_fn(p)) == fa; };
+    const u32 base = stk.n;
+    E xs;
+    for (;;) {
+      tick();
+      stk.push(S.app_arg(e));
+      xs = S.app_arg(S.app_fn(e));
+      E p = whnf_core(xs);
+      if (!link(p)) {
+        if (S.get_app_num_args(p) != 2 || !unfold_definition(p, &p)) break;
+        p = whnf_core(p);
+        if (!link(p)) break;
+      }
+      e = p;
+    }
+    xs = whnf(xs);
+    E ctor = S.get_app_fn(xs);
+    if (S.is_const(ctor, WK.List_nil) && S.const_lvls(ctor)[0] == 1 && S.get_app_num_args(xs) == 1) {
+      Lv u = S.const_lvls(f)[1];
+      E cons = S.mk_app(S.mk_const(WK.List_cons, &u, 1), S.app_arg(fa));
+      // The last element appended is the first one to put on the empty tail.
+      for (u32 i = base; i < stk.n; i++) xs = S.mk_app(S.mk_app(cons, stk[i]), xs);
+      stk.n = base;
+      *out = xs;
+      return true;
+    }
+    if (S.is_const(ctor, WK.List_cons) && S.const_lvls(ctor)[0] == 1 && S.get_app_num_args(xs) == 3) {
+      E tail = S.app_arg(xs);
+      while (stk.n > base) tail = S.mk_app(S.mk_app(fa, tail), stk.pop());
+      *out = S.mk_app(S.app_fn(xs), tail);
+      return true;
+    }
+    stk.n = base;
+    return false;
+  }
   E xs = whnf(S.app_arg(call));
   if (!S.is_app(xs)) return false;
   E ctor = S.get_app_fn(xs);
   if (S.tag(ctor) != T_CONST || S.const_lvls(ctor)[0] != 1) return false;
   if (S.is_const(ctor, WK.List_nil) && S.get_app_num_args(xs) == 1) {
-    if (name != P.list_length && name != P.list_concat) return false;
-    if (name == P.list_length) *out = S.mk_nat_u64(0);
-    else {
-      Lv u = S.const_lvls(f)[1];
-      E cons = S.mk_app(S.mk_const(WK.List_cons, &u, 1), S.app_arg(fa));
-      *out = S.mk_app(S.mk_app(cons, S.app_arg(e)), xs);
-    }
+    if (name != P.list_length) return false;
+    *out = S.mk_nat_u64(0);
     return true;
   }
   if (!S.is_const(ctor, WK.List_cons) || S.get_app_num_args(xs) != 3) return false;
   E tail = S.app_arg(xs);
   if (name == P.list_length) *out = S.mk_app(C_(Nat_succ), S.mk_app(fa, tail));
-  else if (name == P.list_concat)
-    *out = S.mk_app(S.app_fn(xs), S.mk_app(S.mk_app(fa, tail), S.app_arg(e)));
   else {
     E i;
     if (name == P.list_get_fin) {
