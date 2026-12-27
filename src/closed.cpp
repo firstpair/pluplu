@@ -60,6 +60,7 @@ struct Machine {
   Vec<Id> prefix;              // heads seen so far, then the remaining tail
   bool indexing = false;
   bool try_ranges = true, used_range = false;
+  bool large_numbers = false;
   u32 depth = 0;
   u32 fuel = 1u << 30;
   // At most 12 MiB for the cells. Count digit storage separately, since
@@ -235,6 +236,7 @@ struct Machine {
   Cell numeral(const BN* v) {
     if (v->n <= 1 && bn_low(v) <= 0xFFFFFFFFu) return {NUM, (u32)bn_low(v), 0};
     if (bn_bytes(v) > MAX_BYTES || nums->table.n >= LIMIT) stop();
+    if (bn_bytes(v) >= 4096) large_numbers = true;
     return {BIG, nums->add(v), 0};
   }
 
@@ -396,7 +398,12 @@ struct Machine {
     const u32 n = number(stack.back());
     u32 result = WK.Bool_true;
     const bool range = try_ranges && n > 1;
+    const u32 start = fuel;
     for (u32 i = 0; i < n; i++) {
+      // Concrete indices can repeat much of the same computation. Give
+      // the ordinary kernel's cache a turn unless we are sharing a list
+      // prefix or collecting large numbers between iterations.
+      if (i && start - fuel > (1u << 16) && !prefix.n && !large_numbers) stop();
       tick();
       // force can move the heap. Reload H from the rooted argument stack.
       Cell h = force(stack[stack.n - 3]);
