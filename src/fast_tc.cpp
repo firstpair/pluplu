@@ -384,30 +384,48 @@ FORCE_INLINE V FK::check_type(u32 row, const V* top, u64 cx, vec::Kept& wait, V*
 // Check an argument against its binder's domain. Returns its value, or the
 // placeholder if no later type mentions it. known: the value, if the value of
 // the whole application is known and shows all of it.
+// The function is part of type_app's loop; what is rare or long is not.
 FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need, V known) {
   vec::Kept wait;
-  const u32 w = G.nodes[row].w;
-  V x = PH, A;
-  switch (w & 15u) {
-    case T_BVAR:
-      x = top[G.nodes[row].a];
-      A = type_of(x);
-      break;
-    case T_LAM:
-      check_fun(row, top, cx, eval(dom_row, dtop, dcx, wait));
-      return known ? known : need ? eval(row, top, cx, wait) : PH;
-    default:
-      if (known || need) {
-        const u64 before = left_out;
-        x = known ? known : eval(row, top, cx, wait);
-        const bool all = left_out == before;
-        A = type_valued(row, top, cx, x, all, wait);
-      } else {
-        A = type_row<true>(row, top, cx, wait);
-      }
+  const Row& n = G.nodes[row];
+  const u32 t = n.w & 15u;
+  V x, A;
+  if (t == T_BVAR) {
+    x = top[n.a];
+    A = type_of(x);
+  } else if (t == T_LAM) {
+    return check_lam_arg(row, top, cx, dom_row, dtop, dcx, need, known);
+  } else {
+    bool all = false;
+    u32 ty = 0;
+    x = PH;
+    if (known || need) {
+      const u64 before = left_out;
+      x = known ? known : eval(row, top, cx, wait);
+      all = left_out == before;
+      ty = at(x).ty;
+    }
+    if ((ty & TY_CHECKED) && all) {
+      count_hit();
+      A = ty & ID_MASK;
+    } else {
+      if (all && t == T_APP) shown = x;
+      A = type_row<true>(row, top, cx, wait);
+      shown = 0;
+      if (all && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
+    }
   }
   const V D = eval(dom_row, dtop, dcx, wait);
-  if (LIKELY(A == D)) return x;
+  if (UNLIKELY(A != D)) match_arg(row, A, D);
+  return x;
+}
+NOINLINE V FK::check_lam_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need, V known) {
+  vec::Kept wait;
+  check_fun(row, top, cx, eval(dom_row, dtop, dcx, wait));
+  return known ? known : need ? eval(row, top, cx, wait) : PH;
+}
+// The type of an argument and its binder's domain are not the same value.
+NOINLINE void FK::match_arg(u32 row, V A, V D) {
   bool ok;
   if (UNLIKELY(is_eager_reduce(row))) {
     const bool saved = eager_reduce;
@@ -418,10 +436,38 @@ FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V
     ok = def_eq(A, D);
   }
   if (!ok) fast_fail("application type mismatch");
-  return x;
 }
 
 static const u32 ARGS_INLINE = 24;
+
+// (fun x : A => b) a, where the function reads far: check its body under a fresh
+// local before substituting.
+NOINLINE V FK::type_redex(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
+  V* const save = fsp;
+  const Row& b = G.nodes[G.nodes[row].a];
+  ensure_sort(type_row<true>(b.a, top, cx, wait));
+  const u32 open0 = open_ty.n;
+  V* t = grow_frame(top, cx, 1) - 1;
+  const bool used = reads0(b.b);
+  *t = used ? open_local(eval(b.a, top, cx, wait)) : PH;
+  V B = type_row<true>(b.b, t, cx + CELL, wait);
+  close_locals(open0);
+  const bool dependent = used && is_open(B);
+  *t = check_arg(G.nodes[row].b, top, cx, b.a, top, cx, dependent, 0);
+  if (dependent) B = type_row<false>(b.b, t, cx + CELL, wait);
+  fsp = save;
+  return B;
+}
+// The very same function for two arguments whose domain is the same closed row:
+// one check does. Else 0.
+NOINLINE V FK::type_twice(u32 lam, const V* top, u64 cx, V T) {
+  const Row& first = G.nodes[at(T).a];
+  const Row& second = G.nodes[first.b];
+  if (node_tag(second.w) != T_PI || first.a != second.a || !closed_row(first.a) || !closed_row(second.b)) return 0;
+  check_fun(lam, top, cx, dom(T));
+  return eval(second.b, nullptr, at(T).w >> VSUB_SHIFT);
+}
 
 template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
   const V whole = CHK ? shown : 0;
@@ -447,22 +493,8 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
   V* const mine = fsp;
 
   // An immediately applied lambda with a large frame need not become
-  // a closure. Check its body under a fresh local before substituting.
-  if (CHK && n == 1 && row_tag(fn) == T_LAM && (node_sup(G.nodes[fn].w) & SUP_OVF)) {
-    const Row& b = G.nodes[fn];
-    ensure_sort(type_row<true>(b.a, top, cx, wait));
-    const u32 open0 = open_ty.n;
-    V* t = grow_frame(top, cx, 1) - 1;
-    const bool used = reads0(b.b);
-    *t = used ? open_local(eval(b.a, top, cx, wait)) : PH;
-    V B = type_row<true>(b.b, t, cx + CELL, wait);
-    close_locals(open0);
-    const bool dependent = used && is_open(B);
-    *t = check_arg(ar[0], top, cx, b.a, top, cx, dependent, 0);
-    if (dependent) B = type_row<false>(b.b, t, cx + CELL, wait);
-    fsp = save;
-    return B;
-  }
+  // a closure.
+  if (CHK && n == 1 && row_tag(fn) == T_LAM && (node_sup(G.nodes[fn].w) & SUP_OVF)) return type_redex(row, top, cx);
 
   // The values of the arguments, last first as the rows are. There may be more
   // behind them: those that the value of the function has itself.
@@ -473,12 +505,9 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
   // check suffices. Require the same domain row and no loose variables
   // in either A or B, so the two binders cannot change their meaning.
   if (CHK && n == 2 && ar[0] == ar[1] && row_tag(ar[0]) == T_LAM && tag(T) == V_PI) {
-    const Row& first = G.nodes[at(T).a];
-    const Row& second = G.nodes[first.b];
-    if (node_tag(second.w) == T_PI && first.a == second.a && closed_row(first.a) && closed_row(second.b)) {
-      check_fun(ar[0], top, cx, dom(T));
+    if (const V r = type_twice(ar[0], top, cx, T)) {
       fsp = save;
-      return eval(second.b, nullptr, at(T).w >> VSUB_SHIFT, wait);
+      return r;
     }
   }
   u32 i = n;                  // the next argument is ar[i - 1]

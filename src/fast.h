@@ -431,7 +431,7 @@ struct FK {
   FORCE_INLINE static u32 closure_word(u32 t, u32 row, u64 cx) {
     return t | if_flag(G.nodes[row].w, F_LPARAM, (u32)cx << VSUB_SHIFT);
   }
-  V mk_closure(u32 t, u32 row, const V* top, u64 cx);
+  NOINLINE V mk_closure(u32 t, u32 row, const V* top, u64 cx);
   V mk_lam(u32 row, const V* top, u64 cx) { return mk_closure(V_LAM, row, top, cx); }
   V mk_proj(u32 sname, u32 idx, V s) {
     if (UNLIKELY(idx > VSUB_MAX)) fast_fail("projection index too large");
@@ -483,7 +483,7 @@ struct FK {
   }
   // The frame `top` with room for `more` cells in front, in place if nothing
   // is in the way. Who calls takes the cells back by setting fsp to what it was.
-  V* grow_frame(const V* top, u64 cx, u32 more);
+  NOINLINE V* grow_frame(const V* top, u64 cx, u32 more);
   // The frame of a closure, likewise.
   V* open_frame(V v, u32 more, u64* cx);
 
@@ -501,7 +501,7 @@ struct FK {
     if (!frame_width(row)) return 0;
     return wide_reads(row)->m;
   }
-  u32 frame_width(u32 row);
+  NOINLINE u32 frame_width(u32 row);
   bool seen_wide(u32 row, bool value) {
     bool seen;
     *wide_seen.slot((u64)row * 2 + value, &seen) = 1;
@@ -512,7 +512,7 @@ struct FK {
   FORCE_INLINE void need_closed(u32 row) {
     if (UNLIKELY(!closed_row(row)) && reads(row) != 0) fast_fail("loose bound variable");
   }
-  const RdSlot* wide_reads(u32 row);
+  NOINLINE const RdSlot* wide_reads(u32 row);
   const u32* far_reads(u32 row) {
     const u32 at = wide_reads(row)->far;
     return fars.d + at;
@@ -549,7 +549,11 @@ struct FK {
     if (LIKELY(s.row == r && s.sub == sub)) return s.val;
     return eval_const_miss(r, sub);
   }
-  V eval_const_miss(u32 row, u32 sub);
+  // What a short way calls when it does not suffice is NOINLINE, and is so where
+  // it is declared: here, in typing and in conversion. All these call each other,
+  // and within a cycle of calls FTLC inlines next to nothing, FORCE_INLINE or
+  // not. So the short ways must not be in one.
+  NOINLINE V eval_const_miss(u32 row, u32 sub);
   FORCE_INLINE Shut& shut_place(u32 row, u32 sub) const {
     return shut[spot((u64)row << 32 | sub, drop.shut)];
   }
@@ -568,12 +572,12 @@ struct FK {
     }
     return eval_closed_miss(row, sub);
   }
-  V eval_closed_miss(u32 row, u32 sub);
+  NOINLINE V eval_closed_miss(u32 row, u32 sub);
   V eval_open(u32 row, const V* top, u64 cx, vec::Kept& wait);
-  V eval_miss(u32 row, const V* top, u64 cx);
+  NOINLINE V eval_miss(u32 row, const V* top, u64 cx);
   V eval_app(u32 row, const V* top, u64 cx);
-  V eval_app_long(u32 row, const V* top, u64 cx);
-  V eval_let(u32 row, const V* top, u64 cx);
+  NOINLINE V eval_app_long(u32 row, const V* top, u64 cx);
+  NOINLINE V eval_let(u32 row, const V* top, u64 cx);
   // The type, value or rule of a declaration.
   V eval_decl(u32 row, u32 sub) {
     need_closed(row);
@@ -581,13 +585,13 @@ struct FK {
   }
   // Pass n arguments, last first, to the functions that a declaration's row is,
   // one inside the other, for as many as there are; *used says how many.
-  V eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used);
+  NOINLINE V eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used);
 
   enum Kind { VALUE, TYPE, TYPE_CHECKED };
   template <Kind K> V cached(u32 row, const V* top, u64 cx, vec::Kept& wait);
-  template <Kind K> V cached_miss(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
-  template <Kind K> V cached_far(u32 row, const V* top, u64 cx);
-  template <Kind K> V cached_run(u32 row, const V* top, u64 cx);
+  template <Kind K> NOINLINE V cached_miss(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
+  template <Kind K> NOINLINE V cached_far(u32 row, const V* top, u64 cx);
+  template <Kind K> NOINLINE V cached_run(u32 row, const V* top, u64 cx);
   FORCE_INLINE void count_hit() {
 #ifdef PLU_COUNT
     st.hits++;
@@ -636,13 +640,13 @@ struct FK {
     const u32 m = cheap_proj ? at(v).corec : at(v).core;
     return m ? m : whnf_core_miss(v, cheap_proj);
   }
-  V whnf_core_miss(V v, bool cheap_proj);
+  NOINLINE V whnf_core_miss(V v, bool cheap_proj);
   V whnf(V v);
-  V whnf_miss(V v);
+  NOINLINE V whnf_miss(V v);
   FORCE_INLINE bool may_unfold(V v) const { return at(v).w & VF_DELTA; }
   // Its declaration if it unfolds.
   const Decl* is_delta(V v) const { return may_unfold(v) ? decl_of(head(v)) : nullptr; }
-  bool unfold(V v, V* out);                // delta, and beta with the arguments at hand
+  NOINLINE bool unfold(V v, V* out);       // delta, and beta with the arguments at hand
   // A definition that is nothing but a field of its last argument, as Lean makes
   // one for every field of a structure: how many arguments it has, which field
   // it is, and of what. No arguments: the definition is something else.
@@ -682,8 +686,8 @@ struct FK {
   u32 major_induct(const Decl* rec);
   V to_ctor_when_K(const Decl* induct, u32 nparams, V e);
   V to_ctor_when_structure(const Decl* induct, const Decl* rec, V e);
-  bool reduce_proj_core(V c, u32 sname, u32 idx, V* out);
-  V read_field(V s, u32 sname, u32 idx);   // a field of what s reduces to, or 0
+  NOINLINE bool reduce_proj_core(V c, u32 sname, u32 idx, V* out);
+  NOINLINE V read_field(V s, u32 sname, u32 idx);   // a field of what s reduces to, or 0
   // A native function of two numbers with all its arguments?
   bool is_nat_op(V v) const { return (at(v).w & VF_NAT) && nargs(v) == 2; }
   FORCE_INLINE bool reduce_nat(V v, V* out) { return (at(v).w & VF_NAT) && reduce_nat_op(v, out); }
@@ -699,10 +703,10 @@ struct FK {
     u32 m = at(v).ty & ID_MASK;
     return LIKELY(m) ? m : type_of_miss(v);
   }
-  V type_of_miss(V v);
-  V type_of_app(V v);
-  V infer_lit(V v);
-  V const_type(V c);
+  NOINLINE V type_of_miss(V v);
+  NOINLINE V type_of_app(V v);
+  NOINLINE V infer_lit(V v);
+  NOINLINE V const_type(V c);
   // The type of a row at the values of its variables. CHK: check it as well,
   // and all rows it is made of; else it is known to be well typed.
   template <bool CHK> FORCE_INLINE V type_row(u32 row, const V* top, u64 cx) {
@@ -723,17 +727,21 @@ struct FK {
   }
   template <bool CHK> V type_closed(u32 row, u32 sub);
   template <bool CHK> V type_open(u32 row, const V* top, u64 cx, vec::Kept& wait);
-  template <bool CHK> V type_miss(u32 row, const V* top, u64 cx);
+  template <bool CHK> NOINLINE V type_miss(u32 row, const V* top, u64 cx);
   template <bool CHK> V type_app(u32 row, const V* top, u64 cx);
-  template <bool CHK> V type_lam(u32 row, const V* top, u64 cx);
-  template <bool CHK> V type_pi(u32 row, const V* top, u64 cx);
-  template <bool CHK> V type_let(u32 row, const V* top, u64 cx);
+  template <bool CHK> NOINLINE V type_lam(u32 row, const V* top, u64 cx);
+  template <bool CHK> NOINLINE V type_pi(u32 row, const V* top, u64 cx);
+  template <bool CHK> NOINLINE V type_let(u32 row, const V* top, u64 cx);
   template <class F> V proj_type(V stype, u32 sname, u32 idx, F&& structure);
-  V proj_type_slow(V type, u32 sname, u32 idx, V s, bool prop_type);
+  NOINLINE V proj_type_slow(V type, u32 sname, u32 idx, V s, bool prop_type);
   // Check a row against the type it is to have; for a function, binder by binder.
-  void check_row(u32 row, const V* top, u64 cx, V type);
-  void check_fun(u32 row, const V* top, u64 cx, V type);
+  NOINLINE void check_row(u32 row, const V* top, u64 cx, V type);
+  NOINLINE void check_fun(u32 row, const V* top, u64 cx, V type);
   V check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need, V known);
+  NOINLINE V check_lam_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need, V known);
+  NOINLINE void match_arg(u32 row, V A, V D);
+  NOINLINE V type_redex(u32 row, const V* top, u64 cx);
+  NOINLINE V type_twice(u32 lam, const V* top, u64 cx, V T);
   // The value of the application that is typed next, if it is known and shows
   // all of the row; for type_app alone, which takes it at once.
   V shown = 0;
@@ -741,8 +749,8 @@ struct FK {
   V type_valued(u32 row, const V* top, u64 cx, V x, bool all, vec::Kept& wait);
   // Check that a row is a type, and give its value and its sort.
   V check_type(u32 row, const V* top, u64 cx, vec::Kept& wait, V* sort = nullptr);
-  V check_dom(u32 row, const V* top, u64 cx, V D);
-  void check_let(u32 row, const V* top, u64 cx);
+  NOINLINE V check_dom(u32 row, const V* top, u64 cx, V D);
+  NOINLINE void check_let(u32 row, const V* top, u64 cx);
   bool simple_step(u32 row);
   template <bool CHK> V* enter_lets(u32& row, const V* top, u64& cx);
   V ensure_sort(V t);
@@ -772,11 +780,11 @@ struct FK {
   bool nat_translation(V fn, V a, V* out);
   bool reduce_list(V v, V* out);
   bool reduce_length(V v, V* out);
-  bool def_eq_core(V a, V b);
+  NOINLINE bool def_eq_core(V a, V b);
   int quick(V a, V b);
   bool known_eq(V a, V b);
   void put_eq(V a, V b);
-  bool def_eq_binding(V a, V b);
+  NOINLINE bool def_eq_binding(V a, V b);
   bool same_reads(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb);
   bool def_eq_levels(u32 list1, u32 list2);
   bool def_eq_args(V a, V b);
@@ -797,7 +805,7 @@ struct FK {
   // Two calls whose arguments may be equal, as far as a guess has shown; or
   // none, which is 0.
   struct Unsettled { V t = 0, s = 0; };
-  int lazy_delta(V& a, V& b, Unsettled pair);
+  NOINLINE int lazy_delta(V& a, V& b, Unsettled pair);
   enum Status { ST_CONTINUE, ST_UNKNOWN, ST_EQUAL, ST_DIFF };
   bool can_step(V v);                      // unfolds, or is a projection that may reduce
   V step(V v);                             // one unfolding, and what follows from it
@@ -825,8 +833,8 @@ struct FK {
 template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx);
 template <> V FK::miss<FK::TYPE>(u32 row, const V* top, u64 cx);
 template <> V FK::miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx);
-template <> V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
-template <> V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
+template <> NOINLINE V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
+template <> NOINLINE V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
 extern template V FK::type_closed<false>(u32 row, u32 sub);
 extern template V FK::type_open<false>(u32 row, const V* top, u64 cx, vec::Kept& wait);
 
