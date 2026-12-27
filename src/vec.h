@@ -405,32 +405,158 @@ FORCE_INLINE u64 which(const u8* p, u8 t) {
 // Text by the 32 bytes, where there are vectors.
 #if VEC_AVX2
 #define VEC_TEXT 1
+#define VEC_LAYOUT 1
 typedef __m256i Text;
 FORCE_INLINE Text text(const u8* p) { return _mm256_loadu_si256((const __m256i*)p); }
 FORCE_INLINE Text add(Text x, Text y) { return _mm256_add_epi8(x, y); }
-// Bit i: the bytes i are equal; byte i is a decimal digit.
+// Bit i: the bytes i are equal; byte i is a sign after the digits (and below 128).
 FORCE_INLINE u32 same(Text x, Text y) { return (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)); }
-FORCE_INLINE u32 digits(Text x) {
-  x = _mm256_sub_epi8(x, _mm256_set1_epi8('0'));
-  return same(_mm256_min_epu8(x, _mm256_set1_epi8(9)), x);
+FORCE_INLINE u32 after_digits(Text x) { return (u32)_mm256_movemask_epi8(_mm256_cmpgt_epi8(x, _mm256_set1_epi8('9'))); }
+// The place of the first bit that is set, 32 if none is.
+#if defined(__BMI__)
+FORCE_INLINE u32 first(u32 x) { return (u32)_tzcnt_u32(x); }
+#else
+FORCE_INLINE u32 first(u32 x) { return x ? (u32)__builtin_ctz(x) : 32; }
+#endif
+
+// How 32 bytes of text go that begin with a number and have a second one behind
+// known words, or only the one: what each byte may be, so that all of them are
+// checked at once, and where the digits are. There is a layout for every length
+// of the numbers, up to nine digits; of nine the first must be a 1. Text that a
+// layout says nothing about has to be ASCII.
+struct Layout {
+  u8 low[32];    // the least that the byte may be
+  u8 room[32];   // 127 less how much more it may be
+  u8 pick[32];   // for either number, 16 bytes from its first digit: the last eight
+  u32 more[8];   // what a ninth digit is worth
+};
+constexpr void put_number(Layout& t, u32 which, u32 at, u32 n) {
+  for (u32 i = 0; i < n; i++) {
+    const bool leads = i == 0 && n > 1;
+    t.low[at + i] = leads ? '1' : '0';
+    t.room[at + i] = (u8)(127 - (leads ? (n == 9 ? 0 : 8) : 9));
+  }
+  for (u32 i = 0; i < 8; i++) t.pick[16 * which + i] = (u8)(n + i >= 8 ? n + i - 8 : 0x80);
+  t.more[4 * which] = n == 9 ? 100000000 : 0;
 }
-// Two numbers, x of m digits that end before p and y of n that end before q.
-// Both have one to nine. Sixteen bytes before p and q are read.
-FORCE_INLINE void two_numbers(const u8* p, u32 m, const u8* q, u32 n, u32* x, u32* y) {
-  alignas(32) static const u8 LAST[32] = {0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-                                          255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
-  auto both = [](const u8* a, const u8* b) {
-    return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)a)), _mm_loadu_si128((const __m128i*)b), 1);
-  };
-  __m256i v = _mm256_and_si256(_mm256_sub_epi8(both(p - 16, q - 16), _mm256_set1_epi8('0')), both(LAST + m, LAST + n));
+constexpr void put_words(Layout& t, u32 at, const char* s) {
+  for (; *s; s++, at++) {
+    t.low[at] = (u8)*s;
+    t.room[at] = 127;
+  }
+}
+constexpr Layout blank(bool any) {
+  Layout t{};
+  for (u32 i = 0; i < 32; i++) {
+    t.room[i] = any ? 0 : 255;   // 255: no byte is right
+    t.pick[i] = 0x80;
+  }
+  return t;
+}
+struct Layouts { Layout v[545]; };
+// B,"fn":A by 16 times the place of the f and the number of digits of A.
+constexpr Layouts make_app() {
+  Layouts t{};
+  for (Layout& x : t.v) x = blank(false);
+  for (u32 m = 1; m <= 9; m++)
+    for (u32 n = 1; n <= 9; n++) {
+      Layout x = blank(true);
+      put_number(x, 0, 0, m);
+      put_words(x, m, ",\"fn\":");
+      put_number(x, 1, m + 6, n);
+      t.v[(m + 2) * 16 + n] = x;
+    }
+  return t;
+}
+// B,"name":N,"type": by 16 times the place of the n, and that of the t from N on.
+constexpr Layouts make_binder() {
+  Layouts t{};
+  for (Layout& x : t.v) x = blank(false);
+  for (u32 m = 1; m <= 9; m++)
+    for (u32 n = 1; n <= 7; n++) {
+      Layout x = blank(true);
+      put_number(x, 0, 0, m);
+      put_words(x, m, ",\"name\":");
+      put_number(x, 1, m + 8, n);
+      put_words(x, m + 8 + n, ",\"type\":");
+      t.v[(m + 2) * 16 + n + 2] = x;
+    }
+  return t;
+}
+// One number by how many digits it has.
+struct Single { Layout v[33]; };
+constexpr Single make_single() {
+  Single t{};
+  for (Layout& x : t.v) x = blank(false);
+  for (u32 n = 1; n <= 9; n++) {
+    t.v[n] = blank(true);
+    put_number(t.v[n], 0, 0, n);
+  }
+  return t;
+}
+alignas(64) inline constexpr Layouts APP = make_app();
+alignas(64) inline constexpr Layouts BINDER = make_binder();
+alignas(64) inline constexpr Single SINGLE = make_single();
+
+// The top bits of the bytes that are not as the layout says.
+FORCE_INLINE Text wrong(Text x, const Layout& t) {
+  return _mm256_adds_epu8(_mm256_sub_epi8(x, _mm256_load_si256((const __m256i*)t.low)), _mm256_load_si256((const __m256i*)t.room));
+}
+FORCE_INLINE Text either(Text x, Text y) { return _mm256_or_si256(x, y); }
+// The bytes of `all` where x and y differ; bit i: the top bit of byte i.
+FORCE_INLINE Text differ(Text x, Text y, Text all) { return _mm256_andnot_si256(_mm256_cmpeq_epi8(x, y), all); }
+FORCE_INLINE u32 top_bits(Text x) { return (u32)_mm256_movemask_epi8(x); }
+// The numbers of a layout: x begins with the first, the second is at q.
+FORCE_INLINE void numbers(Text x, const u8* q, const Layout& t, u32* first, u32* second) {
+  __m256i v = _mm256_inserti128_si256(x, _mm_loadu_si128((const __m128i*)q), 1);
+  v = _mm256_shuffle_epi8(_mm256_sub_epi8(v, _mm256_set1_epi8('0')), _mm256_load_si256((const __m256i*)t.pick));
   v = _mm256_maddubs_epi16(v, _mm256_set1_epi16(10 | 1 << 8));
   v = _mm256_madd_epi16(v, _mm256_set1_epi32(100 | 1 << 16));
   v = _mm256_madd_epi16(_mm256_packus_epi32(v, v), _mm256_set1_epi32(10000 | 1 << 16));
-  // Of each: the digits before the last eight, and these.
-  v = _mm256_add_epi64(_mm256_mul_epu32(v, _mm256_set1_epi64x(100000000)), _mm256_srli_epi64(v, 32));
-  *x = (u32)_mm_cvtsi128_si32(_mm256_castsi256_si128(v));
-  *y = (u32)_mm_cvtsi128_si32(_mm256_extracti128_si256(v, 1));
+  v = _mm256_add_epi32(v, _mm256_load_si256((const __m256i*)t.more));
+  *first = (u32)_mm_cvtsi128_si32(_mm256_castsi256_si128(v));
+  *second = (u32)_mm_cvtsi128_si32(_mm256_extracti128_si256(v, 1));
 }
+FORCE_INLINE u32 number(Text x, const Layout& t) {
+  __m128i v = _mm_shuffle_epi8(_mm_sub_epi8(_mm256_castsi256_si128(x), _mm_set1_epi8('0')), _mm_load_si128((const __m128i*)t.pick));
+  v = _mm_maddubs_epi16(v, _mm_set1_epi16(10 | 1 << 8));
+  v = _mm_madd_epi16(v, _mm_set1_epi32(100 | 1 << 16));
+  v = _mm_madd_epi16(_mm_packus_epi32(v, v), _mm_set1_epi32(10000 | 1 << 16));
+  return (u32)_mm_cvtsi128_si32(v) + t.more[0];
+}
+
+// "binderInfo":"K","body": by the last four bits of the second letter of K.
+struct BinderInfo {
+  u8 text[32];     // the first 32 bytes
+  u64 rest, mask;  // those after them, and where there are any
+  u32 need;        // a bit for each of the first 32
+  u8 len, info;
+};
+struct BinderInfos { alignas(64) BinderInfo v[16]; };
+constexpr BinderInfos make_infos() {
+  BinderInfos t{};
+  const char* names[] = {"default", "implicit", "strictImplicit", "instImplicit"};
+  for (BinderInfo& x : t.v) x.need = ~0u, x.text[0] = 255;
+  for (u32 k = 0; k < 4; k++) {
+    BinderInfo x{};
+    u32 n = 0;
+    auto put = [&](const char* s) {
+      for (; *s; s++, n++) {
+        if (n < 32) x.text[n] = (u8)*s;
+        else x.rest |= (u64)(u8)*s << (8 * (n - 32)), x.mask |= (u64)255 << (8 * (n - 32));
+      }
+    };
+    put("\"binderInfo\":\"");
+    put(names[k]);
+    put("\",\"body\":");
+    x.need = n >= 32 ? ~0u : (1u << n) - 1;
+    x.len = (u8)n;
+    x.info = (u8)k;
+    t.v[names[k][1] & 15] = x;
+  }
+  return t;
+}
+inline constexpr BinderInfos BINDER_INFO = make_infos();
 #elif VEC_NEON
 #define VEC_TEXT 1
 typedef uint8x16x2_t Text;

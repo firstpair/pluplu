@@ -437,9 +437,139 @@ FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
     default: return done(0);   // literals
   }
 }
-// Four rows of five are applications. The others keep apart: the two together
-// are more than a compiler takes care to inline.
 NOINLINE bool finish_other(u32 id, u32 w, u32 a, u32 b, u32 c) { return finish_row(id, w, a, b, c); }
+
+// Four rows of five are applications, most of the others have a binder, and
+// nearly all of both read none of the variables that Row::hi is for. For these
+// everything is written out here, with the store's address and all else in
+// registers.
+
+// The variables of x and y, and those of p and q, lie among each other alike.
+FORCE_INLINE bool same_order(u32 x, u32 y, u32 p, u32 q) {
+#if defined(__BMI2__)
+  const u32 u = x | y, v = p | q;
+  return ((_pext_u32(x, u) ^ _pext_u32(p, v)) | (_pext_u32(y, u) ^ _pext_u32(q, v))) == 0;
+#else
+  return same_order(Parts{0, 0, 0, 0, x, y, 0}, Parts{0, 0, 0, 0, p, q, 0});
+#endif
+}
+FORCE_INLINE u32 word_in(const Rows nodes, u32 id) { return __atomic_load_n(&nodes[id].w, __ATOMIC_ACQUIRE); }
+FORCE_INLINE u32 class_in(const Rows nodes, u32 id, u32 w) {
+  const u32 rep = get_field(nodes[id].rep);
+  const u32 c = w & F_COPY ? rep : id;
+  return w & 15u ? c : VARIABLE;
+}
+// The parts of a row of this kind, from the variables that they read. In the
+// body of a binder the first is the binder's own.
+template <u32 TAG> FORCE_INLINE Parts parts_of(u32 ca, u32 cb, u32 x, u32 y) {
+  return TAG == T_APP ? Parts{ca, cb, 0, 0, x, y, 0} : Parts{ca, cb, 0, y & 1, x, y >> 1, 0};
+}
+template <u32 TAG> NOINLINE bool same_far(u32 q, u32 ca, u32 cb, u32 x, u32 y) {
+  return same_row<TAG>(q, parts_of<TAG>(ca, cb, x, y));
+}
+template <u32 TAG> NOINLINE u32 in_table(u32 id, u32 hang, u32 ca, u32 cb, u32 x, u32 y) {
+  return copy_in_table<TAG>(id, hang, parts_of<TAG>(ca, cb, x, y));
+}
+// Is row q of this kind, with parts of these classes and these variables?
+template <u32 TAG> FORCE_INLINE bool same_in(const Rows nodes, u32 q, u32 ca, u32 cb, u32 x, u32 y) {
+  const Row& r = nodes[q];
+  if (node_tag(get_field(r.w)) != TAG) return false;
+  const u32 a = r.a, b = r.b, v = word_in(nodes, a), w = word_in(nodes, b);
+  if ((class_in(nodes, a, v) ^ ca) | (class_in(nodes, b, w) ^ cb)) return false;
+  if (UNLIKELY((i32)(v | w) < 0)) return same_far<TAG>(q, ca, cb, x, y);
+  const u32 p = v >> SUP_SHIFT, o = w >> SUP_SHIFT;
+  if (TAG == T_APP) return same_order(x, y, p, o);
+  return !((y ^ o) & 1) && same_order(x, y >> 1, p, o >> 1);
+}
+// The first copy of row `id`, which is of this kind and has such parts.
+template <u32 TAG> FORCE_INLINE u32 copy_in(const Rows nodes, u32 id, u32 ca, u32 cb, u32 x, u32 y) {
+  const u32 hang = newest(ca, cb);
+  if (LIKELY(hang != VARIABLE)) {
+    Row& h = nodes[hang];
+    u32 q = __atomic_load_n(&h.rep, __ATOMIC_ACQUIRE);
+    if (!q && __atomic_compare_exchange_n(&h.rep, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
+    if (q == id + 1 || same_in<TAG>(nodes, q - 1, ca, cb, x, y)) return q - 1;
+    if (node_tag(get_field(h.w)) == T_APP) {
+      // An application has room for a second link.
+      q = __atomic_load_n(&h.c, __ATOMIC_ACQUIRE);
+      if (!q && __atomic_compare_exchange_n(&h.c, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
+      if (q == id + 1 || same_in<TAG>(nodes, q - 1, ca, cb, x, y)) return q - 1;
+    }
+  }
+  return in_table<TAG>(id, hang, ca, cb, x, y);
+}
+// Finish row n, which is `id`, of this kind and has the parts a and b, whose
+// words are v and w.
+template <u32 TAG> FORCE_INLINE void finish_in(const Rows nodes, Row& n, u32 id, u32 a, u32 b, u32 v, u32 w) {
+  const u32 x = v >> SUP_SHIFT, y = w >> SUP_SHIFT, reads = TAG == T_APP ? x | y : x | y >> 1;
+  u32 word = ((v | w) & F_LPARAM) | reads << SUP_SHIFT | TAG | F_READY;
+  if (reads) {
+    const u32 r = copy_in<TAG>(nodes, id, class_in(nodes, a, v), class_in(nodes, b, w), x, y);
+    if (r != id) {
+      put_field(n.rep, r);
+      word |= F_COPY;
+    }
+  }
+  __atomic_store_n(&n.w, word, __ATOMIC_RELEASE);
+}
+// Finish any row. False if a part is not ready.
+FORCE_INLINE bool finish(const Rows nodes, u32 id) {
+  static_assert(T_LAM == T_APP + 1 && T_PI == T_APP + 2);
+  Row& n = nodes[id];
+  const u32 kind = get_field(n.w), a = n.a, b = n.b;
+  if (LIKELY(kind - T_APP <= T_PI - T_APP)) {
+    const u32 v = word_in(nodes, a), w = word_in(nodes, b);
+    if (UNLIKELY(!(v & w & F_READY))) return false;
+    if (LIKELY((i32)(v | w) >= 0)) {
+      if (LIKELY(kind == T_APP)) finish_in<T_APP>(nodes, n, id, a, b, v, w);
+      else if (kind == T_LAM) finish_in<T_LAM>(nodes, n, id, a, b, v, w);
+      else finish_in<T_PI>(nodes, n, id, a, b, v, w);
+      return true;
+    }
+  }
+  return finish_other(id, kind, a, b, n.c);
+}
+// The same for a list of rows, the oldest first. What is not ready even then is
+// left to `rest`.
+template <class F> void finish_list(const u32* list, u32 n, F&& rest) {
+  const Rows nodes = G.nodes;
+  for (u32 i = 0; i < n; i++) {
+    if (i + 24 < n) __builtin_prefetch(&nodes[list[i + 24]]);
+    if (i + 12 < n) {
+      const Row& r = nodes[list[i + 12]];
+      __builtin_prefetch(&nodes[r.a]);
+      __builtin_prefetch(&nodes[r.b]);
+    }
+    const u32 id = list[i];
+    // Another thread may have been here for a row that is made of this one.
+    if (!(word_in(nodes, id) & F_READY) && UNLIKELY(!finish(nodes, id))) rest(id);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Names and their hashes.
+
+u64 name_key_hash(u32 pre, u32 kind, const u8* s, size_t n, u64 num) {
+  if (kind == NK_NUM) return hash3(pre, 0x6e756d, num);
+  return hash_bytes(s, n, hash2(pre, kind));
+}
+u64 name_ent_hash(const NameEnt& en) {
+  return name_key_hash(en.pre, name_kind(en), en.str, name_len(en), en.num);
+}
+FORCE_INLINE u64 name_mark(u64 h, u32 id) { return (h >> 32 << 32) | (id + 1); }
+bool name_ent_eq(const NameEnt& x, const NameEnt& y) {
+  if (x.pre != y.pre || x.len_kind != y.len_kind) return false;
+  if (name_kind(x) == NK_NUM) return x.num == y.num;
+  return memcmp(x.str, y.str, name_len(x)) == 0;
+}
+
+// How many names there is room for in an index that is made while the file is
+// read, and whether a name did not find a place in it after so many tries.
+u32 g_name_room = 0;
+std::atomic<bool> g_name_index_bad{false};
+#ifndef PLU_NAME_TRIES
+#define PLU_NAME_TRIES 16384   // no file that Lean writes needs as many
+#endif
 
 struct Chunk {
   bool known[3] = {false, false, false};   // 0 names, 1 levels, 2 expressions
@@ -451,6 +581,7 @@ struct Chunk {
   Vec<u64> lets;              // (expression id << 32) | binder name, for each let
   Vec<u64> crefs;             // (expression id << 32) | name, for each constant row; literals: CREF_*
   u32 row_base = 0;           // expressions defined before this chunk
+  Vec<u64> twins;                // two names with one hash
   Vec<u32> late;              // rows whose attributes wait for another chunk's
   u64 lines = 0;
   bool failed = false;
@@ -471,6 +602,9 @@ struct Between {
   u32 left = 0;          // how far it is from 9
   u32 len = 0;           // of the line's end
   u32 end = 0, all = 0;  // a bit for each byte of the line's end, and of all
+#if VEC_LAYOUT
+  vec::Text whole;       // and all bits of those bytes
+#endif
   void set(u32 to) {
     u8 d[10];
     u32 n = 0;
@@ -486,6 +620,11 @@ struct Between {
     end = (1u << len) - 1;
     all = (u32)(((u64)1 << (23 + n)) - 1);
     u8 o[32] = {0};
+#if VEC_LAYOUT
+    memset(o, 255, 23 + n);
+    whole = vec::text(o);
+    memset(o, 0, 32);
+#endif
     o[last] = 1;
     one = vec::text(o);
     text = vec::text(s);
@@ -604,13 +743,12 @@ struct Worker {
     }
   }
   void finish_rows() {
+    if (nfresh) index_names();
     if (!ck->known[2]) return;
     const u32 end = ck->next[2];
+    const Rows nodes = G.nodes;
     for (u32 id = unfinished; id < end; id++) {
-      const Row& n = G.nodes[id];
-      const u32 w = get_field(n.w);
-      const bool done = LIKELY(w == T_APP) ? finish_row(id, T_APP, n.a, n.b, 0) : finish_other(id, w, n.a, n.b, n.c);
-      if (UNLIKELY(!done)) ck->late.push(id);
+      if (UNLIKELY(!finish(nodes, id))) ck->late.push(id);
     }
     unfinished = end;
   }
@@ -641,14 +779,49 @@ struct Worker {
       put_ptr(ie, T_NAT | F_X, b, 0);
     }
   }
-  void put_name_str(u64 in, u32 pre, const u8* s, size_t n) {
+
+  // ---- names ----------------------------------------------------------------
+  // The index is far larger than any cache. So the names of a few lines are put
+  // in together too, after their places have been asked for. What the entries
+  // of other names say is not looked at: in a file that is not in order another
+  // thread may be writing them.
+  u32 nfresh = 0;
+  u32 fresh_id[BATCH];
+  u64 fresh_hash[BATCH];
+  FORCE_INLINE void index_later(u32 id, u64 h) {
+    if (id >= g_name_room) return;
+    if (UNLIKELY(nfresh == BATCH)) index_names();
+    __builtin_prefetch(&G.name_index[(u32)h & G.name_index_mask], 1);
+    fresh_id[nfresh] = id;
+    fresh_hash[nfresh++] = h;
+  }
+  NOINLINE void index_names() {
+    for (u32 k = 0; k < nfresh; k++) {
+      const u32 id = fresh_id[k];
+      const u64 h = fresh_hash[k];
+      for (u32 i = (u32)h, tries = 0;; i++, tries++) {
+        u64* const place = &G.name_index[i & G.name_index_mask];
+        u64 x = __atomic_load_n(place, __ATOMIC_ACQUIRE);
+        if (!x && __atomic_compare_exchange_n(place, &x, name_mark(h, id), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+        if (x >> 32 == h >> 32) ck->twins.push((u64)id << 32 | ((u32)x - 1));
+        if (UNLIKELY(tries == PLU_NAME_TRIES)) {
+          g_name_index_bad.store(true, std::memory_order_relaxed);
+          break;
+        }
+      }
+    }
+    nfresh = 0;
+  }
+  // The component is in the arena already.
+  void put_name(u64 in, u32 pre, const u8* s, size_t n) {
+    if (n > 0x3FFFFFFFu) decline("name too long");
     ref(0, pre);
-    const Str* k = keep_str(s, n);
     define(0, in);
     NameEnt& e = G.names[in];
     put_field(e.pre, pre);
     put_field(e.len_kind, (u32)n | (NK_STR << 30));
-    put_field(e.str, k->s);
+    put_field(e.str, s);
+    index_later((u32)in, name_key_hash(pre, NK_STR, s, n, 0));
   }
   void put_name_num(u64 in, u32 pre, const u8* digits, size_t n) {
     ref(0, pre);
@@ -660,10 +833,12 @@ struct Worker {
       for (size_t i = 0; i < n; i++) v = v * 10 + (u64)(digits[i] - '0');
       put_field(e.len_kind, NK_NUM << 30);
       put_field(e.num, v);
+      index_later((u32)in, name_key_hash(pre, NK_NUM, nullptr, 0, v));
     } else {
       const Str* k = keep_str(digits, n);
       put_field(e.len_kind, (u32)n | (NK_BIGNUM << 30));
       put_field(e.str, k->s);
+      index_later((u32)in, name_key_hash(pre, NK_BIGNUM, k->s, n, 0));
     }
   }
   void put_level(u64 il, u32 kind, u32 a, u32 b) {
@@ -694,6 +869,9 @@ struct Worker {
 #if VEC_TEXT
   Between between;
   u32 app_lines(const u8*& q, const u8* limit, u32 most);
+#if VEC_LAYOUT
+  bool binder_line(const u8*& q);
+#endif
 #endif
 
   // ---- the general parser ---------------------------------------------------
@@ -1617,14 +1795,7 @@ struct Worker {
       case P_NAME:
         if (idx_kind != 1) bad();
         if (r.nkind == NK_STR) {
-          // the contents are already in the arena
-          ref(0, r.a);
-          define(0, idx);
-          NameEnt& en = G.names[idx];
-          put_field(en.pre, r.a);
-          if (r.sn > 0x3FFFFFFFu) decline("name too long");
-          put_field(en.len_kind, (u32)r.sn | (NK_STR << 30));
-          put_field(en.str, r.s);
+          put_name(idx, r.a, r.s, r.sn);
         } else {
           put_name_num(idx, r.a, r.s, r.sn);
         }
@@ -1679,6 +1850,14 @@ constexpr u64 lit_mask(size_t n, size_t off) {
   size_t k = n > off ? (n - off < 8 ? n - off : 8) : 0;
   return k == 8 ? ~(u64)0 : (((u64)1 << (8 * k)) - 1);
 }
+// Up to eight letters as a word; it is a constant whatever the compiler does.
+template <char... C> constexpr u64 word_of() {
+  u64 v = 0;
+  u32 i = 0;
+  ((v |= (u64)(u8)C << (8 * i++)), ...);
+  return v;
+}
+template <char... C> inline constexpr u64 lit_val_now = word_of<C...>();
 // A string literal of at most 32 bytes as four masked words, compared with
 // unaligned loads. The buffer is padded, so reading past the data is safe.
 struct Lit {
@@ -2002,7 +2181,7 @@ FORCE_INLINE bool Worker::fast_line(const u8*& pp) {
     size_t n = (size_t)(p - s);
     p++;
     END_ROW2();
-    put_name_str(in, a, s, n);
+    put_name(in, a, keep_str(s, n)->s, n);
     pp = p;
     return true;
   }
@@ -2080,7 +2259,119 @@ NOINLINE bool Worker::fast_decl(const u8*& pp) {
   return true;
 }
 
-#if VEC_TEXT
+#if VEC_LAYOUT
+// Reads applications from q on as long as they are written as above, at most
+// `most` lines, which start before limit. Returns how many; q is after them.
+u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
+  static const u32 START = 14;     // {"app":{"arg":
+  static const u32 LONGEST = 64;   // no such line is longer
+  if (!EQ16(q, "{\"app\":{\"arg\":") || !ck->known[2]) return 0;
+  const u32 start = ck->next[2], room = cap(2) < Between::ID_MAX ? cap(2) : Between::ID_MAX;
+  if (start >= room) return 0;
+  if ((size_t)(limit - q) < most * LONGEST) most = 1;
+  const u32 stop = most < room - start ? start + most : room;
+  between.go_to(start);
+  const Rows nodes = G.nodes;
+  Row* r = &nodes[start];   // all 0 until now
+  const u8* x = q + START;
+  vec::Text now = between.text;
+  u32 id = start, left = between.left;
+  for (;;) {
+    const vec::Text line = vec::text(x);
+    const u32 signs = vec::after_digits(line);
+    const u32 f = vec::first(signs), n = vec::first((u32)((u64)signs >> f >> 4));
+    const vec::Layout& how = vec::APP.v[f * 16 + n];
+    const u8* const y = x + f + n + 4;   // the end of the second number
+    const vec::Text wrong = vec::wrong(line, how), tail = vec::text(y);
+    // Nearly always the next line is one of these as well.
+    const u32 off = vec::top_bits(vec::either(wrong, vec::differ(now, tail, between.whole)));
+    if (UNLIKELY(off) && (vec::top_bits(wrong) || (~vec::same(now, tail) & between.end))) break;
+    u32 a, b;
+    vec::numbers(line, x + f + 4, how, &b, &a);
+    if (UNLIKELY(a >= id || b >= id)) break;
+    put_field(r->a, a);
+    put_field(r->b, b);
+    put_field(r->w, (u32)T_APP);
+    __builtin_prefetch(&nodes[a]);
+    __builtin_prefetch(&nodes[b]);
+    r++;
+    x = y + between.len + START;
+    if (UNLIKELY(!left)) {
+      between.id = id;
+      between.carry();
+      now = between.text;
+      left = 10;
+    } else {
+      now = vec::add(now, between.one);
+    }
+    left--;
+    if (++id == stop || UNLIKELY(off)) break;
+  }
+  between.id = id;
+  between.left = left;
+  between.text = now;
+  ck->next[2] = id;
+  q = x - START;
+  return id - start;
+}
+
+// The same for one line with a binder, which is written as
+//   {"ie":ID,"lam":{"binderInfo":"K","body":B,"name":N,"type":A}}
+//   {"forallE":{"binderInfo":"K","body":B,"name":N,"type":A},"ie":ID}
+FORCE_INLINE bool Worker::binder_line(const u8*& q) {
+  const u64 head = load64(q);
+  const bool lam = (head & 0xFFFFFFFFFFFFull) == lit_val_now<'{', '"', 'i', 'e', '"', ':'>;
+  if (!lam && head != lit_val_now<'{', '"', 'f', 'o', 'r', 'a', 'l', 'l'>) return false;
+  const u32 id = ck->next[2];
+  if (!ck->known[2] || id >= cap(2) || id >= Between::ID_MAX) return false;
+  between.go_to(id);
+  const u8* x;
+  if (lam) {
+    // The text between two applications has the number too, after two bytes more.
+    const u32 need = between.end >> 2 & ~3u;
+    if (~vec::same(vec::text(q - 1), between.text) & need) return false;
+    x = q + between.len - 3;
+    if (load64(x) != lit_val_now<',', '"', 'l', 'a', 'm', '"', ':', '{'>) return false;
+    x += 8;
+  } else {
+    if (load32(q + 8) != (u32)lit_val_now<'E', '"', ':', '{'>) return false;
+    x = q + 12;
+  }
+  const vec::BinderInfo& info = vec::BINDER_INFO.v[x[15] & 15];
+  if ((~vec::same(vec::text(x), vec::text(info.text)) & info.need) | ((load64(x + 32) & info.mask) ^ info.rest)) return false;
+  x += info.len;
+  const vec::Text line = vec::text(x);
+  const u32 signs = vec::after_digits(line);
+  const u32 f = vec::first(signs), n = vec::first((u32)((u64)signs >> f >> 6));
+  const vec::Layout& how = vec::BINDER.v[f * 16 + n];
+  const u8* const z = x + f + n + 12;   // the third number
+  const vec::Text last = vec::text(z);
+  const u32 m = vec::first(vec::after_digits(last));
+  const vec::Layout& how3 = vec::SINGLE.v[m];
+  if (vec::top_bits(vec::either(vec::wrong(line, how), vec::wrong(last, how3)))) return false;
+  const u8* const y = z + m;
+  if (lam) {
+    if ((load32(y) & 0xFFFFFF) != (u32)lit_val_now<'}', '}', '\n'>) return false;
+  } else {
+    if (~vec::same(vec::text(y), between.text) & between.end) return false;
+  }
+  u32 b, name;
+  vec::numbers(line, x + f + 6, how, &b, &name);
+  const u32 a = vec::number(last, how3);
+  if (UNLIKELY(a >= id || b >= id || name >= ck->next[0])) return false;
+  const Rows nodes = G.nodes;
+  Row& r = nodes[id];
+  put_field(r.a, a);
+  put_field(r.b, b);
+  put_field(r.c, name | (u32)info.info << 30);
+  put_field(r.w, (u32)(lam ? T_LAM : T_PI));
+  __builtin_prefetch(&nodes[a]);
+  __builtin_prefetch(&nodes[b]);
+  ck->next[2] = id + 1;
+  q = y + (lam ? 3 : between.len);
+  return true;
+}
+#elif VEC_TEXT
 // Reads applications from q on as long as they are written as above, at most
 // `most` lines, which start before limit. Returns how many; q is after them.
 u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
@@ -2100,7 +2391,8 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
     const u32 n = (u32)__builtin_ctzll(~(d >> (m + 6)));
     // One to nine digits each. What begins with a 0 is left to others.
     if (UNLIKELY(m - 1 > 8 || n - 1 > 8 || *x == '0' || *y == '0')) break;
-    if (UNLIKELY(load64(x + m) << 16 != lit_val(",\"fn\":", 6, 0) << 16)) break;
+    constexpr u64 FN = lit_val(",\"fn\":", 6, 0) << 16;   // FTLC would work it out each time
+    if (UNLIKELY(load64(x + m) << 16 != FN)) break;
     y += n;
     const u32 same = vec::same(vec::text(y), t.text);
     if (UNLIKELY((same & t.end) != t.end)) break;
@@ -2146,6 +2438,12 @@ void Worker::parse(const u8* begin, const u8* limit, bool first_chunk) {
           k += n - 1;
           continue;
         }
+#if VEC_LAYOUT
+        if (binder_line(q)) {
+          lines++;
+          continue;
+        }
+#endif
       }
 #endif
       lines++;
@@ -2251,37 +2549,26 @@ int header_format(Worker& w, const u8* b, const u8* end) {
 // ---------------------------------------------------------------------------
 // Name index.
 
-u64 name_key_hash(u32 pre, u32 kind, const u8* s, size_t n, u64 num) {
-  if (kind == NK_NUM) return hash3(pre, 0x6e756d, num);
-  return hash_bytes(s, n, hash2(pre, kind));
-}
-u64 name_ent_hash(const NameEnt& en) {
-  return name_key_hash(en.pre, name_kind(en), en.str, name_len(en), en.num);
-}
-bool name_ent_eq(const NameEnt& x, const NameEnt& y) {
-  if (x.pre != y.pre || x.len_kind != y.len_kind) return false;
-  if (name_kind(x) == NK_NUM) return x.num == y.num;
-  return memcmp(x.str, y.str, name_len(x)) == 0;
-}
-
-// Insert name id into the index. Returns the id already there with the same
-// content, or NONE.
-u32 name_index_insert(u32 id) {
+// Insert name id, which has the hash h, into the index when all names are there.
+// Returns the id already there with the same content, or NONE.
+u32 name_index_insert(u32 id, u64 h) {
   const NameEnt& en = G.names[id];
-  u32 i = (u32)name_ent_hash(en) & G.name_index_mask;
-  for (;;) {
-    u32 cur = __atomic_load_n(&G.name_index[i], __ATOMIC_ACQUIRE);
-    if (cur == 0) {
-      u32 expect = 0;
-      if (__atomic_compare_exchange_n(&G.name_index[i], &expect, id + 1, false, __ATOMIC_ACQ_REL,
-                                      __ATOMIC_ACQUIRE))
-        return NONE;
-      cur = expect;
-    }
-    if (cur - 1 != id && name_ent_eq(G.names[cur - 1], en)) return cur - 1;
-    if (cur - 1 == id) return NONE;
-    i = (i + 1) & G.name_index_mask;
+  for (u32 i = (u32)h;; i++) {
+    u64* const place = &G.name_index[i & G.name_index_mask];
+    u64 x = __atomic_load_n(place, __ATOMIC_ACQUIRE);
+    if (!x && __atomic_compare_exchange_n(place, &x, name_mark(h, id), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return NONE;
+    if (x >> 32 == h >> 32 && name_ent_eq(G.names[(u32)x - 1], en)) return (u32)x - 1;
   }
+}
+u32 name_index_insert(u32 id) { return name_index_insert(id, name_ent_hash(G.names[id])); }
+
+// An index with room for n names and more, all of it free.
+void make_name_index(u64 n) {
+  const u64 want = (n + 128) * 2 + 16;   // the well-known names may come on top
+  u64 cap = 64;
+  while (cap < want) cap <<= 1;
+  G.name_index = (u64*)reserve_pages((size_t)cap * 8);
+  G.name_index_mask = (u32)(cap - 1);
 }
 
 // Give every well-known name an id, adding the ones the export lacks.
@@ -2331,26 +2618,25 @@ template <class F> void run_parallel(int threads, F&& f) {
 
 u32 find_name_str(u32 pre, const u8* s, size_t len) {
   if (!G.name_index) return NONE;
-  u32 i = (u32)name_key_hash(pre, NK_STR, s, len, 0) & G.name_index_mask;
-  for (;;) {
-    u32 cur = G.name_index[i];
-    if (cur == 0) return NONE;
-    const NameEnt& en = G.names[cur - 1];
-    if (en.pre == pre && en.len_kind == ((u32)len | (NK_STR << 30)) && memcmp(en.str, s, len) == 0)
-      return cur - 1;
-    i = (i + 1) & G.name_index_mask;
+  const u64 h = name_key_hash(pre, NK_STR, s, len, 0);
+  for (u32 i = (u32)h;; i++) {
+    const u64 x = G.name_index[i & G.name_index_mask];
+    if (!x) return NONE;
+    if (x >> 32 != h >> 32) continue;
+    const NameEnt& en = G.names[(u32)x - 1];
+    if (en.pre == pre && en.len_kind == ((u32)len | (NK_STR << 30)) && memcmp(en.str, s, len) == 0) return (u32)x - 1;
   }
 }
 
 u32 find_name_num(u32 pre, u64 v) {
   if (!G.name_index) return NONE;
-  u32 i = (u32)name_key_hash(pre, NK_NUM, nullptr, 0, v) & G.name_index_mask;
-  for (;;) {
-    u32 cur = G.name_index[i];
-    if (cur == 0) return NONE;
-    const NameEnt& en = G.names[cur - 1];
-    if (en.pre == pre && en.len_kind == (NK_NUM << 30) && en.num == v) return cur - 1;
-    i = (i + 1) & G.name_index_mask;
+  const u64 h = name_key_hash(pre, NK_NUM, nullptr, 0, v);
+  for (u32 i = (u32)h;; i++) {
+    const u64 x = G.name_index[i & G.name_index_mask];
+    if (!x) return NONE;
+    if (x >> 32 != h >> 32) continue;
+    const NameEnt& en = G.names[(u32)x - 1];
+    if (en.pre == pre && en.len_kind == (NK_NUM << 30) && en.num == v) return (u32)x - 1;
   }
 }
 
@@ -2467,6 +2753,25 @@ const size_t CHUNK = (size_t)2 << 20;
 static const size_t PIECE = getenv("PLU_PIECE") ? strtoull(getenv("PLU_PIECE"), nullptr, 10) : (size_t)128 << 10;
 const size_t FRONT = 64;   // bytes that may be looked at before the text
 
+// The table of copies is of no use any more when all rows are finished, but its
+// pages are there. What is made next goes there as far as it fits. It is not
+// cleared.
+struct Spare {
+  u8 *at, *end;
+  Spare(u8* p, size_t bytes) : at(p), end(p + bytes) {}
+  void* take(size_t bytes) {
+    bytes = (bytes + 63) & ~(size_t)63;
+#ifndef PLU_DEBUG   // reserve_pages sees to it that nobody writes past the end
+    if (bytes <= (size_t)(end - at)) {
+      u8* const p = at;
+      at += bytes;
+      return p;
+    }
+#endif
+    return reserve_pages(bytes);
+  }
+};
+
 struct Reader {
   int fd = -1;
   u64 size = 0;
@@ -2528,7 +2833,7 @@ struct Reader {
       if (!next_settle.compare_exchange_weak(i, i + 1)) continue;
       Vec<u32>& late = chunks[i].late;
       nlate.fetch_add(late.n, std::memory_order_relaxed);
-      for (u32 j = 0; j < late.n; j++) settle_row(late[j], stack);
+      finish_list(late.d, late.n, [&](u32 id) { settle_row(id, stack); });
       late.release();
     }
   }
@@ -2548,9 +2853,10 @@ struct Reader {
     return got;
   }
 
-  // The rows and the table of copies are looked at before they are written.
-  // The last row of the file says how many there will be. This is only to have
-  // the memory ready: nothing depends on it.
+  // The rows and the table of copies are looked at before they are written, and
+  // several threads write to one page. So the pages are made beforehand. The
+  // last row and the last name of the file say how many there will be. This is
+  // only to have the memory ready: nothing depends on it.
   struct Piece { u8* p; size_t bytes; };
   Vec<Piece> pieces;
   std::atomic<u32> next_piece{0};
@@ -2558,21 +2864,27 @@ struct Reader {
     const size_t tail = 65536;
     const u64 from = size > tail ? size - tail : 0;
     const size_t have = fill(w, from, tail, 0);
-    u64 rows = size / 60;
-    for (size_t i = have; i-- > 0;) {
-      if (memcmp(w.buf.d + i, "\"ie\":", 5) != 0) continue;
-      u64 v = 0;
-      for (const u8* p = w.buf.d + i + 5; *p >= '0' && *p <= '9' && v < G.node_cap; p++) v = v * 10 + (*p - '0');
-      rows = v + 1;
-      break;
-    }
-    if (rows > G.node_cap) rows = G.node_cap;
+    auto last = [&](const char* key, size_t len, u64 other, u64 most) {
+      for (size_t i = have; i-- > 0;) {
+        if (memcmp(w.buf.d + i, key, len) != 0) continue;
+        u64 v = 0;
+        for (const u8* p = w.buf.d + i + len; *p >= '0' && *p <= '9' && v < most; p++) v = v * 10 + (*p - '0');
+        return v < most ? v + 1 : most;
+      }
+      return other;
+    };
+    const u64 rows = last("\"ie\":", 5, size / 60, G.node_cap), names = last("{\"in\":", 6, 0, G.name_cap);
     auto add = [&](void* p, size_t bytes) {
       const size_t step = (size_t)16 << 20;
       for (size_t at = 0; at < bytes; at += step) pieces.push(Piece{(u8*)p + at, bytes - at < step ? bytes - at : step});
     };
     add((void*)g_copies.slot, g_copies.bytes);
     add((void*)G.nodes.p, (size_t)rows * sizeof(Row));
+    if (!names) return;
+    make_name_index(names);
+    g_name_room = (G.name_index_mask >> 2) * 3;
+    add((void*)G.name_index, ((size_t)G.name_index_mask + 1) * 8);
+    add((void*)G.names, (size_t)names * sizeof(NameEnt));
   }
 
   void work(int t) {
@@ -2745,8 +3057,17 @@ int read_export(const char* path, int threads, bool verbose) {
   G.nlines = lines;
   G.ndecls = (u32)ndecls;
   G.ntasks = (u32)ntasks;
-  G.decls = (Decl*)reserve_pages((size_t)(ndecls + 1) * sizeof(Decl));
-  G.tasks = (Task*)reserve_pages((size_t)(ntasks + 1) * sizeof(Task));
+  // The last of the late rows. From here on every row has its attributes, and
+  // rows do not change.
+  run_parallel(R.next_settle.load() < R.nchunks ? threads : 1, [&](int) {
+    Vec<u32> stack;
+    R.settle(stack);
+  });
+  const u64 nlate = R.nlate.load();
+  for (u32 i = 0; i < G.nlevels; i++) G.level_flags[i] &= LV_PARAM;
+  Spare spare((u8*)g_copies.slot, g_copies.bytes);
+  G.decls = (Decl*)spare.take((size_t)ndecls * sizeof(Decl));
+  G.tasks = (Task*)spare.take((size_t)ntasks * sizeof(Task));
   {
     std::vector<u64> dbase(R.nchunks + 1), tbase(R.nchunks + 1);
     u64 d = 0, tk = 0;
@@ -2798,7 +3119,7 @@ int read_export(const char* path, int threads, bool verbose) {
   {
     u64 total = 0;
     for (u64 i = 0; i < R.nchunks; i++) total += R.chunks[i].crefs.n;
-    G.crefs = (u64*)reserve_pages((size_t)(total + 1) * 8);
+    G.crefs = (u64*)spare.take((size_t)total * 8);
     std::vector<u64> base(R.nchunks + 1);
     u64 at = 0;
     for (u64 i = 0; i < R.nchunks; i++) {
@@ -2818,28 +3139,17 @@ int read_export(const char* path, int threads, bool verbose) {
     G.ncrefs = total;
   }
 
-  // The last of the late rows. From here on every row has its attributes, and
-  // rows do not change.
-  run_parallel(R.next_settle.load() < R.nchunks ? threads : 1, [&](int) {
-    Vec<u32> stack;
-    R.settle(stack);
-  });
-  const u64 nlate = R.nlate.load();
-  for (u32 i = 0; i < G.nlevels; i++) G.level_flags[i] &= LV_PARAM;
-  g_copies.close();
-
-  // Index the names and look for two ids with one spelling.
-  {
-    u64 want = ((u64)G.nnames + 128) * 2 + 16;   // room for the well-known names
-    u64 capn = 64;
-    while (capn < want) capn <<= 1;
-    G.name_index = (u32*)reserve_pages((size_t)capn * 4);
-    G.name_index_mask = (u32)(capn - 1);
+  // Do two ids have one spelling?
+  if ((u64)G.nnames + 128 <= g_name_room && !g_name_index_bad.load()) {
+    for (u64 i = 0; i < R.nchunks; i++)
+      for (u64 x : R.chunks[i].twins) G.dup_names |= name_ent_eq(G.names[x >> 32], G.names[(u32)x]);
+  } else {
+    // A small file, or not as it was thought to be: the names are indexed now.
+    if (G.name_index) release_pages(G.name_index, ((size_t)G.name_index_mask + 1) * 8);
+    make_name_index(G.nnames);
     std::atomic<u32> nexti{1};
     std::atomic<bool> dup{false};
-    run_parallel(threads, [&](int t) {
-      const u64 share = capn / (u64)threads + 1, at = share * (u64)t;
-      if (at < capn) populate_pages(G.name_index + at, (size_t)(at + share < capn ? share : capn - at) * 4);
+    run_parallel(threads, [&](int) {
       for (;;) {
         u32 lo = nexti.fetch_add(4096);
         if (lo >= G.nnames) break;
@@ -2851,12 +3161,19 @@ int read_export(const char* path, int threads, bool verbose) {
     });
     G.dup_names = dup.load();
   }
+#ifdef PLU_DEBUG
+  for (u32 i = 1; i < G.nnames; i++) {
+    const NameEnt& e = G.names[i];
+    const u32 at = name_kind(e) == NK_NUM ? find_name_num(e.pre, e.num) : name_kind(e) == NK_STR ? find_name_str(e.pre, e.str, name_len(e)) : i;
+    CHECK(at == i || (at != NONE && G.dup_names));
+  }
+#endif
   if (G.dup_names) {
     // Two ids spell the same name. Rewrite every use to the first such id, so
     // that from here on equal ids mean equal names.
     Vec<u32> canon;
     canon.resize(G.nnames);
-    memset(G.name_index, 0, ((size_t)G.name_index_mask + 1) * 4);
+    memset(G.name_index, 0, ((size_t)G.name_index_mask + 1) * 8);
     canon[0] = 0;
     for (u32 i = 1; i < G.nnames; i++) {
       G.names[i].pre = canon[G.names[i].pre];
@@ -2906,7 +3223,7 @@ int read_export(const char* path, int threads, bool verbose) {
   add_wellknown_names();
 
   // Declarations by name; a name may be declared once.
-  G.decl_of_name = (u32*)xmalloc((size_t)G.nnames * 4);
+  G.decl_of_name = (u32*)spare.take((size_t)G.nnames * 4);
   memset(G.decl_of_name, 0xFF, (size_t)G.nnames * 4);
   {
     std::atomic<u32> nexti{0};

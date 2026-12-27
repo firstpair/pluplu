@@ -143,8 +143,7 @@ bool file_order_is_replayable(int threads) {
       if (T.careful && d.safety == SAFE) ok = false;
     }
   }
-  release_pages(G.crefs, (size_t)(G.ncrefs + 1) * 8);
-  G.crefs = nullptr;
+  G.crefs = nullptr;   // the memory is not the array's own: see Spare in reader.cpp
   G.ncrefs = 0;
   return ok;
 }

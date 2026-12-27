@@ -182,8 +182,9 @@ struct Store {
   u32* decl_of_name = nullptr; // name id -> declaration id, or NONE
   int format = 32;      // 31: export format 3.1 (Lean 4.37 rules); 32: format 3.2 (4.38)
   bool dup_names = false;
-  // name index: (prefix, component) -> id
-  u32* name_index = nullptr;
+  // Name index: from prefix and component to id. A place in use has the upper
+  // half of the hash and the id + 1.
+  u64* name_index = nullptr;
   u32 name_index_mask = 0;
   u64* lets = nullptr;  // (expression id << 32) | binder name, sorted
   u32 nlets = 0;
