@@ -226,23 +226,25 @@ ListTable g_lists;    // the levels of constants
 ListTable g_params;   // the parameters of declarations: names, which may get other ids in the end
 
 #ifdef PLU_DEBUG
-// For tests: PLU_STALL=N,US,LATE. When a thread has entered N more rows as first
-// copies, it sleeps for US microseconds before the last one's word is complete.
-// One at a time does, so that the others go on. And who reads a chunk with an
-// even number begins LATE microseconds later, so that others are often ahead.
+// For tests: PLU_STALL=N,US,LATE[,1]. When a thread has entered N more rows as
+// first copies, it sleeps for US microseconds before the last one's word is
+// complete. One at a time does, so that the others go on. And who reads a chunk
+// with an even number begins LATE microseconds later, so that others are often
+// ahead. With 1 at the end threads sleep while they claim rows instead.
 std::atomic<u32> g_stalls{0};
 struct Stalls {
-  u32 every = 0, us = 0, late = 0;
+  u32 every = 0, us = 0, late = 0, claims = 0;
   Stalls() {
     const char* const how = getenv("PLU_STALL");
-    if (how) sscanf(how, "%u,%u,%u", &every, &us, &late);
+    if (how) sscanf(how, "%u,%u,%u,%u", &every, &us, &late, &claims);
   }
 };
 const Stalls g_stall;
-void stall() {
+void stall(bool claim = false) {
   static std::atomic_flag asleep = ATOMIC_FLAG_INIT;
   static thread_local u32 n = 0;
-  if (!g_stall.every || ++n < g_stall.every || asleep.test_and_set()) return;
+  if (!g_stall.every || claim != (g_stall.claims != 0)) return;
+  if (++n < g_stall.every || asleep.test_and_set()) return;
   n = 0;
   g_stalls.fetch_add(1);
   usleep(g_stall.us);
@@ -252,20 +254,26 @@ void stall_chunk(u64 ci) {
   if (g_stall.late && ci % 2 == 0) usleep(g_stall.late);
 }
 #else
-FORCE_INLINE void stall() {}
+FORCE_INLINE void stall(bool = false) {}
 FORCE_INLINE void stall_chunk(u64) {}
 #endif
 
 FORCE_INLINE u32 row_word(u32 id) { return __atomic_load_n(&G.nodes[id].w, __ATOMIC_ACQUIRE); }
 
-// May row q be what row `id` is a copy of? A row can be found from the moment
-// when it is in a link or in the table, and that is before its own word is
-// complete. That is no matter as long as nothing is checked before the whole
-// file is read. But if records are checked meanwhile, then only a row that
-// stands before may be. So all that a record is made of, first copies too, is
-// complete and stays as it is once the chunks up to its own are finished.
-u32 g_any_order = ~0u;   // 0 if records are checked meanwhile
-FORCE_INLINE bool may_be_first(u32 q, u32 id) { return q < (id | g_any_order); }
+// Row q, which another row is to be a copy of. It can be found from the moment
+// when it is in a link or in the table, and that is a few instructions before
+// its word is complete. So who takes it waits for that. Then all that a finished
+// row is made of is finished too, first copies included and in whatever chunk
+// they are, and a record can be checked while the rest of the file is read. The
+// wait ends: each row is written once, and nobody waits between these two.
+NOINLINE void wait_for_word(u32 q) {
+  while (!(row_word(q) & F_READY)) sched_yield();
+}
+FORCE_INLINE u32 complete(u32 q) {
+  if (UNLIKELY(!(row_word(q) & F_READY))) wait_for_word(q);
+  return q;
+}
+bool g_meanwhile = false;   // are records checked while the file is read?
 
 // The class of a part whose word is w. All variables are one class. There are
 // no branches: which it is cannot be foretold.
@@ -343,8 +351,8 @@ template <u32 TAG> NOINLINE u32 copy_in_table(u32 id, u32 hang, const Parts& p) 
       0xC2B2AE3D27D4EB4Full;
   h ^= h >> 32;
   const u64 near = hang == VARIABLE ? h >> 24 : (u64)hang >> 2;
-  const u32 r = g_copies.find_or_put(h, near, id, [&](u32 q) { return may_be_first(q, id) && same_row<TAG>(q, p); });
-  return r == NONE ? id : r;
+  const u32 r = g_copies.find_or_put(h, near, id, [&](u32 q) { return same_row<TAG>(q, p); });
+  return r == NONE || r == id ? id : complete(r);
 }
 
 // The first copy of row `id`, or `id` itself if this is the first; `hang` is
@@ -354,13 +362,15 @@ template <u32 TAG> FORCE_INLINE u32 copy_of(u32 id, u32 hang, const Parts& p) {
     u32* link = &G.nodes[hang].rep;
     u32 q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
     if (!q && __atomic_compare_exchange_n(link, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-    if (q == id + 1 || (may_be_first(q - 1, id) && same_row<TAG>(q - 1, p))) return q - 1;
+    if (q == id + 1) return id;
+    if (same_row<TAG>(q - 1, p)) return complete(q - 1);
     if (node_tag(get_field(G.nodes[hang].w)) == T_APP) {
       // An application has room for a second link.
       link = &G.nodes[hang].c;
       q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
       if (!q && __atomic_compare_exchange_n(link, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-      if (q == id + 1 || (may_be_first(q - 1, id) && same_row<TAG>(q - 1, p))) return q - 1;
+      if (q == id + 1) return id;
+      if (same_row<TAG>(q - 1, p)) return complete(q - 1);
     }
   }
   return copy_in_table<TAG>(id, hang, p);
@@ -562,12 +572,14 @@ template <u32 TAG> FORCE_INLINE u32 copy_in(const Rows nodes, u32 id, u32 ca, u3
     Row& h = nodes[hang];
     u32 q = __atomic_load_n(&h.rep, __ATOMIC_ACQUIRE);
     if (!q && __atomic_compare_exchange_n(&h.rep, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-    if (q == id + 1 || (may_be_first(q - 1, id) && same_in<TAG>(nodes, q - 1, ca, cb, x, y))) return q - 1;
+    if (q == id + 1) return id;
+    if (same_in<TAG>(nodes, q - 1, ca, cb, x, y)) return complete(q - 1);
     if (node_tag(get_field(h.w)) == T_APP) {
       // An application has room for a second link.
       q = __atomic_load_n(&h.c, __ATOMIC_ACQUIRE);
       if (!q && __atomic_compare_exchange_n(&h.c, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-      if (q == id + 1 || (may_be_first(q - 1, id) && same_in<TAG>(nodes, q - 1, ca, cb, x, y))) return q - 1;
+      if (q == id + 1) return id;
+      if (same_in<TAG>(nodes, q - 1, ca, cb, x, y)) return complete(q - 1);
     }
   }
   return in_table<TAG>(id, hang, ca, cb, x, y);
@@ -2761,7 +2773,7 @@ template <class F> void run_parallel(int threads, F&& f) {
 }  // namespace
 
 // While the file is read, only the names of chunks that are fitted count.
-static bool name_stands(u32 id) { return g_any_order || id < g_fitted[0].load(std::memory_order_acquire); }
+static bool name_stands(u32 id) { return !g_meanwhile || id < g_fitted[0].load(std::memory_order_acquire); }
 
 u32 find_name_str(u32 pre, const u8* s, size_t len) {
   if (!G.name_index) return NONE;
@@ -3299,7 +3311,7 @@ struct Reader {
     if (!m || !names_there) return;
     meanwhile = m;
     in_table = true;
-    g_any_order = 0;
+    g_meanwhile = true;
     G.nnames = G.name_cap;
     G.nlevels = G.level_cap;
     G.nnodes = (u32)rows_there;
@@ -3494,7 +3506,7 @@ NOINLINE void Worker::claim(u32 row) {
     ck->upto.store(end);
     ck->from[2].store(row + 1);
     R.starts.fetch_add(1);
-    stall();
+    stall(true);
   }
   for (bool first = begins;; first = false) {
     const u32 now = R.starts.load();
@@ -3502,7 +3514,7 @@ NOINLINE void Worker::claim(u32 row) {
     seen = now;
     if (end > others_from) end = others_from;
     ck->upto.store(end);
-    stall();
+    stall(true);
     if (R.starts.load() == now) break;
   }
   claimed = end;
@@ -3661,7 +3673,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
     Vec<u32> stack;
     R.settle(stack);
   });
-  g_any_order = ~0u;
+  g_meanwhile = false;
   const u64 nlate = R.nlate.load();
   for (u32 i = 0; i < G.nlevels; i++) G.level_flags[i] &= LV_PARAM;
   Spare spare((u8*)g_copies.slot, g_copies.bytes);

@@ -214,7 +214,8 @@ def main():
             ways = [(1, {"PLU_COLD": "0"}), (4, {"PLU_COLD": "0"})]
             ways += [(t, {"PLU_COLD": "2", "PLU_CHUNK": str(k)}) for t in (1, 4) for k in (64, 500, 1500, 4096)]
             ways += [(4, {"PLU_COLD": "1", "PLU_CHUNK": "1000"})]
-            ways += [(4, {"PLU_COLD": "2", "PLU_CHUNK": k, "PLU_STALL": "3,1000,500"}) for k in ("200", "1000")]
+            ways += [(4, {"PLU_COLD": "2", "PLU_CHUNK": k, "PLU_STALL": s}) for k in ("200", "1000")
+                     for s in ("3,1000,500", "3,1000,500,1")]
             for threads, env in ways:
                 got, (early, dropped), err = run(binary, path, threads, env)
                 done += 1
