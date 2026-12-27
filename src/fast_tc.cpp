@@ -1069,9 +1069,36 @@ bool FK::is_nat_succ(V v, V* pred) {
   return false;
 }
 
+// Compare (x + m) + n with x + k without evaluating x. For concrete
+// offsets with m + n = k, the two checked equations for Nat.add give
+// the same string of successors on x.
+bool FK::same_sum(V nested, V flat) {
+  const V add = head(flat);
+  V inner = rest(nested)[1];
+  const V x = rest(flat)[1];
+  // Expose an inner addition through instance projections such as HAdd.
+  for (u32 i = 0; i < 8 && !spent(); i++) {
+    if (inner == x || nargs(inner) < 2) return false;
+    if (head(inner) == add && nargs(inner) == 2) {
+      if (rest(inner)[1] != x) return false;
+      V sum;
+      if (!reduce_nat(mk_app2(add, rest(inner)[0], rest(nested)[0]), &sum)) return false;
+      V total = whnf(rest(flat)[0]);
+      return sum == total || (is_nat_zero(sum) && is_nat_zero(total));
+    }
+    if (!can_step(inner)) return false;
+    inner = step(inner);
+  }
+  return false;
+}
+
 int FK::def_eq_offset(V t, V s) {
   if (!P.nat_ok) return Q_UNDEF;
   if (is_nat_zero(t) && is_nat_zero(s)) return Q_TRUE;
+  if (is_nat_op(t) && is_const0(at(t).a, WK.Nat_add) && nargs(s) == 2 && at(s).a == at(t).a &&
+      rest(t)[1] != rest(s)[1] && (nargs(rest(t)[1]) >= 2 || nargs(rest(s)[1]) >= 2)) {
+    if (guess(pair_key(t, s), [&] { return same_sum(t, s) || same_sum(s, t); }) == 1) return Q_TRUE;
+  }
   V pred_t, pred_s;
   if (!is_nat_succ(t, &pred_t)) return Q_UNDEF;
   if (!is_nat_succ(s, &pred_s)) return Q_UNDEF;

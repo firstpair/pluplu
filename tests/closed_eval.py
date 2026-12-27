@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression checks for closed decisions.
+"""Regression checks for closed decisions and addition with literal offsets.
 
 Run with python3 tests/closed_eval.py ./pluplu [path/to/leanchecker].
 Uses the Arena data under .data/arena/good.
@@ -117,10 +117,19 @@ def main():
                     raise SystemExit(log)
                 print(f"ok decision {index=} {expected=} {result=} {forged=} {overflow=}")
 
+        # Keep the offsets small enough for both reference checkers.
+        original = (GOOD / "other/nat-lit-offset.ndjson").read_text()
+        for k, m in [(4, 3), (4, 2), (1, 0), (0, 1)]:
+            path.write_text(original.replace(str(2**64), str(k)).replace(str(2**64 - 1), str(m)))
+            compare(int(k != m + 1))
+            print(f"ok offset {k=} {m=}")
+
     # Bound work rather than elapsed time. A retry in the reference kernel
     # could otherwise hide a lost shortcut.
     for case, steps in [("perf/magma-list-deep-n36", 3_000_000),
-                        ("perf/magma-list-pair-n21", 125_000_000)]:
+                        ("perf/magma-list-pair-n21", 125_000_000),
+                        ("other/nat-lit-offset", 50_000),
+                        ("perf/unfold-before-literal-fallback", 50_000)]:
         path = GOOD / (case + ".ndjson")
         log = run([binary, "-v", "-j", "1", path], 0,
                   PLU_STEPS=str(steps), PLU_VALUE_CAP="250000")

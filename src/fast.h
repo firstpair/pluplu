@@ -566,6 +566,7 @@ struct FK {
   template <class F> int guess(u64 key, F&& f);
   bool def_eq_app(V a, V b);
   int proof_irrel(V a, V b);
+  bool same_sum(V nested, V flat);
   int def_eq_offset(V a, V b);
   int lazy_delta(V& a, V& b);
   enum Status { ST_CONTINUE, ST_UNKNOWN, ST_EQUAL, ST_DIFF };
