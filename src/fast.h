@@ -527,10 +527,6 @@ struct FK {
   // the count is the same before and after the row's evaluation.
   u64 left_out = 0;
   FORCE_INLINE V eval(u32 row, const V* top, u64 cx) {
-    vec::Kept wait;
-    return eval(row, top, cx, wait);
-  }
-  FORCE_INLINE V eval(u32 row, const V* top, u64 cx, vec::Kept& wait) {
     const Row& n = G.nodes[row];
     const u32 w = n.w;
     if ((w & 15u) == T_BVAR) {
@@ -541,8 +537,12 @@ struct FK {
       if ((w & 15u) == T_CONST) return eval_const(row, n, cx);
       return eval_closed(row, if_flag(w, F_LPARAM, (u32)cx));
     }
-    return eval_open(row, top, cx, wait);
+    return eval_open(row, top, cx);
   }
+  // The same by a call. eval takes a few hundred bytes wherever it is, which is
+  // good for the few places that run all the time. All others share this copy:
+  // theirs would have left the instruction cache when they are needed again.
+  NOINLINE V value(u32 row, const V* top, u64 cx);
   FORCE_INLINE V eval_const(u32 row, const Row& n, u64 cx) {
     const u32 r = first_copy(row, n), sub = if_flag(n.w, F_LPARAM, (u32)cx);
     const NamedSlot& s = named_place(r, sub);
@@ -573,7 +573,7 @@ struct FK {
     return eval_closed_miss(row, sub);
   }
   NOINLINE V eval_closed_miss(u32 row, u32 sub);
-  V eval_open(u32 row, const V* top, u64 cx, vec::Kept& wait);
+  V eval_open(u32 row, const V* top, u64 cx);
   NOINLINE V eval_miss(u32 row, const V* top, u64 cx);
   V eval_app(u32 row, const V* top, u64 cx);
   NOINLINE V eval_app_long(u32 row, const V* top, u64 cx);
@@ -581,13 +581,18 @@ struct FK {
   // The type, value or rule of a declaration.
   V eval_decl(u32 row, u32 sub) {
     need_closed(row);
-    return eval(row, nullptr, sub);
+    return value(row, nullptr, sub);
   }
   // Pass n arguments, last first, to the functions that a declaration's row is,
   // one inside the other, for as many as there are; *used says how many.
   NOINLINE V eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used);
 
   enum Kind { VALUE, TYPE, TYPE_CHECKED };
+  V cached_value(u32 row, const V* top, u64 cx);
+  NOINLINE V value_miss(u32 row, const V* top, u64 cx, Loose* e);
+#ifdef PLU_DEBUG
+  bool is_entry(const Loose& e, u32 row, const V* top, u64 cx);
+#endif
   template <Kind K> V cached(u32 row, const V* top, u64 cx, vec::Kept& wait);
   template <Kind K> NOINLINE V cached_miss(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
   template <Kind K> NOINLINE V cached_far(u32 row, const V* top, u64 cx);
@@ -725,10 +730,12 @@ struct FK {
     }
     return type_open<CHK>(row, top, cx, wait);
   }
+  template <bool CHK> NOINLINE V typed(u32 row, const V* top, u64 cx);   // the same by a call, see value()
   template <bool CHK> V type_closed(u32 row, u32 sub);
   template <bool CHK> V type_open(u32 row, const V* top, u64 cx, vec::Kept& wait);
   template <bool CHK> NOINLINE V type_miss(u32 row, const V* top, u64 cx);
   template <bool CHK> V type_app(u32 row, const V* top, u64 cx);
+  template <bool CHK> NOINLINE V type_app_call(u32 row, const V* top, u64 cx);
   template <bool CHK> NOINLINE V type_lam(u32 row, const V* top, u64 cx);
   template <bool CHK> NOINLINE V type_pi(u32 row, const V* top, u64 cx);
   template <bool CHK> NOINLINE V type_let(u32 row, const V* top, u64 cx);
@@ -833,25 +840,45 @@ struct FK {
 template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx);
 template <> V FK::miss<FK::TYPE>(u32 row, const V* top, u64 cx);
 template <> V FK::miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx);
-template <> NOINLINE V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
 template <> NOINLINE V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
 extern template V FK::type_closed<false>(u32 row, u32 sub);
 extern template V FK::type_open<false>(u32 row, const V* top, u64 cx, vec::Kept& wait);
 
 // What a row that is no function and reads variables is worth in this frame.
-// Most often the cache knows, and that way needs no stack.
-template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx, vec::Kept& wait) {
+// Most often the cache knows, and that way needs no stack. If it does not know,
+// the entry gets its key at once, and nothing has to be kept.
+FORCE_INLINE V FK::cached_value(u32 row, const V* top, u64 cx) {
   const Row& n = G.nodes[row];
   const u32 m = node_sup(n.w);
   // At least one bit is set, unless the row reads further than its word shows.
+  if (UNLIKELY(vec::count(m) > KEY_VALUES || (m & SUP_OVF) || !vec::near(m))) return cached_far<VALUE>(row, top, cx);
+  const vec::Key key = vec::near_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
+  Loose* const e = &loose[vec::place(key, drop.loose)];
+  if (LIKELY(vec::is_key(e->key, key))) {
+    if (LIKELY(e->val != 0)) {
+      count_hit();
+      left_out += e->val >> 31;
+      return e->val & ID_MASK;
+    }
+  } else {
+    vec::put_key(e->key, key);
+  }
+  return value_miss(row, top, cx, e);
+}
+
+// The same for its type. Much else goes on while a type is worked out, so the
+// key waits.
+template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx, vec::Kept& wait) {
+  static_assert(K != VALUE);
+  const Row& n = G.nodes[row];
+  const u32 m = node_sup(n.w);
   if (UNLIKELY(vec::count(m) > KEY_VALUES || (m & SUP_OVF) || !vec::near(m))) return cached_far<K>(row, top, cx);
   const vec::Key key = vec::near_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
   Loose* const e = &loose[vec::place(key, drop.loose)];
   if (LIKELY(vec::is_key(e->key, key))) {
-    const u32 had = K == VALUE ? e->val : e->typ;
+    const u32 had = e->typ;
     if (LIKELY(had != 0) && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
       count_hit();
-      if (K == VALUE) left_out += had >> 31;
       return had & ID_MASK;
     }
   }
@@ -860,11 +887,10 @@ template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx, vec::Kept& wai
 }
 
 template <FK::Kind K> NOINLINE V FK::cached_miss(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait) {
-  const u64 before = left_out;
   const V v = miss<K>(row, top, cx);
   const vec::Key key = vec::kept(wait);
   if (!vec::is_key(e->key, key)) vec::put_key(e->key, key);   // both not known
-  (K == VALUE ? e->val : e->typ) = v | mark<K>(before);
+  e->typ = v | mark<K>(0);
   return v;
 }
 
@@ -887,9 +913,14 @@ template <FK::Kind K> NOINLINE V FK::cached_far(u32 row, const V* top, u64 cx) {
       return had & ID_MASK;
     }
   }
-  vec::Kept wait;
-  vec::keep(key, wait);
-  return cached_miss<K>(row, top, cx, e, wait);
+  if constexpr (K == VALUE) {
+    if (!vec::is_key(e->key, key)) vec::put_key(e->key, key);
+    return value_miss(row, top, cx, e);
+  } else {
+    vec::Kept wait;
+    vec::keep(key, wait);
+    return cached_miss<K>(row, top, cx, e, wait);
+  }
 }
 
 // The same for rows that read more: a record in the store holds what is known.

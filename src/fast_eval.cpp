@@ -775,10 +775,14 @@ NOINLINE V FK::eval_closed_miss(u32 row, u32 sub) {
   return v;
 }
 
-V FK::eval_open(u32 row, const V* top, u64 cx, vec::Kept& wait) {
+V FK::eval_open(u32 row, const V* top, u64 cx) {
   const u32 t = G.nodes[row].w & 15u;
   if (t == T_LAM || t == T_PI) return mk_closure(t == T_LAM ? V_LAM : V_PI, row, top, cx);
-  return cached<VALUE>(row, top, cx, wait);
+  return cached_value(row, top, cx);
+}
+
+NOINLINE V FK::value(u32 row, const V* top, u64 cx) {
+  return eval(row, top, cx);
 }
 
 template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx) { return eval_miss(row, top, cx); }
@@ -786,31 +790,29 @@ template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx) { return eval_m
 static FORCE_INLINE u32 row_tag(u32 row) { return G.nodes[row].w & 15u; }
 
 V FK::eval_miss(u32 row, const V* top, u64 cx) {
-  vec::Kept wait;
   FK_CHECK_STACK();
   st.evals++;
   steps++;
   const Row& n = G.nodes[row];
   switch (n.w & 15u) {
-    case T_APP: return eval_app(row, top, cx);
+    case T_APP: return eval_app_long(row, top, cx);   // seldom here
     case T_SORT: return mk_sort(lvl(n.a, (u32)cx));
     case T_CONST: return eval_const(row, n, cx);
     case T_LAM: return mk_lam(row, top, cx);
     case T_PI: return mk_closure(V_PI, row, top, cx);
     case T_LET: return eval_let(row, top, cx);
-    case T_PROJ: return mk_proj(n.a, n.b, eval(n.c, top, cx, wait));
+    case T_PROJ: return mk_proj(n.a, n.b, value(n.c, top, cx));
     case T_NAT:
       if (n.w & F_X) return mk_nat_bn((const BN*)node_ptr(n));
       return mk_nat(node_u64(n));
     case T_STR: return mk_lit(V_STR, (const Str*)node_ptr(n));
     case T_BYTES: return mk_lit(V_BYTES, (const Str*)node_ptr(n));
-    case T_MDATA: return eval(n.a, top, cx, wait);
+    case T_MDATA: return value(n.a, top, cx);
     default: fast_fail("unexpected row");
   }
 }
 
 FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
-  vec::Kept wait;
   // Two to a word, as the record has them: the head, which is found last, with
   // the last argument, then the others from the back.
   u64 q[(APP_INLINE + SPARE) / 2 + 1];
@@ -819,14 +821,14 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
   V newest = 0;
   const Row* x = &G.nodes[row];
   for (;;) {
-    const V a = eval(x->b, top, cx, wait);
+    const V a = eval(x->b, top, cx);
     q[n >> 1] = half | (u64)a << 32;
     newest = a > newest ? a : newest;
     n++;
     fn = x->a;
     x = &G.nodes[fn];
     if ((x->w & 15u) != T_APP) break;
-    const V b = eval(x->b, top, cx, wait);
+    const V b = eval(x->b, top, cx);
     half = b;
     newest = b > newest ? b : newest;
     n++;
@@ -838,15 +840,24 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
     }
     if (UNLIKELY(n >= APP_INLINE)) return eval_app_long(row, top, cx);
   }
-  const V h = eval(fn, top, cx, wait);
+  const V h = eval(fn, top, cx);
   if (UNLIKELY(tag(h) == V_APP || tag(h) == V_LAM)) return mk_app(h, (const V*)q + 1, n);
   q[0] |= h;
   newest = h > newest ? h : newest;
   return intern_here(V_APP | (at(h).w & VF_HEAD) | n << VSUB_SHIFT, q[0], (const u32*)(q + 1), (n + 2) / 2, newest);
 }
 
-// An open row whose value is not known is nearly always an application.
-template <> NOINLINE V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait) {
+#ifdef PLU_DEBUG
+bool FK::is_entry(const Loose& e, u32 row, const V* top, u64 cx) {
+  const Row& n = G.nodes[row];
+  return vec::is_key(e.key, vec::far_key(reads(row), top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx)));
+}
+#endif
+
+// An open row whose value is not known is nearly always an application. Its
+// entry has the key already. What is evaluated on the way may take the entry
+// for itself, and then has put a value there: evaluation asks for no types.
+NOINLINE V FK::value_miss(u32 row, const V* top, u64 cx, Loose* e) {
   const u64 before = left_out;
   V v;
   if (LIKELY(row_tag(row) == T_APP)) {
@@ -857,14 +868,14 @@ template <> NOINLINE V FK::cached_miss<FK::VALUE>(u32 row, const V* top, u64 cx,
   } else {
     v = eval_miss(row, top, cx);
   }
-  const vec::Key key = vec::kept(wait);
-  if (!vec::is_key(e->key, key)) vec::put_key(e->key, key);
-  e->val = v | mark<VALUE>(before);
+  if (LIKELY(!e->val)) {
+    DCHECK(is_entry(*e, row, top, cx));
+    e->val = v | mark<VALUE>(before);
+  }
   return v;
 }
 
 NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
-  vec::Kept wait;
   u32 n = 0, fn = row;
   while (node_tag(G.nodes[fn].w) == T_APP) {
     n++;
@@ -875,14 +886,13 @@ NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
   V* as = fsp - n;
   fsp = as;
   u32 i = 0;
-  for (u32 r = row; r != fn; r = G.nodes[r].a) as[i++] = eval(G.nodes[r].b, top, cx, wait);
-  V v = mk_app(eval(fn, top, cx, wait), as, n);
+  for (u32 r = row; r != fn; r = G.nodes[r].a) as[i++] = value(G.nodes[r].b, top, cx);
+  V v = mk_app(value(fn, top, cx), as, n);
   fsp = save;
   return v;
 }
 
 V FK::eval_let(u32 row, const V* top, u64 cx) {
-  vec::Kept wait;
   left_out++;
   u32 depth = 0;
   for (u32 r = row; node_tag(G.nodes[r].w) == T_LET; r = G.nodes[r].c) depth++;
@@ -897,14 +907,14 @@ V FK::eval_let(u32 row, const V* top, u64 cx) {
       // different argument at every step. Keep the value in the frame.
       if (n.b == previous && node_sup(G.nodes[n.b].w) == 1 && node_tag(G.nodes[n.b].w) == T_APP)
         x = eval_miss(n.b, t, cx);
-      else x = eval(n.b, t, cx, wait);
+      else x = value(n.b, t, cx);
     }
     previous = n.b;
     *--t = x;
     cx += CELL;
     row = n.c;
   } while (node_tag(G.nodes[row].w) == T_LET);
-  V v = eval(row, t, cx, wait);
+  V v = value(row, t, cx);
   fsp = save;
   return v;
 }
@@ -925,14 +935,13 @@ V FK::dom_miss(V b) {
   V* const save = fsp;
   u64 cx;
   V* t = open_frame(b, 0, &cx);
-  V d = eval(G.nodes[at(b).a].a, t, cx);
+  V d = value(G.nodes[at(b).a].a, t, cx);
   fsp = save;
   at(b).dom = keep(b, d);
   return d;
 }
 
 V FK::inst(V b, V x) {
-  vec::Kept wait;
   if (V c = at(b).cod) return c;
   const u32 body = body_row(b);
   const bool r0 = reads0(body);
@@ -941,7 +950,7 @@ V FK::inst(V b, V x) {
   V* t = open_frame(b, 1, &cx);
   *--t = r0 ? x : PH;
   cx += CELL;
-  V r = tag(b) == V_PILAM ? type_row<false>(body, t, cx, wait) : eval(body, t, cx, wait);
+  V r = tag(b) == V_PILAM ? typed<false>(body, t, cx) : value(body, t, cx);
   fsp = save;
   if (!r0) at(b).cod = keep(b, r);
   return r;

@@ -357,7 +357,6 @@ static NOINLINE V dropping_second(FK& k, V f) {
 
 // The body with the arguments in place, for as many as f takes.
 V FK::apply(V f, const V* as, u32 n) {
-  vec::Kept wait;
   tick();
   left_out++;
   if (n >= 2) {
@@ -389,14 +388,14 @@ V FK::apply(V f, const V* as, u32 n) {
     const Row& fn = G.nodes[app.a];
     if (node_tag(fn.w) != T_LAM) break;
     tick();
-    const V arg = reads0(fn.b) ? eval(app.b, top, cx, wait) : PH;
+    const V arg = reads0(fn.b) ? value(app.b, top, cx) : PH;
     V* t = grow_frame(top, cx, 1) - 1;
     *t = arg;
     top = t;
     cx += CELL;
     row = fn.b;
   }
-  V r = eval(row, top, cx, wait);
+  V r = eval(row, top, cx);
   fsp = save;
   return mk_app(r, as, n - k);
 }
@@ -699,7 +698,6 @@ void FK::find_field_row(FieldRow& f, const Decl* d, u32 sname, u32 idx) {
 // the file has it and the others are not made. So the normal form of s may
 // remain unknown.
 V FK::read_field(V s, u32 sname, u32 idx) {
-  vec::Kept wait;
   V r;
   for (;;) {
     tick();
@@ -718,7 +716,7 @@ V FK::read_field(V s, u32 sname, u32 idx) {
     }
     u64 cx = (u64)n << 32 | sub_of(head(s));
     const V* as = n ? rest(s) : nullptr;
-    if (LIKELY(!f.lets)) return keep(s, eval(f.row, as, cx, wait));
+    if (LIKELY(!f.lets)) return keep(s, value(f.row, as, cx));
     // Of the lets only those that the field mentions, or another of these.
     // Bit i: the i-th let from inside.
     u32 row = d->value, lr[60];
@@ -731,11 +729,11 @@ V FK::read_field(V s, u32 sname, u32 idx) {
     V* const save = fsp;
     V* t = grow_frame(as, cx, f.lets);
     for (u32 i = f.lets; i-- > 0;) {
-      const V x = (need >> i) & 1u ? eval(lr[i], t, cx, wait) : PH;
+      const V x = (need >> i) & 1u ? value(lr[i], t, cx) : PH;
       *--t = x;
       cx += CELL;
     }
-    r = eval(f.row, t, cx, wait);
+    r = value(f.row, t, cx);
     fsp = save;
     return keep(s, r);
   }
