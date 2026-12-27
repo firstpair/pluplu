@@ -185,7 +185,12 @@ static u64 read_const_info(const Decl* d) {
 // Worked out when first asked for and kept for all workers. Two may find it out
 // at once: they find the same.
 u64 const_info(const Decl* d) {
-  static u64* const table = (u64*)reserve_pages((size_t)(G.ndecls + 1) * 8);
+  static u64* const table = [] {
+    const size_t bytes = (size_t)(G.ndecls + 1) * 8;
+    void* p = reserve_pages(bytes);
+    populate_pages(p, bytes);
+    return (u64*)p;
+  }();
   u64* p = &table[d - G.decls];
   u64 r = __atomic_load_n(p, __ATOMIC_RELAXED);
   if (!r) {

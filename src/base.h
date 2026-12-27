@@ -50,6 +50,7 @@ void* xrealloc(void* p, size_t n);
 void* reserve_pages(size_t bytes);
 void release_pages(void* p, size_t bytes);
 void renew_pages(void* p, size_t bytes);   // give the memory back; what was there is lost
+void populate_pages(void* p, size_t bytes);   // have the memory now; what is there stays
 double now_seconds();
 
 // ---------------------------------------------------------------------------

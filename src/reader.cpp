@@ -2271,8 +2271,40 @@ struct Reader {
     return got;
   }
 
+  // The rows and the table of copies are looked at before they are written.
+  // The last row of the file says how many there will be. This is only to have
+  // the memory ready: nothing depends on it.
+  struct Piece { u8* p; size_t bytes; };
+  Vec<Piece> pieces;
+  std::atomic<u32> next_piece{0};
+  void plan_memory(Worker& w) {
+    const size_t tail = 65536;
+    const u64 from = size > tail ? size - tail : 0;
+    const size_t have = fill(w, from, tail, 0);
+    u64 rows = size / 60;
+    for (size_t i = have; i-- > 0;) {
+      if (memcmp(w.buf.d + i, "\"ie\":", 5) != 0) continue;
+      u64 v = 0;
+      for (const u8* p = w.buf.d + i + 5; *p >= '0' && *p <= '9' && v < G.node_cap; p++) v = v * 10 + (*p - '0');
+      rows = v + 1;
+      break;
+    }
+    if (rows > G.node_cap) rows = G.node_cap;
+    auto add = [&](void* p, size_t bytes) {
+      const size_t step = (size_t)16 << 20;
+      for (size_t at = 0; at < bytes; at += step) pieces.push(Piece{(u8*)p + at, bytes - at < step ? bytes - at : step});
+    };
+    add((void*)g_copies.slot, g_copies.bytes);
+    add((void*)G.nodes, (size_t)rows * sizeof(Row));
+  }
+
   void work(int t) {
     Worker& w = *workers[t];
+    for (;;) {
+      const u32 i = next_piece.fetch_add(1);
+      if (i >= pieces.n) break;
+      populate_pages(pieces[i].p, pieces[i].bytes);
+    }
     Vec<u32> stack;
     for (;;) {
       settle(stack);
@@ -2402,6 +2434,7 @@ int read_export(const char* path, int threads, bool verbose) {
     G.format = fmt;
   }
 
+  if (R.nchunks > 1) R.plan_memory(*R.workers[0]);
   run_parallel(threads, [&](int t) { R.work(t); });
   close(R.fd);
   double t1 = now_seconds();
@@ -2517,7 +2550,9 @@ int read_export(const char* path, int threads, bool verbose) {
     G.name_index_mask = (u32)(capn - 1);
     std::atomic<u32> nexti{1};
     std::atomic<bool> dup{false};
-    run_parallel(threads, [&](int) {
+    run_parallel(threads, [&](int t) {
+      const u64 share = capn / (u64)threads + 1, at = share * (u64)t;
+      if (at < capn) populate_pages(G.name_index + at, (size_t)(at + share < capn ? share : capn - at) * 4);
       for (;;) {
         u32 lo = nexti.fetch_add(4096);
         if (lo >= G.nnames) break;

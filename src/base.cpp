@@ -80,6 +80,27 @@ void renew_pages(void* p, size_t bytes) {
   want_huge_pages((void*)lo, hi - lo);
 }
 
+// On Linux a page that is read before it is written is at first one page of
+// zeros that everybody shares. The first write then has to replace it, and to
+// interrupt all processors that run a thread of ours to say so. With eight
+// threads that took 20 times as long as a page that is written at once. So
+// what several threads look at before anything is there has its pages made
+// beforehand.
+void populate_pages(void* p, size_t bytes) {
+#ifdef __linux__
+  const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+  const uintptr_t lo = (uintptr_t)p & ~(page - 1), hi = ((uintptr_t)p + bytes + page - 1) & ~(page - 1);
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23   // since Linux 5.14
+#endif
+  if (madvise((void*)lo, hi - lo, MADV_POPULATE_WRITE) == 0) return;
+  for (uintptr_t q = lo; q < hi; q += page) __atomic_fetch_or((u8*)q, 0, __ATOMIC_RELAXED);
+#else
+  (void)p;
+  (void)bytes;
+#endif
+}
+
 double now_seconds() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
