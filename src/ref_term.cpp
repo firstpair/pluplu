@@ -45,8 +45,15 @@ void RStore::reset(bool keep_names_apart) {
 
 static FORCE_INLINE bool is_binder_tag(u32 t) { return t == T_LAM || t == T_PI; }
 
+// The two children determine every other word of an application. Take the
+// high bits of the sum so both children affect even a small table.
+static FORCE_INLINE u64 app_hash(E f, E a) {
+  return (f * 0x9E3779B97F4A7C15ull + a * 0xD1B54A32D192ED03ull) >> 32;
+}
+
 u64 RStore::node_hash(u32 w, u32 a, u32 b, u32 c, u32 d) const {
   u32 t = w & 15u;
+  if (t == T_APP) return app_hash(a, b);
   if (!names_matter && is_binder_tag(t)) c = 0;
   return hash3(((u64)(w & (15u | F_X)) << 32) | a, ((u64)b << 32) | c, d);
 }
@@ -72,6 +79,22 @@ u64 RStore::cls_hash(u32 id) const {
   return hash3(((u64)k[0] << 32) | k[1], k[2], k[3]);
 }
 
+FORCE_INLINE E RStore::add_node(u32 where, Node x, u32 let) {
+  if (n.n >= 0x0FFFFFF0u) decline("term store too large");
+  const E id = n.n;
+  n.push(x);
+  if (names_matter) {
+    let_name.push(node_tag(x.w) == T_LET ? let : 0);
+    cls.push(id);
+    set_class(id);
+  }
+  cons.add(where, id, [&](u32 o) {
+    const Node& y = n[o];
+    return node_hash(y.w, y.a, y.b, y.c, names_matter ? let_name[o] : 0);
+  });
+  return id;
+}
+
 E RStore::intern(u32 w, u32 a, u32 b, u32 c, u32 d) {
   u32 t = w & 15u;
   u64 h = node_hash(w, a, b, c, d);
@@ -89,36 +112,21 @@ E RStore::intern(u32 w, u32 a, u32 b, u32 c, u32 d) {
     return true;
   }, &where);
   if (r != NONE) return r;
-  if (n.n >= 0x0FFFFFF0u) decline("term store too large");
-  E id = n.n;
-  Node x;
-  x.w = w;
-  x.a = a;
-  x.b = b;
-  x.c = c;
-  n.push(x);
-  if (nm) {
-    let_name.push(t == T_LET ? d : 0);
-    cls.push(id);
-  }
-  cons.add(where, id, [&](u32 o) {
-    const Node& y = n[o];
-    return node_hash(y.w, y.a, y.b, y.c, names_matter ? let_name[o] : 0);
-  });
-  if (nm) {
-    u32 k[4];
-    erased_key(x, cls.d, k);
-    u64 ch = hash3(((u64)k[0] << 32) | k[1], k[2], k[3]);
-    u32 cw;
-    u32 rep = cons_cls.find(ch, [&](u32 o) {
-      u32 ko[4];
-      erased_key(n[o], cls.d, ko);
-      return ko[0] == k[0] && ko[1] == k[1] && ko[2] == k[2] && ko[3] == k[3];
-    }, &cw);
-    if (rep != NONE) cls[id] = rep;
-    else cons_cls.add(cw, id, [&](u32 o) { return cls_hash(o); });
-  }
-  return id;
+  return add_node(where, Node{w, a, b, c}, d);
+}
+
+void RStore::set_class(E id) {
+  u32 k[4];
+  erased_key(n[id], cls.d, k);
+  u64 ch = hash3(((u64)k[0] << 32) | k[1], k[2], k[3]);
+  u32 cw;
+  u32 rep = cons_cls.find(ch, [&](u32 o) {
+    u32 ko[4];
+    erased_key(n[o], cls.d, ko);
+    return ko[0] == k[0] && ko[1] == k[1] && ko[2] == k[2] && ko[3] == k[3];
+  }, &cw);
+  if (rep != NONE) cls[id] = rep;
+  else cons_cls.add(cw, id, [&](u32 o) { return cls_hash(o); });
 }
 
 E RStore::mk_bvar(u32 i) {
@@ -170,10 +178,17 @@ E RStore::mk_const(u32 name, const Lv* ls, u32 nls) {
 }
 
 E RStore::mk_app(E f, E a) {
+  // On a hit there is no need to read either child.
+  u32 where;
+  E r = cons.find(app_hash(f, a), [&](u32 id) {
+    const Node& x = n[id];
+    return node_tag(x.w) == T_APP && x.a == f && x.b == a;
+  }, &where);
+  if (r != NONE) return r;
   u32 wf = n[f].w, wa = n[a].w;
   u32 lf = wf >> LBR_SHIFT, la = wa >> LBR_SHIFT;
   u32 w = T_APP | ((wf | wa) & (F_LPARAM | F_FVAR)) | ((lf > la ? lf : la) << LBR_SHIFT);
-  return intern(w, f, a, 0, 0);
+  return add_node(where, Node{w, f, a, 0}, 0);
 }
 
 E RStore::mk_app_n(E f, const E* args, u32 k) {

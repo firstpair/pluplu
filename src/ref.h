@@ -159,6 +159,8 @@ struct RStore {
   E import(u32 gid);
 
  private:
+  E add_node(u32 where, Node x, u32 let);
+  void set_class(E id);
   E intern(u32 w, u32 a, u32 b, u32 c, u32 d);
   u64 node_hash(u32 w, u32 a, u32 b, u32 c, u32 d) const;
   u64 cls_hash(u32 id) const;
@@ -227,6 +229,7 @@ struct RK {
   // ---- type checker state (Lean's type_checker)
   GenMap c_infer[2], c_whnf_core, c_whnf, c_success, c_unequal, c_failure, c_unfold, c_unit_like;
   GenMap c_major;                // recursor name -> inductive type of its major premise
+  GenMap c_rule;                 // (recursor with fixed arguments, rule) -> body awaiting fields
   E sized_list = NONE;           // last list seen all the way to nil
   u64 list_size = 0;
   bool eager_reduce = false;
