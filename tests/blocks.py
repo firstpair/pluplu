@@ -114,8 +114,18 @@ def cases():
     rec = app(("cl", "N.rec", [1]), lam("n", N, A), a, lam("h", A, a))
     yield "its recursor", [dict(types=[("N", TYPE, [("N.z", N), ("N.c", pi("h", field(pi("n", N, A), rec), N))])])], \
         (rec, pi("n", N, A))
-    # Lean has it although the file does not state it: we decline.
-    yield "undecided: the recursor afterwards", bare, (rec, pi("n", N, A))
+    # The block supplies N.rec only to the declarations after it.
+    yield "good: the recursor afterwards", bare, (rec, pi("n", N, A))
+    yield "wrong result type for the recursor", bare, (rec, pi("n", N, B))
+    # No level parameter or recursor term appears in the file before this
+    # use. The two constructors reduce to different types.
+    motive = lam("l", app(c("L"), A), TYPE)
+    choose = app(("cl", "L.rec", [2]), A, motive, B, lam("x", A, A))
+    for label, xs, right, wrong in (("nil", app(c("L.nil"), A), b, a),
+                                    ("one", app(c("L.one"), A, a), a, b)):
+        ty = app(choose, xs)
+        yield "good: unstated recursor on " + label, [], (right, ty)
+        yield "wrong branch on " + label, [], (wrong, ty)
 
     get = lam("s", S, ("projof", "S", 0, v("s")))
     yield "good structure", [dict(types=[("S", TYPE, [("S.mk", pi("x", A, pi("y", ok(v("x")), S)))])])], (get, pi("s", S, A))
@@ -216,10 +226,7 @@ def main():
                                            capture_output=True)
                         got["Lean"] = 0 if r.returncode == 0 else 1
                     n += 1
-                    if name.startswith("undecided") and warm == "after":
-                        good = got.pop("Lean", 0) == 0 and set(got.values()) == {2}
-                    else:
-                        good = len(set(got.values())) == 1 and set(got.values()) <= {0, 1}
+                    good = len(set(got.values())) == 1 and set(got.values()) <= {0, 1}
                     # Lean 4.37 does not yet take a structure of proofs for one with a single element.
                     fine = name.startswith("good") and not (k and warm == "after" and name == "good: one element")
                     if fine and got["reference kernel"] != 0:

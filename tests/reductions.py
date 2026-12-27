@@ -16,6 +16,8 @@ def export(case, wrong):
     # Keep the original prelude up to the definition under test. Change
     # the specified definition without changing its name or type.
     source = Path(".data/arena/bad/perf/ite-taken-branch-bad.ndjson")
+    omit = case.startswith("omit ")
+    case = case.removeprefix("omit ")
     rows, names, terms = [], [""], []
     stop = case.removeprefix("replace ") if case.startswith("replace ") else "List.set"
     if case.startswith("elem"):
@@ -314,6 +316,18 @@ def export(case, wrong):
     val = call("Eq.refl", result_type, rhs, us=[one])
     key = name("reductionTest")
     rows.append({"thm": dict(name=key, type=ty, value=val, levelParams=[], all=[key])})
+    if omit:
+        # Keep the definitions that unfold through Nat.below and List.below.
+        # A stuck recursor there used to turn into an invalid projection.
+        missing = {"Nat.rec", "List.rec", "Bool.rec", "Decidable.rec"}
+        for row in rows:
+            block = row.get("inductive")
+            if block and len(block["recs"]) == 1:
+                head = names[block["recs"][0]["name"]]
+                if head in missing:
+                    block["recs"] = []
+                    missing.remove(head)
+        assert not missing
     return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
 
 
@@ -323,6 +337,7 @@ def main():
         path = Path(tmp) / "test.ndjson"
         for case in ("iterate", "iterate nonlinear", "iterate dependent", "iterate once", "iterate overflow",
                      "rec prefixes", "rec fields", "rec function", "rec local",
+                     "omit rec prefixes", "omit rec fields",
                      "lets nested", "lets shared",
                      "wrap ignore", "wrap read", "wrap swap", "wrap partial",
                      "size nested", "size outside", "size extending", "size opaque",

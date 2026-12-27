@@ -40,6 +40,9 @@ extern thread_local char* g_stack_limit;
 // Call once in each thread that runs a kernel; size is the thread's stack size.
 void set_stack_limit(size_t stack_size);
 
+// Before the prelude and the order checks, while the store has one owner.
+void supply_recursors(bool quot_init, bool verbose);
+
 struct RStore {
   Arena arena{(size_t)1 << 18};
   Names names;
