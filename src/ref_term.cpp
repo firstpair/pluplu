@@ -392,6 +392,23 @@ NOINLINE E RStore::inst_open(E e, u32 offset) {
 
 E RStore::instantiate_core(E e, u32 start, const E* subst, u32 k, bool rev) {
   if (k == 0 || start >= lbr(e)) return e;
+  // An application of closed terms and bound variables at depth zero
+  // needs no lifting or index shifts if all its variables are replaced.
+  if (!start && lbr(e) <= k && is_app(e)) {
+    E f = app_fn(e), a = app_arg(e);
+    auto arg = [&](E x) {
+      const u32 i = n[x].a;
+      DCHECK(tag(x) == T_BVAR && i < k);
+      return subst[rev ? k - i - 1 : i];
+    };
+    if (!lbr(a) || tag(a) == T_BVAR) {
+      E val = lbr(a) ? arg(a) : a;
+      if (!lbr(f)) return mk_app(f, val);
+      if (tag(f) == T_BVAR) return mk_app(arg(f), val);
+      if (is_app(f) && !lbr(app_fn(f)) && tag(app_arg(f)) == T_BVAR)
+        return mk_app(mk_app(app_fn(f), arg(app_arg(f))), val);
+    }
+  }
   // A nested call would clobber the substitution in progress.
   const E* s_sub = sub;
   u32 s_n = sub_n, s_start = sub_start;
