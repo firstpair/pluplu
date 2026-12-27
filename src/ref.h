@@ -48,6 +48,7 @@ struct RStore {
   Names names;
   Levels lv;
   Vec<Node> n;
+  Vec<E> first_app;        // first application with this id as its newer child, or zero
   IdTable cons;
   // "names matter" mode: binder names and annotations are part of a term's
   // identity, and cls[e] names the class of terms equal to e up to them.

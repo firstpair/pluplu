@@ -16,6 +16,27 @@ int main() {
     const bool apart = round & 1;
     s.reset(apart);
     E a = s.mk_sort(s.lv.zero);
+    // Start at id zero. Give each new child a first application, a
+    // different pair with the same newer child, and a pair of equals.
+    // Look up all three again after both arrays and the table have grown.
+    Vec<E> chain;
+    chain.push(a);
+    for (u32 i = 0; i < 4096; i++) {
+      E x = chain.back();
+      E p = s.mk_app(a, x);
+      E q = s.mk_app(x, a);
+      E r = s.mk_app(x, x);
+      assert((p == q) == (i == 0));
+      chain.push(p);
+      chain.push(q);
+      chain.push(r);
+    }
+    for (u32 i = 0; i < 4096; i++) {
+      E x = chain[3 * i];
+      assert(s.mk_app(a, x) == chain[3 * i + 1]);
+      assert(s.mk_app(x, a) == chain[3 * i + 2]);
+      assert(s.mk_app(x, x) == chain[3 * i + 3]);
+    }
     constexpr u32 size = 386;
     Vec<E> xs, apps;
     for (u32 i = 0; i < size; i++) xs.push(s.mk_bvar(i));

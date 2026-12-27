@@ -26,6 +26,7 @@ void RStore::reset(bool keep_names_apart) {
   names.reset();
   lv.reset();
   n.clear();
+  first_app.clear();
   cons.clear();
   cons_cls.clear();
   lcons.clear();
@@ -83,12 +84,13 @@ FORCE_INLINE E RStore::add_node(u32 where, Node x, u32 let) {
   if (n.n >= 0x0FFFFFF0u) decline("term store too large");
   const E id = n.n;
   n.push(x);
+  first_app.push(0);
   if (names_matter) {
     let_name.push(node_tag(x.w) == T_LET ? let : 0);
     cls.push(id);
     set_class(id);
   }
-  cons.add(where, id, [&](u32 o) {
+  if (where != NONE) cons.add(where, id, [&](u32 o) {
     const Node& y = n[o];
     return node_hash(y.w, y.a, y.b, y.c, names_matter ? let_name[o] : 0);
   });
@@ -178,13 +180,23 @@ E RStore::mk_const(u32 name, const Lv* ls, u32 nls) {
 }
 
 E RStore::mk_app(E f, E a) {
-  // On a hit there is no need to read either child.
-  u32 where;
-  E r = cons.find(app_hash(f, a), [&](u32 id) {
-    const Node& x = n[id];
-    return node_tag(x.w) == T_APP && x.a == f && x.b == a;
-  }, &where);
-  if (r != NONE) return r;
+  // Most new applications use a child just made. Keep the first pair
+  // for each newer child out of the hash table. It is never displaced,
+  // so an empty slot proves the pair is new. Zero is never an application
+  // id since both children must already exist.
+  u32 where = NONE;
+  const E newer = f > a ? f : a;
+  const E first = first_app[newer];
+  if (!first) first_app[newer] = n.n;
+  else {
+    const Node& p = n[first];
+    if (p.a == f && p.b == a) return first;
+    E r = cons.find(app_hash(f, a), [&](u32 id) {
+      const Node& x = n[id];
+      return node_tag(x.w) == T_APP && x.a == f && x.b == a;
+    }, &where);
+    if (r != NONE) return r;
+  }
   u32 wf = n[f].w, wa = n[a].w;
   u32 lf = wf >> LBR_SHIFT, la = wa >> LBR_SHIFT;
   u32 w = T_APP | ((wf | wa) & (F_LPARAM | F_FVAR)) | ((lf > la ? lf : la) << LBR_SHIFT);
