@@ -8,7 +8,8 @@ are put into records in every way, also two blocks into one record and one block
 into two, and the records in every order. Lean replays by names, so that for it
 the records make no difference.
 
-There are also files without any declaration.
+Also check an indirect use of a rejected definition, and files without
+any declaration.
 
   tests/order.py BINARY [LEANCHECKER]
 
@@ -22,6 +23,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from left_out import Export, c
 
 NAMES = ["A", "B", "C", "mkA", "mkB"]   # 1 to 5
 META = {"meta": {"format": {"version": "3.2.0"}}}
@@ -71,6 +73,16 @@ def cases():
     yield "header only", header, 0
     yield "header without a newline", header[:-1], 0
     yield "header and a name", header + dump({"in": 1, "str": {"pre": 0, "str": "A"}}) + "\n", 0
+    # The alias checks against the declared type before its definition
+    # turns out to be wrong. Unfolding it later need not terminate.
+    f = Export()
+    f.axiom("A", ("sort", 1))
+    f.axiom("B", ("sort", 1))
+    f.axiom("b", c("B"))
+    f.define("alias", c("A"), c("broken"))
+    f.define("broken", c("A"), c("b"))
+    f.define("later", c("A"), c("alias"))
+    yield "indirect rejection", f.text(), 1
 
 
 def main():
@@ -93,6 +105,12 @@ def main():
                 for jobs in ("1", "8"):
                     p = subprocess.run([binary, "-j", jobs, path], capture_output=True, env={**os.environ, **more})
                     got[("-j %s %s" % (jobs, what)).strip()] = p.returncode
+            if name == "indirect rejection":
+                env = dict(os.environ, PLU_BOTH="1", PLU_FAST="1", PLU_LARGE="16384")
+                p = subprocess.run([binary, "-j", "1", path], capture_output=True, env=env)
+                got["both"] = p.returncode
+                if b"1 rejected, 1 skipped, 0 undecided, 0 disagreements," not in p.stderr:
+                    raise SystemExit(p.stderr.decode())
             bad = {k: v for k, v in got.items() if v != want}
             if bad:
                 wrong += 1
