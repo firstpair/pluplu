@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Comparisons of two calls F a and F b where one of the two ways is very long.
+
+Run with python3 tests/endless.py ./pluplu [path/to/leanchecker].
+
+Lean compares the arguments first, whatever that takes, and unfolds F if they
+differ. The fast kernel cannot know which way is short, so it goes both of them
+by turns. Here comparing a and b takes some hundred thousand steps, d and e some
+ten thousand; and F is a recursion on a large number, or takes long to unfold,
+or does not depend on its argument. What Lean accepts the fast kernel has to
+accept by itself.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+SOURCE = Path(".data/arena/good/perf/short-circuit-and.ndjson")
+NEEDED = {"Nat.add", "Nat.mul", "Nat.casesOn", "Prod.casesOn"}
+HUGE = 10**9
+DEPTH = 13          # the numbers a, b and c are sums over 2^13 leaves,
+LESS = 10           # and d, e and f over 2^10
+
+
+def export(lhs, rhs):
+    rows, names, count, needed = [], [""], 0, set(NEEDED)
+    for line in SOURCE.open():
+        r = json.loads(line)
+        rows.append(r)
+        if "in" in r:
+            part = r.get("str", r.get("num"))
+            names.append((names[part["pre"]] + "." + str(part.get("str", part.get("i")))).lstrip("."))
+        count += "ie" in r
+        if "def" in r:
+            needed.discard(names[r["def"]["name"]])
+            if not needed:
+                break
+    one = next(r["il"] for r in rows if r.get("succ") == 0)
+
+    def expr(**fields):
+        nonlocal count
+        rows.append(dict(ie=count, **fields))
+        count += 1
+        return count - 1
+
+    def var(i):
+        return expr(bvar=i)
+
+    def lit(n):
+        return expr(natVal=str(n))
+
+    def binder(kind, ty, body):
+        return expr(**{kind: dict(name=0, binderInfo="default", type=ty, body=body)})
+
+    def lam(ty, body):
+        return binder("lam", ty, body)
+
+    def pi(ty, body):
+        return binder("forallE", ty, body)
+
+    def apply(f, *args):
+        for a in args:
+            f = expr(app=dict(fn=f, arg=a))
+        return f
+
+    def call(name, *args, us=()):
+        return apply(expr(const=dict(name=names.index(name), us=list(us))), *args)
+
+    def declare(name, ty, value, hints=None):
+        key = len(names)
+        names.append(name)
+        rows.append({"in": key, "str": dict(pre=0, str=name)})
+        rows.append({"def": dict(name=key, type=ty, value=value, all=[key], levelParams=[], safety="safe",
+                                 hints=hints or {"regular": 100 + len(names)})})
+
+    nat = call("Nat")
+    fn = pi(nat, nat)
+    pair = call("Prod", nat, nat, us=[0, 0])
+
+    def mk(x, y):
+        return call("Prod.mk", nat, nat, x, y, us=[0, 0])
+
+    def project(t, i):
+        return expr(proj=dict(typeName=names.index("Prod"), idx=i, struct=t))
+
+    # tree n x adds up leaf over the 2^n numbers from 2^n x on.
+    def tree(name, leaf):
+        twice = call("Nat.mul", lit(2), var(0))
+        both = call("Nat.add", apply(var(1), twice), apply(var(1), call("Nat.succ", twice)))
+        declare(name, pi(nat, fn), lam(nat, call(
+            "Nat.rec", lam(nat, fn), lam(nat, leaf), lam(nat, lam(fn, lam(nat, both))), var(0), us=[one])))
+
+    tree("tree1", call("Nat.succ", var(0)))
+    tree("tree2", call("Nat.add", lit(1), var(0)))
+    tree("tree3", call("Nat.add", lit(2), var(0)))
+    number = {k: call(f"tree{i}", lit(DEPTH), lit(0)) for i, k in enumerate("abc", 1)}
+    number |= {k: call(f"tree{i}", lit(LESS), lit(0)) for i, k in enumerate("def", 1)}
+
+    # The same number again, but every round wants to see the one before.
+    def spin(x):
+        again = call("Nat.casesOn", lam(nat, nat), var(0), lit(0), lam(nat, call("Nat.succ", var(0))), us=[one])
+        return call("Nat.rec", lam(nat, nat), x, lam(nat, lam(nat, again)), lit(HUGE), us=[one])
+
+    # Takes time, and forgets the argument.
+    def long():
+        return call("tree1", lit(DEPTH), call("Nat.mul", lit(0), var(0)))
+
+    declare("spin", fn, lam(nat, spin(var(0))))
+    declare("spinAbbrev", fn, lam(nat, spin(var(0))), "abbrev")
+    declare("later", fn, lam(nat, call("spinAbbrev", call("Nat.succ", var(0)))))
+    declare("forget", fn, lam(nat, long()))
+    declare("keep", fn, lam(nat, call("Nat.add", long(), var(0))))
+    again = call("Prod.casesOn", nat, nat, lam(pair, pair), var(0), lam(nat, lam(nat, mk(var(1), var(0)))),
+                 us=[one, 0, 0])
+    declare("spinPair", pi(nat, pair), lam(nat, call(
+        "Nat.rec", lam(nat, pair), mk(var(0), var(0)), lam(nat, lam(pair, again)), lit(HUGE), us=[one])))
+    # The first half forgets the argument, the second one is the argument.
+    declare("half", pi(nat, pair), lam(nat, mk(long(), var(0))))
+
+    # The argument, or such a pair, but only after a while.
+    def late(ty, get):
+        after = call("Nat.casesOn", lam(nat, ty), call("tree1", lit(DEPTH), lit(0)), get(0), lam(nat, get(1)), us=[one])
+        return lam(nat, after)
+
+    declare("late", fn, late(nat, var))
+    declare("latePair", pi(nat, pair), late(pair, lambda i: mk(lit(5), var(i))))
+
+    def side(text):
+        head, arg, *which = text.split()
+        t = call(head, number[arg])
+        return project(t, int(which[0])) if which else t
+
+    lhs, rhs = side(lhs), side(rhs)
+    declare("probe", call("Eq", nat, lhs, rhs, us=[one]), call("Eq.refl", nat, rhs, us=[one]))
+    return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
+
+
+CASES = [
+    # a and b are equal, c is another number; the same for d, e and f
+    ("spin a", "spin b", True),
+    ("later a", "later b", True),
+    ("spinPair a 0", "spinPair b 0", True),
+    ("spinPair a 1", "spinPair b 1", True),
+    ("forget a", "forget b", True),
+    ("forget a", "forget c", True),
+    ("keep a", "keep b", True),
+    ("keep a", "keep c", False),
+    ("half a 0", "half c 0", True),
+    ("half a 1", "half b 1", True),
+    ("half a 1", "half c 1", False),
+    ("late d", "late e", True),
+    ("late d", "late f", False),
+    ("late a", "late c", False),
+    ("latePair d 0", "latePair f 0", True),
+    ("latePair d 1", "latePair e 1", True),
+    ("latePair d 1", "latePair f 1", False),
+]
+
+
+def main():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLU_")}
+    binary, oracles = sys.argv[1], sys.argv[2:3]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "endless.ndjson"
+        for lhs, rhs, right in CASES:
+            path.write_text(export(lhs, rhs))
+            runs = [([o, "--silent", "--from-export", path], {}, "") for o in oracles]
+            runs.append(([binary, "-v", "-j", "1", path], {"PLU_BOTH": "1"}, " 0 disagreements,"))
+            if right:
+                runs.append(([binary, "-v", "-j", "1", path], {}, " 0 given up"))
+            for cmd, more, said in runs:
+                p = subprocess.run(cmd, env=dict(env, **more), text=True, capture_output=True, timeout=60)
+                if p.returncode != int(not right) or said not in p.stderr:
+                    raise SystemExit(f"{lhs} = {rhs}: {cmd} {more} got {p.returncode}\n{p.stdout}\n{p.stderr}")
+    print(len(CASES), "comparisons right")
+
+
+if __name__ == "__main__":
+    main()

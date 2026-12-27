@@ -901,12 +901,13 @@ bool FK::guess_args(V a, V b) {
   return true;
 }
 
-// Run the comparison f on a budget. Its answer is 1 or 0; -1 says that the
-// budget did not suffice, now or at an earlier try for the same key. A guess
-// within a guess runs on the budget of the outer one.
-template <class F> int FK::guess(u64 key, F&& f) {
+// Run the comparison f on a budget: this one, or if it is 0 what the work done
+// so far has earned. Its answer is 1 or 0; -1 says that the budget did not
+// suffice, now or at an earlier try for the same key. A guess within a guess
+// runs on the budget of the outer one.
+template <class F> int FK::guess(u64 key, u64 budget, F&& f) {
   if (probing) return f() ? 1 : 0;
-  const u64 budget = probe.next(steps);
+  if (!budget) budget = probe.next(steps);
   if (eq_out.count) {
     if (u32* had = eq_out.find(key))
       if (*had >= budget) return -1;
@@ -945,13 +946,13 @@ template <class F> int FK::guess(u64 key, F&& f) {
   return r;
 }
 
-int FK::probe_call(V a, V b) {
+int FK::probe_call(V a, V b, u64 budget) {
   u64 pk = pair_key(a, b);
   if (eq_no.count && eq_no.has(pk)) return 0;
   // Where nothing can reduce there is no other way, so nothing to save.
   int r = probing || !may_reduce(at(a).a)
               ? def_eq_call(a, b)
-              : guess(pk, [&] { return def_eq_heads(at(a).a, at(b).a) && guess_args(a, b); });
+              : guess(pk, budget, [&] { return def_eq_heads(at(a).a, at(b).a) && guess_args(a, b); });
   if (r == 0 && !spent()) eq_no.put(pk, 1);
   return r;
 }
@@ -1014,29 +1015,32 @@ V FK::step(V v) {
   return whnf_core(u, true);
 }
 
-// A step, unless it takes long: 1, or -1 when the budget did not suffice.
-int FK::step_on_budget(V v, V* out) {
-  V u;
-  unfold(v, &u);
-  switch (tag(u)) {
-    case V_APP: case V_PROJ: break;
-    default: *out = u; return 1;
-  }
-  if (V m = at(u).corec) {
-    *out = m;
-    return 1;
+// A step, or if `far` all of them, unless it takes long: 1, or -1 when the
+// budget did not suffice.
+int FK::step_on_budget(V v, V* out, u64 budget, bool far) {
+  V u = v;
+  if (!far) {
+    unfold(v, &u);
+    switch (tag(u)) {
+      case V_APP: case V_PROJ: break;
+      default: *out = u; return 1;
+    }
+    if (V m = at(u).corec) {
+      *out = m;
+      return 1;
+    }
   }
   if (probing) {   // on that budget
-    *out = whnf_core(u, true);
+    *out = far ? whnf(u) : whnf_core(u, true);
     return 1;
   }
   const u64 hard0 = step_hard;
   const u32 stk0 = stk.n, open0 = open_ty.n;
   V* const fsp0 = fsp;
   const bool eager0 = eager_reduce;
-  if (WHNF_WAIT < step_hard - steps) step_hard = steps + WHNF_WAIT;
+  if (budget < step_hard - steps) step_hard = steps + budget;
   int r = 1;
-  if (attempt(run_out, [&] { *out = whnf_core(u, true); })) {
+  if (attempt(run_out, [&] { *out = far ? whnf(u) : whnf_core(u, true); })) {
     r = -1;
     stk.n = stk0;
     fsp = fsp0;
@@ -1048,11 +1052,27 @@ int FK::step_on_budget(V v, V* out) {
   return r;
 }
 
-FK::Status FK::lazy_delta_step(V& t_n, V& s_n) {
+// The same whatever it takes. But that may be for ever, as with a recursion on
+// a large number, where Lean never gets to: it compares the arguments of two
+// calls before it unfolds them, whatever that takes. So while this is not
+// settled for an earlier pair, it and the step get more and more by turns.
+// True if that pair is equal, and with it what the two have become.
+bool FK::step_or_settle(V v, V* out, bool far, Unsettled& pair) {
+  for (u64 budget = WHNF_WAIT; pair.t && !probing && budget < step_limit / 64;) {
+    if (step_on_budget(v, out, budget, far) == 1) return false;
+    budget *= 8;
+    const int r = probe_call(pair.t, pair.s, budget);
+    if (r == 1) return true;
+    if (r == 0) pair.t = 0;
+  }
+  *out = far ? whnf(v) : step(v);
+  return false;
+}
+
+FK::Status FK::lazy_delta_step(V& t_n, V& s_n, Unsettled& pair) {
   const Decl* d_t = is_delta(t_n);
   const Decl* d_s = is_delta(s_n);
   if (!d_t && !d_s) return ST_UNKNOWN;
-  V u = 0;
   if (d_t && !d_s) {
     // If s_n is a projection application, unfold that instead.
     V s_new;
@@ -1061,45 +1081,47 @@ FK::Status FK::lazy_delta_step(V& t_n, V& s_n) {
     } else {
       // s_n is as far as it goes, and nothing on t_n's way there can be equal
       // to it before t_n has got as far.
-      t_n = whnf(t_n);
+      if (step_or_settle(t_n, &t_n, true, pair)) return ST_EQUAL;
     }
   } else if (!d_t && d_s) {
     V t_new;
     if (try_unfold_proj_app(t_n, &t_new)) {
       t_n = t_new;
     } else {
-      s_n = whnf(s_n);
+      if (step_or_settle(s_n, &s_n, true, pair)) return ST_EQUAL;
     }
   } else {
     int c = compare_hints(d_t, d_s);
     if (c < 0) {
-      unfold(t_n, &u);
-      t_n = whnf_core(u, true);
+      if (step_or_settle(t_n, &t_n, false, pair)) return ST_EQUAL;
     } else if (c > 0) {
-      unfold(s_n, &u);
-      s_n = whnf_core(u, true);
+      if (step_or_settle(s_n, &s_n, false, pair)) return ST_EQUAL;
     } else {
       if (tag(t_n) == V_APP && tag(s_n) == V_APP && d_t == d_s && d_t->hint == HINT_REGULAR) {
         // Same head: equal arguments settle it without unfolding.
-        if (same_call(t_n, s_n) && probe_call(t_n, s_n) == 1) return ST_EQUAL;
+        if (same_call(t_n, s_n)) {
+          const int r = probe_call(t_n, s_n);
+          if (r == 1) return ST_EQUAL;
+          if (r < 0) pair = {t_n, s_n};
+        }
         if (spent()) return ST_DIFF;
       }
       // Both sides. What takes long waits: the other may meanwhile become
       // what this one is.
       const V t0 = t_n, s0 = s_n;
       V x;
-      int done_t = step_on_budget(t_n, &x);
+      const int done_t = step_on_budget(t_n, &x, WHNF_WAIT, false);
       if (done_t == 1) {
         t_n = x;
         if (t_n == s0) return ST_EQUAL;
       }
-      int done_s = step_on_budget(s_n, &x);
+      const int done_s = step_on_budget(s_n, &x, WHNF_WAIT, false);
       if (done_s == 1) {
         s_n = x;
         if (s_n == t0) return ST_EQUAL;
       }
-      if (done_t != 1) t_n = step(t0);
-      if (done_s != 1) s_n = step(s0);
+      if (done_t != 1 && step_or_settle(t0, &t_n, false, pair)) return ST_EQUAL;
+      if (done_s != 1 && step_or_settle(s0, &s_n, false, pair)) return ST_EQUAL;
     }
   }
   switch (quick(t_n, s_n)) {
@@ -1160,7 +1182,7 @@ int FK::def_eq_offset(V t, V s) {
   if (is_nat_zero(t) && is_nat_zero(s)) return Q_TRUE;
   if (is_nat_op(t) && is_const0(at(t).a, WK.Nat_add) && nargs(s) == 2 && at(s).a == at(t).a &&
       rest(t)[1] != rest(s)[1] && (nargs(rest(t)[1]) >= 2 || nargs(rest(s)[1]) >= 2)) {
-    if (guess(pair_key(t, s), [&] { return same_sum(t, s) || same_sum(s, t); }) == 1) return Q_TRUE;
+    if (guess(pair_key(t, s), 0, [&] { return same_sum(t, s) || same_sum(s, t); }) == 1) return Q_TRUE;
   }
   V pred_t, pred_s;
   if (!is_nat_succ(t, &pred_t)) return Q_UNDEF;
@@ -1168,7 +1190,7 @@ int FK::def_eq_offset(V t, V s) {
   return def_eq_core(pred_t, pred_s) ? Q_TRUE : Q_FALSE;
 }
 
-int FK::lazy_delta(V& t_n, V& s_n) {
+int FK::lazy_delta(V& t_n, V& s_n, Unsettled pair) {
   // What the two sides were before their last steps. Each side stays equal to
   // all it has been, so meeting an earlier form of the other settles it.
   V was_t[4] = {0, 0, 0, 0}, was_s[4] = {0, 0, 0, 0};
@@ -1196,7 +1218,7 @@ int FK::lazy_delta(V& t_n, V& s_n) {
       if (reduce_nat(t_n, &v)) return def_eq_core(v, s_n) ? Q_TRUE : Q_FALSE;
       if (reduce_nat(s_n, &v)) return def_eq_core(t_n, v) ? Q_TRUE : Q_FALSE;
     }
-    switch (lazy_delta_step(t_n, s_n)) {
+    switch (lazy_delta_step(t_n, s_n, pair)) {
       case ST_CONTINUE: break;
       case ST_UNKNOWN: return Q_UNDEF;
       case ST_EQUAL: return Q_TRUE;
@@ -1216,10 +1238,11 @@ int FK::lazy_delta(V& t_n, V& s_n) {
 
 // t_n.idx =?= s_n.idx, unfolding the two structures lazily.
 bool FK::lazy_delta_proj(V t_n, V s_n, u32 sname, u32 idx) {
+  Unsettled pair;
   for (;;) {
     tick();
     if (spent()) return false;
-    switch (lazy_delta_step(t_n, s_n)) {
+    switch (lazy_delta_step(t_n, s_n, pair)) {
       case ST_CONTINUE: break;
       case ST_EQUAL: return true;
       case ST_UNKNOWN:
@@ -1471,8 +1494,11 @@ bool FK::def_eq_core(V t, V s) {
 
   // Lean reduces first. Equal arguments settle it before anything is reduced,
   // and what reduces may be a loop of a million rounds.
+  Unsettled pair;
   if (same) {
-    if (probe_call(t, s) == 1) return true;
+    r = probe_call(t, s);
+    if (r == 1) return true;
+    if (r < 0) pair = {t, s};
   } else if (tag(t) == V_PROJ && at(t).w == at(s).w && at(t).a == at(s).a && same_call(at(t).b, at(s).b)) {
     if (probe_call(at(t).b, at(s).b) == 1) return true;
   }
@@ -1487,7 +1513,7 @@ bool FK::def_eq_core(V t, V s) {
     if (r != Q_UNDEF) return r == Q_TRUE;
   }
 
-  r = lazy_delta(t_n, s_n);
+  r = lazy_delta(t_n, s_n, pair);
   if (r != Q_UNDEF) return r == Q_TRUE;
 
   if (tag(t_n) == V_CONST && is_const(s_n, at(t_n).a) && def_eq_levels(at(t_n).b, at(s_n).b)) return true;

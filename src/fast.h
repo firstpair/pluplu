@@ -702,18 +702,22 @@ struct FK {
   bool def_eq_heads(V f, V g);             // of a same_call
   bool def_eq_call(V a, V b);              // equal heads and arguments, for a same_call
   bool guess_args(V a, V b);               // the arguments, in a guess that remembers which were too much
-  int probe_call(V a, V b);                // ... on a budget: 1, 0, or -1 for "cannot say"
-  template <class F> int guess(u64 key, F&& f);
+  int probe_call(V a, V b, u64 budget = 0);   // ... on a budget: 1, 0, or -1 for "cannot say"
+  template <class F> int guess(u64 key, u64 budget, F&& f);
   bool def_eq_app(V a, V b);
   int proof_irrel(V a, V b);
   bool same_sum(V nested, V flat);
   int def_eq_offset(V a, V b);
-  int lazy_delta(V& a, V& b);
+  // Two calls whose arguments may be equal, as far as a guess has shown; or
+  // none, which is 0.
+  struct Unsettled { V t = 0, s = 0; };
+  int lazy_delta(V& a, V& b, Unsettled pair);
   enum Status { ST_CONTINUE, ST_UNKNOWN, ST_EQUAL, ST_DIFF };
   bool can_step(V v);                      // unfolds, or is a projection that may reduce
   V step(V v);                             // one unfolding, and what follows from it
-  int step_on_budget(V v, V* out);
-  Status lazy_delta_step(V& a, V& b);
+  int step_on_budget(V v, V* out, u64 budget, bool far);
+  bool step_or_settle(V v, V* out, bool far, Unsettled& pair);
+  Status lazy_delta_step(V& a, V& b, Unsettled& pair);
   bool lazy_delta_proj(V a, V b, u32 sname, u32 idx);
   bool try_unfold_proj_app(V e, V* out);
   bool try_eta(V a, V b);
