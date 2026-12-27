@@ -1,6 +1,7 @@
 // pluplu: a Lean 4 kernel in C++ for FTLC.
 // Common definitions: integer types, arenas, growable arrays, hashing.
 #pragma once
+#include <setjmp.h>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -28,13 +29,37 @@ static const u32 NONE = 0xFFFFFFFFu;
 // Exit codes of the Lean Kernel Arena protocol.
 enum { EXIT_ACCEPT = 0, EXIT_REJECT = 1, EXIT_DECLINE = 2 };
 
+// A way out of work that cannot be finished, back to where it was tried. It is
+// no exception, because FTLC asks after every call that may throw whether one
+// is under way, and in the busiest parts of this program that is every call.
+// No destructor runs on the way out: what is left behind has to be in order
+// without, and may at most hold a little memory that nobody frees.
+struct Escape {
+  jmp_buf at;
+  const char* volatile why;
+};
+[[noreturn]] NOINLINE void leave(Escape* way, const char* why) noexcept;
+// Do f, which may be left by way of `way`: null if it came to its end, else
+// why it was left. No exception may leave f.
+template <class F> NOINLINE const char* attempt(Escape*& way, F&& f) noexcept {
+  Escape here;
+  Escape* const outer = way;
+  way = &here;
+  if (_setjmp(here.at) == 0) {
+    f();
+    way = outer;
+    return nullptr;
+  }
+  way = outer;
+  return here.why;
+}
+
 // A resource limit or an input this checker does not support: decline.
-// In a thread that checks declarations it throws Declined instead of ending
-// the process, because another declaration may still be rejected.
-struct Declined {};
-extern thread_local bool g_decline_throws;
+// Where g_escape leads somewhere only the work in progress is given up,
+// because another declaration may still be rejected; else the process ends.
+extern thread_local Escape* g_escape;
 extern thread_local char g_decline_msg[160];
-[[noreturn]] void decline(const char* fmt, ...);
+[[noreturn]] void decline(const char* fmt, ...) noexcept;
 // Has the stack grown below this limit? Asked by the address of a local, for
 // FTLC inlines nothing into a function that asks where its own frame is, and
 // the functions that need this check are the busiest. Only the address

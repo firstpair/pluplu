@@ -107,7 +107,7 @@ V FK::to_ctor_when_K(const Decl* induct, u32 nparams, V e) {
   V new_type = type_of(new_app);
   if (!def_eq(app_type, new_type)) {
     // "Not equal" for want of budget must not end up in what is known of e.
-    if (spent()) throw ProbeOut{};
+    if (spent()) out_of_steps();
     return e;
   }
   return new_app;

@@ -95,9 +95,8 @@ static u32 fast_typed(WorkerState& W, u32 t) {
   return W.F && g_ordered && G.tasks[t].kind == TK_INDUCT ? W.F->check_block(t) : 0;
 }
 
-static void run_task(WorkerState& W, u32 t) {
+static void check_by_kernels(WorkerState& W, u32 t) {
   RK& K = *W.K;
-  K.failed_decl = nullptr;
   try {
     bool fast = fast_may_check(W, t);
     if (LIKELY(!g_verbose)) {
@@ -139,14 +138,19 @@ static void run_task(WorkerState& W, u32 t) {
     }
   } catch (KernelError& e) {
     reject_now(K.failed_decl, e.msg);
-  } catch (Declined&) {
-    if (g_verbose) {
-      char* n = K.failed_decl ? name_to_string(K.failed_decl->name) : nullptr;
-      fprintf(stderr, "declined: %s: %s\n", n ? n : "?", g_decline_msg);
-      free(n);
-    }
-    g_declined.store(true);
   }
+}
+
+static void run_task(WorkerState& W, u32 t) {
+  RK& K = *W.K;
+  K.failed_decl = nullptr;
+  if (LIKELY(!attempt(g_escape, [&] { check_by_kernels(W, t); }))) return;
+  if (g_verbose) {
+    char* n = K.failed_decl ? name_to_string(K.failed_decl->name) : nullptr;
+    fprintf(stderr, "declined: %s: %s\n", n ? n : "?", g_decline_msg);
+    free(n);
+  }
+  g_declined.store(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -167,15 +171,17 @@ static BothRow* g_rows = nullptr;
 
 static u8 ref_answer(RK& K, u32 t, const char** msg, u32 typed = 0) {
   K.failed_decl = nullptr;
-  try {
-    K.check_task(t, typed);
-    return R_ACCEPT;
-  } catch (KernelError& e) {
-    *msg = e.msg;
-    return R_REJECT;
-  } catch (Declined&) {
-    return R_DECLINE;
-  }
+  u8 r = R_DECLINE;
+  const bool left = attempt(g_escape, [&] {
+    try {
+      K.check_task(t, typed);
+      r = R_ACCEPT;
+    } catch (KernelError& e) {
+      *msg = e.msg;
+      r = R_REJECT;
+    }
+  });
+  return left ? (u8)R_DECLINE : r;
 }
 
 // The fast kernel's answer, if the record is for it to try. A block is accepted
@@ -243,12 +249,10 @@ static void* fresh_thread(void* p) {
   // One record again, by kernels that have seen nothing else.
   Fresh& f = *(Fresh*)p;
   set_stack_limit(g_stack_bytes);
-  g_decline_throws = true;
   WorkerState W;
   new_kernels(W);
   f.fast = fast_answer(W, f.task);
   f.ref = ref_answer(*W.K, f.task, &f.msg);
-  g_decline_throws = false;
   return nullptr;
 }
 
@@ -330,7 +334,6 @@ static FORCE_INLINE void fetch_rows(u32 t) {
 static void* worker(void* arg) {
   WorkerState& W = *(WorkerState*)arg;
   set_stack_limit(g_stack_bytes);
-  g_decline_throws = true;
   auto run = [&](u32 t) {
     if (UNLIKELY(!W.K)) new_kernels(W);
     if (g_both) run_both(W, t);
@@ -346,7 +349,6 @@ static void* worker(void* arg) {
         run(t);
       }
   }
-  g_decline_throws = false;
   return nullptr;
 }
 
@@ -417,9 +419,7 @@ static void derive_classic_flags() {
 
 static void* admit_thread(void*) {
   set_stack_limit(g_stack_bytes);
-  g_decline_throws = true;
   prelude_admit(g_verbose);
-  g_decline_throws = false;
   return nullptr;
 }
 

@@ -125,11 +125,8 @@ u64 const_info(const Decl* d);
 int row_is_prop(u32 row);
 bool may_be_native(u32 name);
 
-// Thrown when the fast kernel gives a declaration up.
-struct Fallback {
-  const char* why;
-};
-[[noreturn]] NOINLINE void fast_fail(const char* why);
+// The fast kernel gives the declaration up.
+[[noreturn]] NOINLINE void fast_fail(const char* why) noexcept;
 
 // Open-addressing set of ids with their hashes; id 0 is "empty".
 struct HTab {
@@ -145,11 +142,6 @@ struct HTab {
     if (UNLIKELY((u64)(++count) * 2 > (u64)mask)) grow();
   }
 };
-
-// Thrown by tick() when a reduction has gone on far beyond its budget. Unwinding
-// is dear, so a comparison whose budget is used up does not throw: it answers
-// "not equal", and whoever set the budget knows better than to believe it.
-struct ProbeOut {};
 
 // One of the two stores of values. A slot of the table is an id with some more
 // bits of its hash above ID_BITS; 0 is free.
@@ -273,6 +265,7 @@ struct FK {
   RdSlot* rds = nullptr;
   u32 rd_mask = 0, rd_count = 0;
   Vec<u32> fars;              // [n, the variables from the 63rd on that a row reads, in order]
+  Vec<u32> far_stk, far_part, far_both;   // for finding them out
   GenMap wide_seen;           // delay storing a wide frame until its row recurs
   GenMap widths;              // exact loose variable ranges past the reader's mask
   // ---- conversion
@@ -301,6 +294,10 @@ struct FK {
   u64 step_stop = 0;          // where the comparison in progress stops, as far as it is a guess
   u64 step_hard = 0;          // where a reduction is broken off: step_limit unless on a budget
   bool probing = false;
+  // Where a reduction goes that has gone on far beyond its budget. A comparison
+  // whose budget is used up just answers "not equal", and whoever set the
+  // budget knows better than to believe it.
+  Escape* run_out = nullptr;
   bool cut = false;           // the guess in progress is known to need more than it has
   ProbeBudget probe;
   u32 closed_limit = 0;       // at a declaration boundary past this many units of closed values all is
@@ -589,7 +586,7 @@ struct FK {
   }
   // The guess in progress has used up its budget: "not equal" means nothing now.
   FORCE_INLINE bool spent() const { return UNLIKELY(steps > step_stop); }
-  [[noreturn]] NOINLINE void out_of_steps();
+  [[noreturn]] NOINLINE void out_of_steps() noexcept;
   // May whnf_core do anything with it?
   FORCE_INLINE bool may_core(V v) const {
     static_assert(V_APP == 4 && V_PROJ == 5);
@@ -683,7 +680,7 @@ struct FK {
 
   // ---- conversion (fast_tc.cpp)
   bool def_eq(V a, V b);
-  bool closed_bool(V v, u32 expected);
+  bool closed_bool(V v, u32 expected) noexcept;   // it catches what it throws, and FTLC wants to be told
   bool nat_translation(V fn, V a, V* out);
   bool reduce_list(V v, V* out);
   bool def_eq_core(V a, V b);

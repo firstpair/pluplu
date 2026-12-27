@@ -177,11 +177,14 @@ void RK::check_induct_record(u32 task, const Decl* T) {
     if (!C || C->kind != DK_CTOR) kfail("a listed constructor is not a stored constructor");
   }
   if (all[1] != T->name) return;   // the block's first type runs the kernel
+  // The second try is not within the handler, for it may be left for good.
+  bool need_names = false;
   try {
     check_block(task, T, false);
   } catch (NeedNames&) {
-    check_block(task, T, true);
+    need_names = true;
   }
+  if (need_names) check_block(task, T, true);
 }
 
 static void compare_ctor(RK& K, const Decl* gen, const Decl* st) {

@@ -347,7 +347,7 @@ struct Machine {
   Cell force(Id id) {
     Cell cur = (*heap)[id];
     if (cur.kind == CTOR || cur.kind == NUM || cur.kind == RANGE || cur.kind == LAMBDA) return cur;
-    CHECK_STACK();
+    if (UNLIKELY(stack_below(g_stack_limit))) stop();   // not a decline: the machine has memory to free
     if (++depth > 8192) stop();
     stack.push(id);
     const u32 base = stack.n;
@@ -419,7 +419,7 @@ struct Machine {
 };
 } // namespace
 
-bool FK::closed_bool(V v, u32 expected) {
+bool FK::closed_bool(V v, u32 expected) noexcept {
   if (tag(v) != V_APP || is_open(v) || probing || step_hard != step_limit || at(v).whnf) return false;
   // A decision procedure can enumerate a large finite domain. For other
   // Bool computations the ordinary kernel typically shares more work.

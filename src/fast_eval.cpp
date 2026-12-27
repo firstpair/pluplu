@@ -3,11 +3,11 @@
 #include "fast.h"
 #include "ref.h"
 
-void fast_fail(const char* why) { throw Fallback{why}; }
+void fast_fail(const char* why) noexcept { leave(g_escape, why); }
 
-void FK::out_of_steps() {
+void FK::out_of_steps() noexcept {
   if (steps > step_limit) fast_fail("step budget");
-  throw ProbeOut{};
+  leave(run_out, "budget");
 }
 
 void FastStats::print() const {
@@ -596,16 +596,16 @@ const FK::RdSlot* FK::wide_reads(u32 row) {
   }
   FK_CHECK_STACK();
   // The variables that a part reads, seen from outside `under` binders (0 or 1).
+  // This row's far ones are on far_stk from `base` on.
   u64 m = 0;
-  Vec<u32> far, part, both;
+  const u32 base = far_stk.n;
   auto add = [&](u32 r, u32 under) {
     u64 x = node_sup(G.nodes[r].w);
+    const RdSlot s = x & SUP_OVF ? *wide_reads(r) : RdSlot{x, r, 0};
+    x = s.m & ~(1ull << 63);
+    Vec<u32>& part = far_part;
     part.clear();
-    if (x & SUP_OVF) {
-      const RdSlot s = *wide_reads(r);
-      x = s.m & ~(1ull << 63);
-      if (s.m >> 63) part.append(fars.d + s.far + 1, fars[s.far]);
-    }
+    if (s.m >> 63) part.append(fars.d + s.far + 1, fars[s.far]);
     if (under) {
       x >>= 1;
       u32 k = 0;
@@ -617,22 +617,23 @@ const FK::RdSlot* FK::wide_reads(u32 row) {
     }
     m |= x;
     if (!part.n) return;
+    Vec<u32>& both = far_both;
     both.clear();
-    u32 a = 0, b = 0;
-    while (a < far.n || b < part.n) {
-      u32 v = b >= part.n || (a < far.n && far[a] <= part[b]) ? far[a] : part[b];
-      if (a < far.n && far[a] == v) a++;
+    u32 a = base, b = 0;
+    while (a < far_stk.n || b < part.n) {
+      u32 v = b >= part.n || (a < far_stk.n && far_stk[a] <= part[b]) ? far_stk[a] : part[b];
+      if (a < far_stk.n && far_stk[a] == v) a++;
       if (b < part.n && part[b] == v) b++;
       both.push(v);
     }
-    far.clear();
-    far.append(both.d, both.n);
+    far_stk.n = base;
+    far_stk.append(both.d, both.n);
   };
   const Row n = G.nodes[row];
   switch (node_tag(n.w)) {
     case T_BVAR:
       if (n.a < 63) m = 1ull << n.a;
-      else far.push(n.a);
+      else far_stk.push(n.a);
       break;
     case T_APP: add(n.a, 0); add(n.b, 0); break;
     case T_LAM: case T_PI: add(n.a, 0); add(n.b, 1); break;
@@ -642,11 +643,12 @@ const FK::RdSlot* FK::wide_reads(u32 row) {
     default: break;
   }
   RdSlot s{m, row, 0};
-  if (far.n) {
+  if (const u32 many = far_stk.n - base) {
     s.m |= 1ull << 63;
     s.far = fars.n;
-    fars.push(far.n);
-    fars.append(far.d, far.n);
+    fars.push(many);
+    fars.append(far_stk.d + base, many);
+    far_stk.n = base;
   }
   if ((u64)(rd_count + 1) * 2 > rd_mask) {
     RdSlot* old = rds;

@@ -762,13 +762,15 @@ struct Equations {
   bool eq(E l, E r) {
     K.fuel = 4000000;
     bool ok = false;
-    try {
-      ok = K.is_def_eq(l, r);
-    } catch (KernelError&) {
-    } catch (Declined&) {
-    } catch (OutOfFuel&) {
-    } catch (NeedNames&) {
-    }
+    const bool left = attempt(g_escape, [&] {
+      try {
+        ok = K.is_def_eq(l, r);
+      } catch (KernelError&) {
+      } catch (OutOfFuel&) {
+      } catch (NeedNames&) {
+      }
+    });
+    if (left) ok = false;
     K.fuel = ~0ull;
     return ok;
   }

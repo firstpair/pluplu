@@ -3,16 +3,22 @@
 #include <time.h>
 #include <unistd.h>
 
-thread_local bool g_decline_throws = false;
+thread_local Escape* g_escape = nullptr;
 thread_local char g_decline_msg[160];
 
-[[noreturn]] void decline(const char* fmt, ...) {
+void leave(Escape* way, const char* why) noexcept {
+  if (!way) decline("%s", why);   // nobody waits for it
+  way->why = why;
+  _longjmp(way->at, 1);
+}
+
+void decline(const char* fmt, ...) noexcept {
   va_list ap;
   va_start(ap, fmt);
-  if (g_decline_throws) {
+  if (g_escape) {
     vsnprintf(g_decline_msg, sizeof g_decline_msg, fmt, ap);
     va_end(ap);
-    throw Declined{};
+    leave(g_escape, "declined");
   }
   fputs("declined: ", stderr);
   vfprintf(stderr, fmt, ap);

@@ -920,13 +920,10 @@ template <class F> int FK::guess(u64 key, F&& f) {
   if (budget + WHNF_SLACK < step_hard - steps) step_hard = steps + budget + WHNF_SLACK;
   probing = true;
   cut = false;
-  int r;
-  try {
-    r = f() ? 1 : cut || spent() ? -1 : 0;
-  } catch (ProbeOut&) {
+  int r = -1;
+  if (attempt(run_out, [&] { r = f() ? 1 : cut || spent() ? -1 : 0; })) {
     // What was found out on the way stands: every fact is noted when it is
     // complete. Only the work in progress is dropped.
-    r = -1;
     stk.n = stk0;
     fsp = fsp0;
     close_locals(open0);
@@ -1039,9 +1036,7 @@ int FK::step_on_budget(V v, V* out) {
   const bool eager0 = eager_reduce;
   if (WHNF_WAIT < step_hard - steps) step_hard = steps + WHNF_WAIT;
   int r = 1;
-  try {
-    *out = whnf_core(u, true);
-  } catch (ProbeOut&) {
+  if (attempt(run_out, [&] { *out = whnf_core(u, true); })) {
     r = -1;
     stk.n = stk0;
     fsp = fsp0;
@@ -1539,10 +1534,11 @@ bool FK::check_decl(const Decl* d) {
   open_ty.clear();
   lcount.clear();
   stk.clear();
+  far_stk.clear();
   fsp = fend;
   eager_reduce = false;
-  why = nullptr;
-  try {
+  run_out = nullptr;
+  why = attempt(g_escape, [&] {
     if (d->nlp > canon.n) fast_fail("many universe parameters");
     for (u32 i = 0; i < d->nlp; i++)
       for (u32 j = i + 1; j < d->nlp; j++)
@@ -1570,19 +1566,12 @@ bool FK::check_decl(const Decl* d) {
       }
       check_row(v, fsp, cx, eval(t, fsp, cx));
     }
-    st.steps += steps;
+  });
+  st.steps += steps;
+  if (!why) {
     st.accepted++;
     return true;
-  } catch (Fallback& f) {
-    why = f.why;
-  } catch (Declined&) {
-    why = "declined";
-  } catch (KernelError& e) {
-    why = e.msg;
-  } catch (OutOfFuel&) {
-    why = "out of fuel";
   }
-  st.steps += steps;
   st.fallbacks++;
   // The reference kernel is next: do not hold much memory while it works.
   if ((u64)tier[0].used() + tier[1].used() > 4 * (u64)closed_limit) reset_session();
