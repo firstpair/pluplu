@@ -3085,6 +3085,7 @@ struct Reader {
     rows_there = last("\"ie\":", 5, size / 60, G.node_cap);
     names_there = last("{\"in\":", 6, 0, G.name_cap);
     tables.add((void*)g_copies.slot, g_copies.bytes);
+    tables.add((void*)g_lists.slot, (size_t)(g_lists.mask + 1) * 8);
     rows.add((void*)G.nodes.p, (size_t)rows_there * sizeof(Row));
     if (!names_there) return;
     make_name_index(names_there);
