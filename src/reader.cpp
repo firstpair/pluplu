@@ -225,7 +225,47 @@ struct ListTable {
 ListTable g_lists;    // the levels of constants
 ListTable g_params;   // the parameters of declarations: names, which may get other ids in the end
 
+#ifdef PLU_DEBUG
+// For tests: PLU_STALL=N,US,LATE. When a thread has entered N more rows as first
+// copies, it sleeps for US microseconds before the last one's word is complete.
+// One at a time does, so that the others go on. And who reads a chunk with an
+// even number begins LATE microseconds later, so that others are often ahead.
+std::atomic<u32> g_stalls{0};
+struct Stalls {
+  u32 every = 0, us = 0, late = 0;
+  Stalls() {
+    const char* const how = getenv("PLU_STALL");
+    if (how) sscanf(how, "%u,%u,%u", &every, &us, &late);
+  }
+};
+const Stalls g_stall;
+void stall() {
+  static std::atomic_flag asleep = ATOMIC_FLAG_INIT;
+  static thread_local u32 n = 0;
+  if (!g_stall.every || ++n < g_stall.every || asleep.test_and_set()) return;
+  n = 0;
+  g_stalls.fetch_add(1);
+  usleep(g_stall.us);
+  asleep.clear();
+}
+void stall_chunk(u64 ci) {
+  if (g_stall.late && ci % 2 == 0) usleep(g_stall.late);
+}
+#else
+FORCE_INLINE void stall() {}
+FORCE_INLINE void stall_chunk(u64) {}
+#endif
+
 FORCE_INLINE u32 row_word(u32 id) { return __atomic_load_n(&G.nodes[id].w, __ATOMIC_ACQUIRE); }
+
+// May row q be what row `id` is a copy of? A row can be found from the moment
+// when it is in a link or in the table, and that is before its own word is
+// complete. That is no matter as long as nothing is checked before the whole
+// file is read. But if records are checked meanwhile, then only a row that
+// stands before may be. So all that a record is made of, first copies too, is
+// complete and stays as it is once the chunks up to its own are finished.
+u32 g_any_order = ~0u;   // 0 if records are checked meanwhile
+FORCE_INLINE bool may_be_first(u32 q, u32 id) { return q < (id | g_any_order); }
 
 // The class of a part whose word is w. All variables are one class. There are
 // no branches: which it is cannot be foretold.
@@ -303,7 +343,7 @@ template <u32 TAG> NOINLINE u32 copy_in_table(u32 id, u32 hang, const Parts& p) 
       0xC2B2AE3D27D4EB4Full;
   h ^= h >> 32;
   const u64 near = hang == VARIABLE ? h >> 24 : (u64)hang >> 2;
-  const u32 r = g_copies.find_or_put(h, near, id, [&](u32 q) { return same_row<TAG>(q, p); });
+  const u32 r = g_copies.find_or_put(h, near, id, [&](u32 q) { return may_be_first(q, id) && same_row<TAG>(q, p); });
   return r == NONE ? id : r;
 }
 
@@ -314,37 +354,48 @@ template <u32 TAG> FORCE_INLINE u32 copy_of(u32 id, u32 hang, const Parts& p) {
     u32* link = &G.nodes[hang].rep;
     u32 q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
     if (!q && __atomic_compare_exchange_n(link, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-    if (q == id + 1 || same_row<TAG>(q - 1, p)) return q - 1;
+    if (q == id + 1 || (may_be_first(q - 1, id) && same_row<TAG>(q - 1, p))) return q - 1;
     if (node_tag(get_field(G.nodes[hang].w)) == T_APP) {
       // An application has room for a second link.
       link = &G.nodes[hang].c;
       q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
       if (!q && __atomic_compare_exchange_n(link, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-      if (q == id + 1 || same_row<TAG>(q - 1, p)) return q - 1;
+      if (q == id + 1 || (may_be_first(q - 1, id) && same_row<TAG>(q - 1, p))) return q - 1;
     }
   }
   return copy_in_table<TAG>(id, hang, p);
 }
 FORCE_INLINE u32 newest(u32 a, u32 b) { return (i32)a > (i32)b ? a : b; }   // VARIABLE is older than all
 
+// Write what is found out about a row, where there was `was`. The rows that wait
+// for another chunk may be finished by several threads at once. They find the
+// same, but only the first may write it (LATE): a record with this row may be
+// checked as soon as one of them is done, and a kernel reads it then.
+template <bool LATE> FORCE_INLINE void set_field(u32& dst, u32 was, u32 v) {
+  if (LATE) __atomic_compare_exchange_n(&dst, &was, v, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  else __atomic_store_n(&dst, v, __ATOMIC_RELEASE);
+}
+
 // Finish the row, whose own fields are written: w is the word without its
 // attributes. False if a part is not ready.
-FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
+template <bool LATE> FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
   const Rows nodes = G.nodes;
   Row& n = nodes[id];
   const u32 tag = w & 15u;
   const u32 MASK = ~0u << SUP_SHIFT;
   u32 hi = 0;
   auto done = [&](u32 word) {
-    if (UNLIKELY(hi != 0)) put_field(n.hi, hi);
-    __atomic_store_n(&n.w, w | word | F_READY, __ATOMIC_RELEASE);
+    if (UNLIKELY(hi != 0)) set_field<LATE>(n.hi, 0, hi);
+    set_field<LATE>(n.w, w, w | word | F_READY);
     return true;
   };
   // r: the first copy.
   auto done_as = [&](u32 word, u32 r) {
     if (r != id) {
-      put_field(n.rep, r);
+      set_field<LATE>(n.rep, 0, r);
       word |= F_COPY;
+    } else {
+      stall();
     }
     return done(word);
   };
@@ -441,7 +492,9 @@ FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
     default: return done(0);   // literals
   }
 }
-NOINLINE bool finish_other(u32 id, u32 w, u32 a, u32 b, u32 c) { return finish_row(id, w, a, b, c); }
+template <bool LATE> NOINLINE bool finish_other(u32 id, u32 w, u32 a, u32 b, u32 c) {
+  return finish_row<LATE>(id, w, a, b, c);
+}
 
 // Four rows of five are applications, most of the others have a binder, and
 // nearly all of both read none of the variables that Row::hi is for. For these
@@ -492,49 +545,52 @@ template <u32 TAG> FORCE_INLINE u32 copy_in(const Rows nodes, u32 id, u32 ca, u3
     Row& h = nodes[hang];
     u32 q = __atomic_load_n(&h.rep, __ATOMIC_ACQUIRE);
     if (!q && __atomic_compare_exchange_n(&h.rep, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-    if (q == id + 1 || same_in<TAG>(nodes, q - 1, ca, cb, x, y)) return q - 1;
+    if (q == id + 1 || (may_be_first(q - 1, id) && same_in<TAG>(nodes, q - 1, ca, cb, x, y))) return q - 1;
     if (node_tag(get_field(h.w)) == T_APP) {
       // An application has room for a second link.
       q = __atomic_load_n(&h.c, __ATOMIC_ACQUIRE);
       if (!q && __atomic_compare_exchange_n(&h.c, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-      if (q == id + 1 || same_in<TAG>(nodes, q - 1, ca, cb, x, y)) return q - 1;
+      if (q == id + 1 || (may_be_first(q - 1, id) && same_in<TAG>(nodes, q - 1, ca, cb, x, y))) return q - 1;
     }
   }
   return in_table<TAG>(id, hang, ca, cb, x, y);
 }
 // Finish row n, which is `id`, of this kind and has the parts a and b, whose
 // words are v and w.
-template <u32 TAG> FORCE_INLINE void finish_in(const Rows nodes, Row& n, u32 id, u32 a, u32 b, u32 v, u32 w) {
+template <u32 TAG, bool LATE> FORCE_INLINE void finish_in(const Rows nodes, Row& n, u32 id, u32 a, u32 b, u32 v, u32 w) {
   const u32 x = v >> SUP_SHIFT, y = w >> SUP_SHIFT, reads = TAG == T_APP ? x | y : x | y >> 1;
   u32 word = ((v | w) & F_LPARAM) | reads << SUP_SHIFT | TAG | F_READY;
   if (reads) {
     const u32 r = copy_in<TAG>(nodes, id, class_in(nodes, a, v), class_in(nodes, b, w), x, y);
     if (r != id) {
-      put_field(n.rep, r);
+      set_field<LATE>(n.rep, 0, r);
       word |= F_COPY;
+    } else {
+      stall();
     }
   }
-  __atomic_store_n(&n.w, word, __ATOMIC_RELEASE);
+  set_field<LATE>(n.w, TAG, word);
 }
 // Finish any row. False if a part is not ready.
-FORCE_INLINE bool finish(const Rows nodes, u32 id) {
+template <bool LATE> FORCE_INLINE bool finish(const Rows nodes, u32 id) {
   static_assert(T_LAM == T_APP + 1 && T_PI == T_APP + 2);
   Row& n = nodes[id];
-  const u32 kind = get_field(n.w), a = n.a, b = n.b;
+  const u32 kind = LATE ? word_in(nodes, id) : get_field(n.w), a = n.a, b = n.b;
+  if (LATE && (kind & F_READY)) return true;   // another thread has been here for a row that is made of this one
   if (LIKELY(kind - T_APP <= T_PI - T_APP)) {
     const u32 v = word_in(nodes, a), w = word_in(nodes, b);
     if (UNLIKELY(!(v & w & F_READY))) return false;
     if (LIKELY((i32)(v | w) >= 0)) {
-      if (LIKELY(kind == T_APP)) finish_in<T_APP>(nodes, n, id, a, b, v, w);
-      else if (kind == T_LAM) finish_in<T_LAM>(nodes, n, id, a, b, v, w);
-      else finish_in<T_PI>(nodes, n, id, a, b, v, w);
+      if (LIKELY(kind == T_APP)) finish_in<T_APP, LATE>(nodes, n, id, a, b, v, w);
+      else if (kind == T_LAM) finish_in<T_LAM, LATE>(nodes, n, id, a, b, v, w);
+      else finish_in<T_PI, LATE>(nodes, n, id, a, b, v, w);
       return true;
     }
   }
-  return finish_other(id, kind, a, b, get_field(n.c));
+  return finish_other<LATE>(id, kind, a, b, get_field(n.c));
 }
-// The same for a list of rows, the oldest first. What is not ready even then is
-// left to `rest`.
+// The same for a list of rows that had to wait, the oldest first. What is not
+// ready even then is left to `rest`.
 template <class F> void finish_list(const u32* list, u32 n, F&& rest) {
   const Rows nodes = G.nodes;
   for (u32 i = 0; i < n; i++) {
@@ -544,9 +600,7 @@ template <class F> void finish_list(const u32* list, u32 n, F&& rest) {
       __builtin_prefetch(&nodes[r.a]);
       __builtin_prefetch(&nodes[r.b]);
     }
-    const u32 id = list[i];
-    // Another thread may have been here for a row that is made of this one.
-    if (!(word_in(nodes, id) & F_READY) && UNLIKELY(!finish(nodes, id))) rest(id);
+    if (UNLIKELY(!finish<true>(nodes, list[i]))) rest(list[i]);
   }
 }
 
@@ -575,11 +629,21 @@ std::atomic<bool> g_name_index_bad{false};
 #define PLU_NAME_TRIES 16384   // no file that Lean writes needs as many
 #endif
 
+// How many names, levels and expressions the chunks define that are fitted
+// together. Records that are checked while the file is read are made of these,
+// and nobody writes to them any more. Only in a broken file does a later chunk
+// use such a number again. Its thread first says from which number on it will
+// write, and then looks here. Whoever fits another chunk first says so here, and
+// then looks what others have said. So one of them notices, before the one
+// writes or the other goes on.
+std::atomic<u32> g_fitted[3];
+
 struct Chunk {
   bool known[3] = {false, false, false};   // 0 names, 1 levels, 2 expressions
   u32 first[3] = {0, 0, 0};
   u32 next[3] = {0, 0, 0};    // ids below this are defined, once known
   u32 pend[3] = {0, 0, 0};    // 1 + largest id referenced before the chunk defined any
+  std::atomic<u32> from[3] = {0, 0, 0};   // 1 + first, before anything is written there
   Vec<Decl> decls;
   Vec<Task> tasks;
   Vec<u64> lets;              // (expression id << 32) | binder name, for each let
@@ -693,6 +757,8 @@ struct Worker {
   NOINLINE void define_slow(int kind, u64 id) {
     if (ck->known[kind]) bad();
     if (id >= cap(kind) || ck->pend[kind] > id) bad();
+    ck->from[kind].store((u32)id + 1);
+    if (id < g_fitted[kind].load()) bad();
     ck->known[kind] = true;
     ck->first[kind] = (u32)id;
     ck->next[kind] = (u32)id + 1;
@@ -755,7 +821,7 @@ struct Worker {
     const u32 end = ck->next[2];
     const Rows nodes = G.nodes;
     for (u32 id = unfinished; id < end; id++) {
-      if (UNLIKELY(!finish(nodes, id))) ck->late.push(id);
+      if (UNLIKELY(!finish<false>(nodes, id))) ck->late.push(id);
     }
     unfinished = end;
   }
@@ -2641,13 +2707,16 @@ template <class F> void run_parallel(int threads, F&& f) {
 
 }  // namespace
 
+// While the file is read, only the names of chunks that are fitted count.
+static bool name_stands(u32 id) { return g_any_order || id < g_fitted[0].load(std::memory_order_acquire); }
+
 u32 find_name_str(u32 pre, const u8* s, size_t len) {
   if (!G.name_index) return NONE;
   const u64 h = name_key_hash(pre, NK_STR, s, len, 0);
   for (u32 i = (u32)h;; i++) {
     const u64 x = __atomic_load_n(&G.name_index[i & G.name_index_mask], __ATOMIC_ACQUIRE);
     if (!x) return NONE;
-    if (x >> 32 != h >> 32) continue;
+    if (x >> 32 != h >> 32 || !name_stands((u32)x - 1)) continue;
     const NameEnt& en = G.names[(u32)x - 1];
     if (en.pre == pre && en.len_kind == ((u32)len | (NK_STR << 30)) && memcmp(en.str, s, len) == 0) return (u32)x - 1;
   }
@@ -2659,7 +2728,7 @@ u32 find_name_num(u32 pre, u64 v) {
   for (u32 i = (u32)h;; i++) {
     const u64 x = __atomic_load_n(&G.name_index[i & G.name_index_mask], __ATOMIC_ACQUIRE);
     if (!x) return NONE;
-    if (x >> 32 != h >> 32) continue;
+    if (x >> 32 != h >> 32 || !name_stands((u32)x - 1)) continue;
     const NameEnt& en = G.names[(u32)x - 1];
     if (en.pre == pre && en.len_kind == (NK_NUM << 30) && en.num == v) return (u32)x - 1;
   }
@@ -2743,7 +2812,7 @@ char* name_to_string(u32 id) {
 namespace {
 
 // Settle one row, its parts first. Several threads may settle the same row at
-// once: they all store the same word.
+// once: see set_field.
 void settle_row(u32 root, Vec<u32>& stack) {
   stack.clear();
   stack.push(root);
@@ -2751,7 +2820,7 @@ void settle_row(u32 root, Vec<u32>& stack) {
     u32 id = stack.back();
     const Row& n = G.nodes[id];
     u32 w = row_word(id);
-    if ((w & F_READY) || finish_other(id, w, n.a, n.b, get_field(n.c))) {
+    if ((w & F_READY) || finish_other<true>(id, w, n.a, n.b, get_field(n.c))) {
       stack.n--;
       continue;
     }
@@ -2986,6 +3055,7 @@ struct Reader {
   u32 run[3] = {1, 1, 0};             // ids defined by the chunks fitted
   const char* misfit = nullptr;
   std::atomic<u64> nlate{0};
+  std::atomic<u64> begun{0};          // 1 + the last chunk that a thread is at, if records are checked meanwhile
 
   void fit() {
     while (nfit.load() < nchunks && parsed[nfit.load()].load()) {
@@ -2999,6 +3069,13 @@ struct Reader {
             run[k] = ck.next[k];
           } else if (ck.pend[k] > run[k]) {
             misfit = "reference to a later row";
+          }
+        }
+        for (int k = 0; k < 3; k++) g_fitted[k].store(run[k]);
+        for (u64 i = nfit.load() + 1; i < begun.load(); i++) {
+          for (int k = 0; k < 3; k++) {
+            const u32 from = chunks[i].from[k].load();
+            if (from && from <= run[k]) misfit = "ids out of order";
           }
         }
         if (misfit) break;
@@ -3159,6 +3236,7 @@ struct Reader {
     if (!m || !names_there) return;
     meanwhile = m;
     in_table = true;
+    g_any_order = 0;
     G.nnames = G.name_cap;
     G.nlevels = G.level_cap;
     G.nnodes = (u32)rows_there;
@@ -3224,6 +3302,7 @@ struct Reader {
         while ((u64)rows.next.load(std::memory_order_relaxed) * Pieces::STEP <
                    (ci + 8) * (rows_there / nchunks + 1) * sizeof(Row) &&
                rows.make_one()) {}
+        for (u64 n = begun.load(); n <= ci && !begun.compare_exchange_weak(n, ci + 1);) {}
         parse_chunk(w, ci, &feed.slot(ci));
         feed.give_back(ci);
       } else if (nplaced.load() == nchunks) {
@@ -3250,6 +3329,7 @@ struct Reader {
 
   // The lines that start in the chunk. `held`: where its text is, if it is there already.
   void parse_chunk(Worker& w, u64 ci, const Feed::Slot* held) {
+    stall_chunk(ci);
     Chunk& ck = chunks[ci];
     struct Done {   // however the chunk is left
       Reader& r;
@@ -3458,6 +3538,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
     Vec<u32> stack;
     R.settle(stack);
   });
+  g_any_order = ~0u;
   const u64 nlate = R.nlate.load();
   for (u32 i = 0; i < G.nlevels; i++) G.level_flags[i] &= LV_PARAM;
   Spare spare((u8*)g_copies.slot, g_copies.bytes);
@@ -3653,6 +3734,9 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
     if (R.cold)
       fprintf(stderr, "read from the disk%s by %u threads into %u places; the others had nothing to do for %.3fs, all together\n",
               R.feed.direct >= 0 ? " past the system's memory" : "", R.feed.nthreads, R.feed.nslots, R.feed.waited);
+#ifdef PLU_DEBUG
+    if (const u32 n = g_stalls.load()) fprintf(stderr, "held up %u times\n", n);
+#endif
   }
   return 0;
 }
