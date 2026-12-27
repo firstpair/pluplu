@@ -801,7 +801,7 @@ struct Worker {
         if (!own) own = keep_list(us, n);
         if (s.compare_exchange_strong(p, own, std::memory_order_acq_rel)) return own;
       }
-      if (p[0] == n && memcmp(p + 1, us, n * 4) == 0) return p;
+      if (p[0] == n && (!n || memcmp(p + 1, us, n * 4) == 0)) return p;
     }
     return own ? own : keep_list(us, n);
   }
