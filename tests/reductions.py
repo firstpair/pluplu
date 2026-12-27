@@ -190,6 +190,51 @@ def export(case, wrong):
             for _ in range(6 if wrong else 7):
                 rhs = call("Nat.succ", rhs)
             rhs = binder(nat, rhs)
+    elif case.startswith("repeated "):
+        # Reuse the exact same row for every step.
+        def bind(value, rest, ty=nat):
+            return expr(letE=dict(name=0, type=ty, value=value, body=rest, nondep=False))
+
+        x, y = expr(bvar=0), expr(bvar=1)
+        times = 5
+        step = call("Nat.add", x, lit(1))
+        start = 2
+        if case == "repeated proof":
+            # The first four inputs meet this bound even in the bad
+            # case. Checking only the first one would miss the error.
+            bound = lit(start + times - 1 - int(wrong))
+            boolean, true = call("Bool"), call("Bool.true")
+            proof = call("Eq", boolean, call("Nat.ble", x, bound), true, us=[one])
+            step = apply(binder(proof, call("Nat.add", y, lit(1))),
+                         call("Eq.refl", boolean, true, us=[one]))
+        elif case == "repeated outer":
+            step = call("Nat.add", y, x)
+        elif case == "repeated def":
+            step = call("Nat.add", x, x)
+        # Keep both the first intermediate result and the last one.
+        body = call("Nat.add", x, expr(bvar=times - 1))
+        if case == "repeated annotation":
+            # An unused last binding with the same body but a different
+            # annotation still has to be checked.
+            body = bind(step, lit(0), call("Bool") if wrong else nat)
+        for _ in range(times):
+            body = bind(step, body)
+        lhs = bind(lit(start), body)
+        if case == "repeated outer":
+            lhs = bind(lit(1), lhs)
+            expected = 3 + 21
+        elif case == "repeated def":
+            key = name("doubleChain")
+            rows.append({"def": dict(name=key, type=nat, value=lhs, all=[key],
+                                     levelParams=[], safety="safe", hints="abbrev")})
+            lhs = call("doubleChain")
+            expected = 4 + 64
+        elif case == "repeated annotation":
+            expected = 0
+        else:
+            expected = start + 1 + start + times
+        bad_step = case in ("repeated proof", "repeated annotation")
+        rhs = lit(expected + int(wrong and not bad_step))
     elif case.startswith("lets"):
         # The outermost value is just outside a block of 64 bindings.
         # In the last expression it is read under another binder as well.
@@ -225,6 +270,27 @@ def export(case, wrong):
             lhs = apply(fn, lit(3), lit(7))
         expected = {"wrap read": 19, "wrap swap": 18}.get(case, 3)
         rhs = lit((3 if expected != 3 else 19) if wrong else expected)
+    elif case.startswith("unfold "):
+        # Supply fewer, exactly as many, or more arguments than the
+        # definition has leading lambdas. Argument order matters here.
+        fn = binder(nat, nat, "forallE")
+        y, x = expr(bvar=0), expr(bvar=1)
+        key = name("combine")
+        if case == "unfold extra":
+            ty = binder(fn, fn, "forallE")
+            body = binder(fn, y)
+        else:
+            ty = binder(nat, fn, "forallE")
+            body = binder(nat, binder(nat, call("Nat.add", call("Nat.mul", x, lit(10)), y)))
+        rows.append({"def": dict(name=key, type=ty, value=body, all=[key],
+                                 levelParams=[], safety="safe", hints="abbrev")})
+        if case == "unfold partial":
+            lhs = call("combine", lit(5))
+            rhs = binder(nat, call("Nat.add", lit(51 if wrong else 50), y))
+            result_type = fn
+        else:
+            lhs = call("combine", call("Nat.add", lit(50)) if case == "unfold extra" else lit(5), lit(7))
+            rhs = lit(75 if wrong else 57)
     elif case.startswith("iterate"):
         x, f = expr(bvar=0), expr(bvar=1)
         fn = binder(nat, nat, "forallE")
@@ -339,6 +405,8 @@ def main():
                      "rec prefixes", "rec fields", "rec function", "rec local",
                      "omit rec prefixes", "omit rec fields",
                      "lets nested", "lets shared",
+                     "repeated add", "repeated proof", "repeated outer", "repeated def", "repeated annotation",
+                     "unfold partial", "unfold all", "unfold extra",
                      "wrap ignore", "wrap read", "wrap swap", "wrap partial",
                      "size nested", "size outside", "size extending", "size opaque",
                      "concat empty", "concat nonempty", "concat opaque",
@@ -357,6 +425,8 @@ def main():
                         admitted = case in ("elem hit", "elem miss", "elem tail")
                         if (" listElem" in p.stderr) != admitted:
                             raise SystemExit(f"{case} admission mismatch\n{p.stderr}")
+                    if case.startswith("repeated ") and not wrong and "-v" in cmd and " 0 given up" not in p.stderr:
+                        raise SystemExit(f"{case} unexpected fallback\n{p.stderr}")
                     if case.startswith("size") and "-v" in cmd and " listSet" not in p.stderr:
                         raise SystemExit(f"{case} set equations failed\n{p.stderr}")
                 print("ok", case, wrong, flush=True)

@@ -303,7 +303,8 @@ struct RK {
   E to_cnstr_when_structure(const Decl* induct, const Decl* rec, E e, bool cheap_rec, bool cheap_proj);
   const Decl* is_delta(E e);
   bool unfold_definition_core(E e, E* out);
-  bool unfold_definition(E e, E* out);
+  E beta(E f, u32 base, bool cheap);
+  bool unfold_definition(E e, E* out, bool cheap = false);
   E nat_translation(E fn, E arg);
   bool reduce_list(E e, E* out);
   bool reduce_length(E e, E* out);

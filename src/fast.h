@@ -702,6 +702,8 @@ struct FK {
   V check_type(u32 row, const V* top, u64 cx, vec::Kept& wait, V* sort = nullptr);
   V check_dom(u32 row, const V* top, u64 cx, V D);
   void check_let(u32 row, const V* top, u64 cx);
+  bool simple_step(u32 row);
+  template <bool CHK> V* enter_lets(u32& row, const V* top, u64& cx);
   V ensure_sort(V t);
   V ensure_pi(V t);
   bool is_prop(V type);                    // the type is a proposition

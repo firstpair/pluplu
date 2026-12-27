@@ -655,9 +655,32 @@ void FK::check_let(u32 row, const V* top, u64 cx) {
   if (A != D && !def_eq(A, D)) fast_fail("let value type mismatch");
 }
 
-template <bool CHK> V FK::type_let(u32 row, const V* top, u64 cx) {
+// A check with a fresh variable could get stuck on a call that needs
+// a particular value. Try only nondependent calls whose open arguments
+// are the previous value itself.
+bool FK::simple_step(u32 row) {
+  if (row_tag(row) != T_APP || node_sup(G.nodes[row].w) != 1) return false;
+  u32 k = 0;
+  do {
+    const Row& a = G.nodes[row];
+    if (!closed_row(a.b) && row_tag(a.b) != T_BVAR) return false;
+    row = a.a;
+    k++;
+  } while (row_tag(row) == T_APP);
+  if (row_tag(row) != T_CONST) return false;
+  const Decl* d = find(G.nodes[row].a);
+  if (!d) return false;
+  u32 ty = d->type;
+  for (u32 i = 0; i < k; ++i) {
+    if (row_tag(ty) != T_PI) return false;
+    ty = G.nodes[ty].b;
+    if (!closed_row(ty)) return false;
+  }
+  return true;
+}
+
+template <bool CHK> V* FK::enter_lets(u32& row, const V* top, u64& cx) {
   vec::Kept wait;
-  V* const save = fsp;
   u32 depth = 0;
   for (u32 r = row; row_tag(r) == T_LET; r = G.nodes[r].c) depth++;
   V* t = grow_frame(top, cx, depth);
@@ -668,7 +691,35 @@ template <bool CHK> V FK::type_let(u32 row, const V* top, u64 cx) {
     *--t = x;
     cx += CELL;
     row = n.c;
+    if (!CHK || depth < 4 || row_tag(row) != T_LET) continue;
+    auto same = [&](u32 r) {
+      const Row& b = G.nodes[r];
+      return (b.w & 15u) == T_LET && b.a == n.a && b.b == n.b;
+    };
+    if (!same(row) || !same(G.nodes[row].c) || !closed_row(n.a) || !simple_step(n.b)) continue;
+    // The previous let gave us a value of the closed type T. Check
+    // the repeated body at a fresh z : T. Since only z occurs free,
+    // substitution gives a derivation at every step.
+    const u32 before = open_ty.n;
+    V arg[1 + SPARE] = {open_local(eval(n.a, t, cx, wait))};
+    check_let(row, arg, CELL | (u32)cx);
+    close_locals(before);
+    do {
+      // Keep each value for the rest of the term, including uses of
+      // intermediate results. Avoid filling the cache with each step.
+      row = G.nodes[row].c;
+      const V z = reads0(row) ? eval_miss(n.b, t, cx) : PH;
+      *--t = z;
+      cx += CELL;
+    } while (same(row));
   } while (row_tag(row) == T_LET);
+  return t;
+}
+
+template <bool CHK> V FK::type_let(u32 row, const V* top, u64 cx) {
+  vec::Kept wait;
+  V* const save = fsp;
+  V* t = enter_lets<CHK>(row, top, cx);
   const V r = type_row<CHK>(row, t, cx, wait);
   fsp = save;
   return r;
@@ -682,17 +733,7 @@ void FK::check_row(u32 row, const V* top, u64 cx, V type) {
   }
   if (t == T_LET) {
     V* const save = fsp;
-    u32 depth = 0;
-    for (u32 r = row; row_tag(r) == T_LET; r = G.nodes[r].c) depth++;
-    V* f = grow_frame(top, cx, depth);
-    do {
-      const Row& n = G.nodes[row];
-      check_let(row, f, cx);
-      const V x = reads0(n.c) ? eval(n.b, f, cx) : PH;
-      *--f = x;
-      cx += CELL;
-      row = n.c;
-    } while (row_tag(row) == T_LET);
+    V* f = enter_lets<true>(row, top, cx);
     check_row(row, f, cx, type);
     fsp = save;
     return;

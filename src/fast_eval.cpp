@@ -872,9 +872,18 @@ V FK::eval_let(u32 row, const V* top, u64 cx) {
   for (u32 r = row; node_tag(G.nodes[r].w) == T_LET; r = G.nodes[r].c) depth++;
   V* const save = fsp;
   V* t = grow_frame(top, cx, depth);
+  u32 previous = NONE;
   do {
     const Row& n = G.nodes[row];
-    const V x = reads0(n.c) ? eval(n.b, t, cx, wait) : PH;
+    V x = PH;
+    if (reads0(n.c)) {
+      // A repeated application on the preceding value usually gets a
+      // different argument at every step. Keep the value in the frame.
+      if (n.b == previous && node_sup(G.nodes[n.b].w) == 1 && node_tag(G.nodes[n.b].w) == T_APP)
+        x = eval_miss(n.b, t, cx);
+      else x = eval(n.b, t, cx, wait);
+    }
+    previous = n.b;
     *--t = x;
     cx += CELL;
     row = n.c;
