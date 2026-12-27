@@ -534,7 +534,14 @@ bool RK::inductive_reduce_rec(E e, bool cheap_rec, bool cheap_proj, E* out) {
   E rec_fn = S.get_app_fn(e);
   if (S.tag(rec_fn) != T_CONST) return false;
   const Decl* rec = find(S.const_name(rec_fn));
-  if (!rec || rec->kind != DK_REC) return false;
+  if (!rec) {
+    // A later declaration can reach the missing recursor by unfolding a
+    // definition. Treating its application as stuck can make a valid
+    // projection look ill typed before we check the definition itself.
+    check_missing_recursor(S.const_name(rec_fn));
+    return false;
+  }
+  if (rec->kind != DK_REC) return false;
   const u32* rules = rec->ext + 1 + rec->ext[0];
   u32 nrules = rules[0];
   if (nrules == 0) return false;
