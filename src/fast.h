@@ -45,12 +45,12 @@ enum : u32 {
   V_NONE = 0,
   V_PH,       // the placeholder: stands for a variable that nothing reads
   V_SORT,     // a = level
-  V_CONST,    // a = name, b = level list
+  V_CONST,    // a = name, b = level list, then what const_info says
   V_APP,      // a = head (never an application), then the arguments, last first
+  V_PROJ,     // a = structure name, b = structure; the field is above VSUB_SHIFT
   V_LAM,      // a = the row of the function, then the values that it reads
   V_PI,       // the same for a function type
   V_PILAM,    // a = the row of a function: the type of that function
-  V_PROJ,     // a = structure name, b = structure; the field is above VSUB_SHIFT
   V_NAT,      // (a, b) = value below 2^64; VF_BIG: a = index of a big number
   V_STR,      // a = index of the literal
   V_BYTES,    // a = index of the literal
@@ -58,6 +58,13 @@ enum : u32 {
   V_RUN,      // a = a row, then the values that it reads: holds what is known of that row there
 };
 static const u32 VF_BIG = 1u << 4;
+// What a term with this head may do. An application has the flags of its head,
+// so that one word tells what need not be tried.
+static const u32 VF_CORE = 1u << 4;     // whnf_core may reduce it: a function, a projection, a recursor
+static const u32 VF_DELTA = 1u << 5;    // it unfolds
+static const u32 VF_NAT = 1u << 6;      // a function on numbers with a native version
+static const u32 VF_FORMER = 1u << 7;   // an inductive type: equal just if the arguments are
+static const u32 VF_HEAD = VF_CORE | VF_DELTA | VF_NAT | VF_FORMER;
 // Above the flags: how many arguments, which field, which universe substitution.
 static const u32 VSUB_SHIFT = 8;
 static const u32 VSUB_MAX = 0xFFFFFFu;
@@ -66,13 +73,17 @@ static const u32 ID_BITS = 27;
 static const u32 ID_MASK = (1u << ID_BITS) - 1;
 static const V OPEN = 1u << (ID_BITS - 1);   // the bit of the ids of values that mention a local
 static const V PH = 4;                       // the placeholder's id
-static const u32 TY_CHECKED = 1u << 31;
+// With a value's type goes what else is known about it: that the term it is
+// has been checked; whether it is a proof; whether, being a type, it is a
+// proposition.
+static const u32 TY_CHECKED = 1u << 31, TY_PROOF = 1u << 30, TY_DATA = 1u << 29, TY_PROP = 1u << 28,
+                 TY_TYPE = 1u << 27;
 
 // A value's record: a head of 24 bytes, then what the value is made of.
 // 0 is "not known" for all that is remembered.
 struct Val {
   u32 w;        // tag, flags, and above VSUB_SHIFT what the tag says
-  u32 ty;       // its type; TY_CHECKED: and the term that it is has been checked
+  u32 ty;       // its type, and the marks TY_..
   union {
     u32 core;   // weak head normal form without unfolding
     u32 dom;    // V_LAM, V_PI, V_PILAM: the type of the bound variable
@@ -87,12 +98,25 @@ struct Val {
     u32 cod;    // V_LAM, V_PI, V_PILAM: what inst gives, if it is the same for every argument
   };
   union {
-    u32 unf;    // 1: does not unfold; else what it unfolds to
+    u32 unf;    // what it unfolds to
     u32 done;   // V_PILAM: 1: the function has been checked
   };
   u32 a, b;     // the first two words of what it is made of
 };
 static_assert(sizeof(Val) == 32, "a record's head and first word");
+
+// What a constant's declaration tells about its applications (fast_info.cpp).
+static const u32 CI_ARGS = 48;                        // bit i below: argument i need not be the same in two
+static const u64 CI_SKIP = (1ull << CI_ARGS) - 1;     // applications for them to be equal, given that there
+static const u32 CI_ARITY_SHIFT = 48;                 // are as many as the seven bits from here say
+static const u64 CI_PROOF = 1ull << 56;               // applications are proofs
+static const u64 CI_DATA = 1ull << 57;                // applications are no proofs
+static const u64 CI_PROP = 1ull << 58;                // applications that are types are propositions
+static const u64 CI_TYPE = 1ull << 59;                // applications that are types are no propositions
+static const u64 CI_KNOWN = 1ull << 63;
+u64 const_info(const Decl* d);
+// The same of a type as the file wrote it: 1 if it is a proposition, 0 if not, 2 if that does not show.
+int row_is_prop(u32 row);
 
 // Thrown when the fast kernel gives a declaration up.
 struct Fallback {
@@ -257,6 +281,7 @@ struct FK {
   FORCE_INLINE const V* rest(V v) const { return (const V*)(mem + (size_t)v * 8 + 28); }
   FORCE_INLINE V arg(V v, u32 i) const { return rest(v)[(at(v).w >> VSUB_SHIFT) - 1 - i]; }
   FORCE_INLINE const u32* lvls(V c) const { return LP.d + at(c).b; }   // [n, l1..ln]
+  FORCE_INLINE u64 info(V c) const { return load64(rest(c) + 1); }     // of a constant
   FORCE_INLINE const Decl* decl_of(V c) const {
     u32 di = at(c).decl;
     return di ? &G.decls[di - 1] : nullptr;
@@ -288,11 +313,19 @@ struct FK {
     V as[2] = {b, a};
     return mk_app(h, as, 2);
   }
+  // The first word of a closure: t is V_LAM with VF_CORE, V_PI, V_PILAM or V_RUN.
+  FORCE_INLINE static u32 closure_word(u32 t, u32 row, u64 cx) {
+    return t | ((G.nodes[row].w & F_LPARAM) ? (u32)cx << VSUB_SHIFT : 0);
+  }
   V mk_closure(u32 t, u32 row, const V* top, u64 cx);
+  V mk_lam(u32 row, const V* top, u64 cx) { return mk_closure(V_LAM | VF_CORE, row, top, cx); }
   V mk_proj(u32 sname, u32 idx, V s) {
     if (UNLIKELY(idx > VSUB_MAX)) fast_fail("projection index too large");
-    return intern1(V_PROJ | (idx << VSUB_SHIFT), sname, s, s);
+    return intern1(V_PROJ | VF_CORE | (idx << VSUB_SHIFT), sname, s, s);
   }
+  // Native functions; a constant that is one has it above VSUB_SHIFT.
+  enum Op : u32 { OP_NONE = 0, OP_ADD, OP_SUB, OP_MUL, OP_POW, OP_GCD, OP_MOD, OP_DIV, OP_BEQ, OP_BLE,
+                  OP_LAND, OP_LOR, OP_XOR, OP_SHL, OP_SHR, OP_SUCC, OP_SIZE, OP_GET };
   u32 field(V v) const { return at(v).w >> VSUB_SHIFT; }
   V mk_local(u32 k, V ty) { return intern1(V_LOCAL, k, ty, OPEN); }
   V mk_nat(u64 v) { return intern1(V_NAT, (u32)v, (u32)(v >> 32), 0); }
@@ -332,8 +365,11 @@ struct FK {
   // may not show it, if there are 23 binders or more in it.
   FORCE_INLINE static bool closed_row(u32 row) { return G.nodes[row].w < (1u << SUP_SHIFT); }
   FORCE_INLINE u64 reads(u32 row) {
-    u32 m = node_sup(G.nodes[row].w);
-    return LIKELY(!(m & SUP_OVF)) ? m : wide_reads(row)->m;
+    const Node& n = G.nodes[row];
+    const u32 m = node_sup(n.w);
+    if (LIKELY(!(m & SUP_OVF))) return m;
+    if ((n.w & 15u) == T_APP && !(n.c & SUP_MORE)) return (m & (SUP_OVF - 1)) | (u64)n.c << SUP_BITS;
+    return wide_reads(row)->m;
   }
   // For the type, value or rule of a declaration, which the file does not
   // promise to be closed.
@@ -379,6 +415,9 @@ struct FK {
     need_closed(row);
     return eval(row, nullptr, sub);
   }
+  // Is v the value of the row? Finds out without making it.
+  bool is_value_of(V v, u32 row, const V* top, u64 cx);
+  bool is_closure_of(V v, u32 t, u32 row, const V* top, u64 cx);
   // Pass n arguments, last first, to the functions that a declaration's row is,
   // one inside the other, for as many as there are; *used says how many.
   V eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used);
@@ -415,11 +454,22 @@ struct FK {
   // The guess in progress has used up its budget: "not equal" means nothing now.
   FORCE_INLINE bool spent() const { return UNLIKELY(steps > step_stop); }
   [[noreturn]] NOINLINE void out_of_steps();
-  V whnf_core(V v, bool cheap_proj = false);
+  // May whnf_core do anything with it?
+  FORCE_INLINE bool may_core(V v) const {
+    static_assert(V_APP == 4 && V_PROJ == 5);
+    return (at(v).w & 0x1Eu) == (V_APP | VF_CORE);
+  }
+  FORCE_INLINE V whnf_core(V v, bool cheap_proj = false) {
+    if (!may_core(v)) return v;
+    const u32 m = cheap_proj ? at(v).corec : at(v).core;
+    return m ? m : whnf_core_miss(v, cheap_proj);
+  }
   V whnf_core_miss(V v, bool cheap_proj);
   V whnf(V v);
   V whnf_miss(V v);
-  const Decl* is_delta(V v);
+  FORCE_INLINE bool may_unfold(V v) const { return at(v).w & VF_DELTA; }
+  // Its declaration if it unfolds.
+  const Decl* is_delta(V v) const { return may_unfold(v) ? decl_of(head(v)) : nullptr; }
   bool unfold(V v, V* out);                // delta, and beta with the arguments at hand
   V beta(V v);                             // v is an application of a function value
   bool reduce_rec(V v, bool cheap_proj, V* out);
@@ -429,8 +479,10 @@ struct FK {
   V to_ctor_when_K(const Decl* induct, u32 nparams, V e);
   V to_ctor_when_structure(const Decl* induct, const Decl* rec, V e);
   bool reduce_proj_core(V c, u32 sname, u32 idx, V* out);
-  bool is_nat_op(V v) const;               // a native function of numbers with all its arguments
-  bool reduce_nat(V v, V* out);
+  // A native function of two numbers with all its arguments?
+  bool is_nat_op(V v) const { return (at(v).w & VF_NAT) && nargs(v) == 2; }
+  FORCE_INLINE bool reduce_nat(V v, V* out) { return (at(v).w & VF_NAT) && reduce_nat_op(v, out); }
+  bool reduce_nat_op(V v, V* out);
   bool is_nat_lit_ext(V v) { return tag(v) == V_NAT || is_const0(v, WK.Nat_zero); }
   V nat_lit_to_ctor(V v);
   V string_lit_to_ctor(V v);
@@ -439,8 +491,8 @@ struct FK {
   // ---- typing (fast_tc.cpp)
   // The type of a value that is known to be well typed.
   FORCE_INLINE V type_of(V v) {
-    u32 m = at(v).ty;
-    return LIKELY(m) ? m & ID_MASK : type_of_miss(v);
+    u32 m = at(v).ty & ID_MASK;
+    return LIKELY(m) ? m : type_of_miss(v);
   }
   V type_of_miss(V v);
   V type_of_app(V v);
@@ -475,6 +527,20 @@ struct FK {
   V ensure_sort(V t);
   V ensure_pi(V t);
   bool is_prop(V type);                    // the type is a proposition
+  int known_proof(V v) const;              // is it a proof, as far as that shows
+  bool is_proof(V v);
+  // The arguments that two applications need not have in common to be equal.
+  FORCE_INLINE u64 skip_args(V v) const {
+    const V h = at(v).a;
+    if (tag(h) != V_CONST) return 0;
+    const u64 ci = info(h);
+    return nargs(v) >= ((ci >> CI_ARITY_SHIFT) & 127u) ? ci & CI_SKIP : 0;
+  }
+  // The i-th from the end of n arguments is among them.
+  FORCE_INLINE static bool skipped(u64 skip, u32 n, u32 i) {
+    const u32 k = n - 1 - i;
+    return k < CI_ARGS && ((skip >> k) & 1u);
+  }
   V open_local(V dom);
   void close_locals(u32 left);
 

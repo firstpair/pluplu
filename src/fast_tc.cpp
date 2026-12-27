@@ -49,8 +49,54 @@ V FK::ensure_pi(V t) {
 }
 
 bool FK::is_prop(V type) {
+  const u32 marks = at(type).ty;
+  if (marks & (TY_PROP | TY_TYPE)) return marks & TY_PROP;
+  const V h = head(type);
+  bool r;
+  switch (tag(h)) {
+    case V_SORT: return false;
+    case V_CONST: {
+      const u64 ci = info(h);
+      if (ci & (CI_PROP | CI_TYPE)) return ci & CI_PROP;
+      break;
+    }
+    case V_PI: {
+      const int k = row_is_prop(at(type).a);
+      if (k == 2) break;
+      r = k == 1;
+      at(type).ty |= r ? TY_PROP : TY_TYPE;
+      return r;
+    }
+    default: break;
+  }
   V s = ensure_sort(type_of(type));
-  return L.normalizes_to_zero(at(s).a);
+  r = L.normalizes_to_zero(at(s).a);
+  at(type).ty |= r ? TY_PROP : TY_TYPE;
+  return r;
+}
+
+int FK::known_proof(V v) const {
+  const u32 marks = at(v).ty;
+  if (marks & TY_DATA) return Q_FALSE;
+  if (marks & TY_PROOF) return Q_TRUE;
+  switch (tag(v)) {
+    case V_APP: case V_CONST: {
+      const V h = head(v);
+      if (tag(h) != V_CONST) return Q_UNDEF;
+      const u64 ci = info(h);
+      return ci & CI_DATA ? Q_FALSE : ci & CI_PROOF ? Q_TRUE : Q_UNDEF;
+    }
+    case V_LAM: case V_LOCAL: case V_PROJ: return Q_UNDEF;
+    default: return Q_FALSE;   // types and literals
+  }
+}
+
+bool FK::is_proof(V v) {
+  const int k = known_proof(v);
+  if (k != Q_UNDEF) return k == Q_TRUE;
+  const bool r = is_prop(type_of(v));
+  at(v).ty |= r ? TY_PROOF : TY_DATA;
+  return r;
 }
 
 V FK::open_local(V d) {
@@ -249,7 +295,7 @@ V FK::type_of_miss(V v) {
     }
     default: fast_fail("no type");
   }
-  if (!at(v).ty) at(v).ty = keep(v, r);
+  if (!(at(v).ty & ID_MASK)) at(v).ty |= keep(v, r);
   return r;
 }
 
@@ -412,13 +458,14 @@ V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 d
           break;
         }
         A = type_row<true>(row, top, cx);
-        if (!(w & F_LET) && !(A & ~x & OPEN)) at(x).ty = A | TY_CHECKED;
+        if (!(w & F_LET) && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
       } else {
         A = type_row<true>(row, top, cx);
       }
   }
+  // Mostly it is that very type, and then the domain need not be made.
+  if (is_value_of(A, dom_row, dtop, dcx)) return x;
   const V D = eval(dom_row, dtop, dcx);
-  if (A == D) return x;
   bool ok;
   if (UNLIKELY(is_eager_reduce(row))) {
     const bool saved = eager_reduce;
@@ -720,8 +767,10 @@ bool FK::def_eq_args(V a, V b) {
   if (n != nargs(b)) return false;
   const V* x = rest(a);
   const V* y = rest(b);
+  const u64 skip = skip_args(a);
   for (u32 i = 0; i < n; i++) {
-    if (x[i] != y[i] && !def_eq(x[i], y[i])) return false;
+    if (x[i] == y[i] || skipped(skip, n, i)) continue;
+    if (!def_eq(x[i], y[i])) return false;
   }
   return true;
 }
@@ -763,9 +812,10 @@ bool FK::def_eq_call(V a, V b) { return def_eq_heads(at(a).a, at(b).a) && def_eq
 // had, and is not tried again on less.
 bool FK::guess_args(V a, V b) {
   const u32 n = nargs(a);
+  const u64 skip = skip_args(a);
   for (u32 i = 0; i < n; i++) {
     const V x = rest(a)[i], y = rest(b)[i];
-    if (x == y) continue;
+    if (x == y || skipped(skip, n, i)) continue;
     const u64 pk = pair_key(x, y);
     if (eq_out.count) {
       if (u32* had = eq_out.find(pk))
@@ -847,17 +897,23 @@ bool FK::def_eq_app(V a, V b) {
   if (tag(a) != V_APP || at(a).w != at(b).w) return false;
   if (eq_no.count && eq_no.has(pair_key(a, b))) return false;
   if (!def_eq(at(a).a, at(b).a)) return false;
-  for (u32 i = nargs(a); i-- > 0;) {
-    if (!def_eq(rest(a)[i], rest(b)[i])) return false;
+  const u32 n = nargs(a);
+  const u64 skip = is_const(at(b).a, at(at(a).a).a) ? skip_args(a) : 0;
+  for (u32 i = n; i-- > 0;) {
+    if (!skipped(skip, n, i) && !def_eq(rest(a)[i], rest(b)[i])) return false;
   }
   return true;
 }
 
 int FK::proof_irrel(V a, V b) {
-  V ta = type_of(a);
-  if (!is_prop(ta)) return Q_UNDEF;
-  V tb = type_of(b);
-  return def_eq(ta, tb) ? Q_TRUE : Q_FALSE;
+  const int ka = known_proof(a);
+  if (ka == Q_FALSE) return Q_UNDEF;
+  if (ka == Q_UNDEF) {
+    // Of terms that are equal both are proofs or none is.
+    const int kb = known_proof(b);
+    if (kb == Q_FALSE || (kb == Q_UNDEF && !is_proof(a))) return Q_UNDEF;
+  }
+  return def_eq(type_of(a), type_of(b)) ? Q_TRUE : Q_FALSE;
 }
 
 bool FK::try_unfold_proj_app(V e, V* out) {
@@ -1293,9 +1349,11 @@ bool FK::def_eq_core(V t, V s) {
 
   const bool same = same_call(t, s);
   if (same && tag(at(t).a) == V_CONST) {
-    // A type former never reduces and is no proof: its arguments decide.
+    // A type former never reduces and is no proof: its arguments decide. So do
+    // a constructor's if it does not make a proof.
+    if (at(t).w & VF_FORMER) return def_eq_call(t, s);
     const Decl* d = decl_of(at(t).a);
-    if (d && d->kind == DK_INDUCT) return def_eq_call(t, s);
+    if (d && d->kind == DK_CTOR && (info(at(t).a) & CI_DATA)) return def_eq_call(t, s);
   }
 
   // Proofs by reflection: a closed t against Bool.true is evaluated outright.

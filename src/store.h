@@ -14,7 +14,7 @@ enum Tag : u32 {
   T_BVAR = 0,   // a = index (saturating)
   T_SORT,       // a = level id
   T_CONST,      // a = name id, (b, c) = pointer to level list [n, l1..ln]
-  T_APP,        // a = function, b = argument
+  T_APP,        // a = function, b = argument, c = more of what it reads, see SUP_MORE
   T_LAM,        // a = binder type, b = body, c = binder name | binder info << 30
   T_PI,         // same
   T_LET,        // a = type, b = value, c = body; F_X = nondep
@@ -41,6 +41,9 @@ static const u32 LBR_SAT = 0xFFFFFFu;  // saturating
 static const u32 SUP_SHIFT = 8;
 static const u32 SUP_BITS = 23;
 static const u32 SUP_OVF = 1u << 23;
+// An application with bit 23 says in its c which ones: bit i for variable
+// 23 + i, exactly, and bit 22 is exact too. SUP_MORE instead: not known here.
+static const u32 SUP_MORE = 1u << 31;
 
 struct Node {
   u32 w, a, b, c;

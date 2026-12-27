@@ -200,6 +200,29 @@ FORCE_INLINE u32 row_attrs(u32 tag, u32 a, u32 b, u32 c) {
   }
 }
 
+// The variables from the 23rd on that a row whose attributes are there reads,
+// as an application has them in c. Whoever finds F_READY in w must find c as
+// well, hence the fence; it goes with the release in put_wide.
+u32 reads_more(u32 row) {
+  const Node& n = G.nodes[row];
+  const u32 w = get_field(n.w);
+  if (!(node_sup(w) & SUP_OVF)) return 0;
+  switch (node_tag(w)) {
+    case T_BVAR: {
+      const u32 i = get_field(n.a) - SUP_BITS;
+      return i < 31 ? 1u << i : SUP_MORE;
+    }
+    case T_APP:
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      return get_field(n.c);
+    default: return SUP_MORE;
+  }
+}
+NOINLINE void put_wide(Node& n, u32 w, u32 a, u32 b) {
+  put_field(n.c, reads_more(a) | reads_more(b));
+  __atomic_store_n(&n.w, w, __ATOMIC_RELEASE);
+}
+
 struct Chunk {
   bool known[3] = {false, false, false};   // 0 names, 1 levels, 2 expressions
   u32 first[3] = {0, 0, 0};
@@ -278,7 +301,8 @@ struct Worker {
     put_field(n.a, a);
     put_field(n.b, b);
     put_field(n.c, c);
-    put_field(n.w, w | at);
+    if (UNLIKELY((w & 15u) == T_APP && (node_sup(at) & SUP_OVF))) put_wide(n, w | at, a, b);
+    else put_field(n.w, w | at);
   }
   FORCE_INLINE void put_ptr(u64 ie, u32 w, const void* p, u32 c) {
     u64 v = (u64)(uintptr_t)p;
@@ -1954,7 +1978,8 @@ void settle_row(u32 root, Vec<u32>& stack) {
     }
     u32 at = row_attrs(node_tag(w), n.a, n.b, n.c);
     if (at) {
-      put_field(n.w, w | at);
+      if (node_tag(w) == T_APP && (node_sup(at) & SUP_OVF)) put_wide(n, w | at, n.a, n.b);
+      else put_field(n.w, w | at);
       stack.n--;
       continue;
     }

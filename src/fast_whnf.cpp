@@ -166,7 +166,7 @@ bool FK::ind_reduce(V v, bool cheap_proj, V* out) {
   u32 major_idx = (u32)major_idx64;
   V major = arg(v, major_idx);
   if (rec->flags & RF_K) major = to_ctor_when_K(induct, rec->n1, major);
-  if (!is_prop(type_of(major))) major = whnf(major);
+  if (!is_proof(major)) major = whnf(major);
   if (tag(major) == V_NAT && P.nat_ok) {
     major = nat_lit_to_ctor(major);
   } else if (tag(major) == V_STR && format < 32) {
@@ -303,16 +303,6 @@ V FK::beta(V v) {
   return mk_app(r, as, n - k);
 }
 
-V FK::whnf_core(V v, bool cheap_proj) {
-  switch (tag(v)) {
-    case V_APP: case V_PROJ: break;
-    default: return v;
-  }
-  u32 m = cheap_proj ? at(v).corec : at(v).core;
-  if (m) return m;
-  return whnf_core_miss(v, cheap_proj);
-}
-
 V FK::whnf_core_miss(V v0, bool cheap_proj) {
   FK_CHECK_STACK();
   V v = v0;
@@ -340,8 +330,7 @@ V FK::whnf_core_miss(V v0, bool cheap_proj) {
       }
     }
     v = next;
-    const u32 t = tag(v);
-    if (t != V_APP && t != V_PROJ) break;
+    if (!may_core(v)) break;
     if (u32 m = cheap_proj ? at(v).corec : at(v).core) {
       v = m;
       break;
@@ -356,29 +345,13 @@ V FK::whnf_core_miss(V v0, bool cheap_proj) {
 // ---------------------------------------------------------------------------
 // Unfolding definitions.
 
-const Decl* FK::is_delta(V v) {
-  V h = head(v);
-  if (tag(h) != V_CONST) return nullptr;
-  const Decl* d = decl_of(h);
-  if (d && d->kind == DK_DEF && LP[at(h).b] == d->nlp) return d;
-  return nullptr;
-}
-
 bool FK::unfold(V v, V* out) {
-  // Nothing else unfolds, and in the type of a function the place below says
-  // that the function has been checked.
-  if (tag(v) != V_APP && tag(v) != V_CONST) return false;
-  u32 m = at(v).unf;
-  if (m) {
-    if (m == 1) return false;
+  if (!may_unfold(v)) return false;
+  if (u32 m = at(v).unf) {
     *out = m;
     return true;
   }
   const Decl* d = is_delta(v);
-  if (!d) {
-    at(v).unf = 1;
-    return false;
-  }
   V r;
   if (tag(v) == V_CONST) {
     r = eval_decl(d->value, sub_of(v));
@@ -396,80 +369,37 @@ bool FK::unfold(V v, V* out) {
 // ---------------------------------------------------------------------------
 // Natural number literals.
 
-// Which native function of numbers a constant is: 0 if none.
-static u32 nat_op_of(u32 fname) {
-  const u32 fs[] = {WK.Nat_add, WK.Nat_sub, WK.Nat_mul, WK.Nat_pow, WK.Nat_gcd, WK.Nat_mod, WK.Nat_div,
-                    WK.Nat_beq, WK.Nat_ble, WK.Nat_land, WK.Nat_lor, WK.Nat_xor, WK.Nat_shiftLeft,
-                    WK.Nat_shiftRight};
-  for (u32 i = 0; i < sizeof(fs) / sizeof(fs[0]); i++)
-    if (fs[i] == fname) return i + 1;
-  return 0;
-}
-
-bool FK::is_nat_op(V v) const {
-  if (nargs(v) != 2) return false;
-  V f = at(v).a;
-  if (tag(f) != V_CONST || at(f).b != 0 || !P.nat_ok) return false;
-  u32 op = nat_op_of(at(f).a);
-  return op && P.op(op - 1);
-}
-
-bool FK::reduce_nat(V v, V* out) {
-  if (!P.nat_ok) return false;
+bool FK::reduce_nat_op(V v, V* out) {
   if (tag(v) != V_APP) return false;
-  const u32 n = nargs(v);
-  V f = at(v).a;
-  if (tag(f) != V_CONST || at(f).b != 0) return false;
-  u32 fname = at(f).a;
-  if (n == 1) {
-    if (fname == WK.ByteArray_size) {
-      if (!P.ba_size) return false;
-      V a = whnf(arg(v, 0));
-      if (tag(a) != V_BYTES) return false;
-      *out = mk_nat(lit(a)->len);
-      return true;
-    }
-    if (fname == WK.Nat_succ) {
-      V a = whnf(arg(v, 0));
-      if (!is_nat_lit_ext(a)) return false;
-      if (tag(a) != V_NAT) {
-        *out = mk_nat(1);
-        return true;
-      }
-      if (nat_small(a) && nat_u64(a) != ~0ull) {
-        *out = mk_nat(nat_u64(a) + 1);
-        return true;
-      }
-      const BN* r = bn_succ(arena, nat_bn(a));
-      if (nat_size_in_bytes(r) > NAT_MAX_SIZE) fast_fail("numeral too large");
-      *out = mk_nat_bn(r);
-      return true;
-    }
-    return false;
+  const u32 op = at(at(v).a).w >> VSUB_SHIFT;
+  if (op == OP_SIZE) {
+    if (nargs(v) != 1) return false;
+    V a = whnf(arg(v, 0));
+    if (tag(a) != V_BYTES) return false;
+    *out = mk_nat(lit(a)->len);
+    return true;
   }
-  if (n != 2) return false;
-  enum { ADD, SUB, MUL, POW, GCD, MOD, DIV, BEQ, BLE, LAND, LOR, XOR, SHL, SHR, GET } op;
-  if (fname == WK.Nat_add) op = ADD;
-  else if (fname == WK.Nat_sub) op = SUB;
-  else if (fname == WK.Nat_mul) op = MUL;
-  else if (fname == WK.Nat_pow) op = POW;
-  else if (fname == WK.Nat_gcd) op = GCD;
-  else if (fname == WK.Nat_mod) op = MOD;
-  else if (fname == WK.Nat_div) op = DIV;
-  else if (fname == WK.Nat_beq) op = BEQ;
-  else if (fname == WK.Nat_ble) op = BLE;
-  else if (fname == WK.Nat_land) op = LAND;
-  else if (fname == WK.Nat_lor) op = LOR;
-  else if (fname == WK.Nat_xor) op = XOR;
-  else if (fname == WK.Nat_shiftLeft) op = SHL;
-  else if (fname == WK.Nat_shiftRight) op = SHR;
-  else if (fname == WK.ByteArray_getAsNat) op = GET;
-  else return false;
-  // Only the operations this export's prelude has been seen to define as Lean does.
-  if (op == GET ? !P.ba_get : !P.op((u32)op)) return false;
+  if (op == OP_SUCC) {
+    if (nargs(v) != 1) return false;
+    V a = whnf(arg(v, 0));
+    if (!is_nat_lit_ext(a)) return false;
+    if (tag(a) != V_NAT) {
+      *out = mk_nat(1);
+      return true;
+    }
+    if (nat_small(a) && nat_u64(a) != ~0ull) {
+      *out = mk_nat(nat_u64(a) + 1);
+      return true;
+    }
+    const BN* r = bn_succ(arena, nat_bn(a));
+    if (nat_size_in_bytes(r) > NAT_MAX_SIZE) fast_fail("numeral too large");
+    *out = mk_nat_bn(r);
+    return true;
+  }
+  if (nargs(v) != 2) return false;
 
   V arg1 = whnf(arg(v, 0));
-  if (op == GET) {
+  if (op == OP_GET) {
     if (tag(arg1) != V_BYTES) return false;
     V arg2 = whnf(arg(v, 1));
     if (!is_nat_lit_ext(arg2)) return false;
@@ -490,26 +420,26 @@ bool FK::reduce_nat(V v, V* out) {
     u64 a = tag(arg1) == V_NAT ? nat_u64(arg1) : 0;
     u64 b = tag(arg2) == V_NAT ? nat_u64(arg2) : 0;
     switch (op) {
-      case ADD: {
+      case OP_ADD: {
         u64 r;
         if (!__builtin_add_overflow(a, b, &r)) { *out = mk_nat(r); return true; }
         break;
       }
-      case SUB: *out = mk_nat(a > b ? a - b : 0); return true;
-      case MUL: {
+      case OP_SUB: *out = mk_nat(a > b ? a - b : 0); return true;
+      case OP_MUL: {
         u64 r;
         if (!__builtin_mul_overflow(a, b, &r)) { *out = mk_nat(r); return true; }
         break;
       }
-      case MOD: *out = mk_nat(b == 0 ? a : a % b); return true;
-      case DIV: *out = mk_nat(b == 0 ? 0 : a / b); return true;
-      case BEQ: *out = a == b ? WKV(Bool_true) : WKV(Bool_false); return true;
-      case BLE: *out = a <= b ? WKV(Bool_true) : WKV(Bool_false); return true;
-      case LAND: *out = mk_nat(a & b); return true;
-      case LOR: *out = mk_nat(a | b); return true;
-      case XOR: *out = mk_nat(a ^ b); return true;
-      case SHR: *out = mk_nat(b >= 64 ? 0 : a >> b); return true;
-      case GCD: {
+      case OP_MOD: *out = mk_nat(b == 0 ? a : a % b); return true;
+      case OP_DIV: *out = mk_nat(b == 0 ? 0 : a / b); return true;
+      case OP_BEQ: *out = a == b ? WKV(Bool_true) : WKV(Bool_false); return true;
+      case OP_BLE: *out = a <= b ? WKV(Bool_true) : WKV(Bool_false); return true;
+      case OP_LAND: *out = mk_nat(a & b); return true;
+      case OP_LOR: *out = mk_nat(a | b); return true;
+      case OP_XOR: *out = mk_nat(a ^ b); return true;
+      case OP_SHR: *out = mk_nat(b >= 64 ? 0 : a >> b); return true;
+      case OP_GCD: {
         while (b) {
           u64 t = a % b;
           a = b;
@@ -528,10 +458,10 @@ bool FK::reduce_nat(V v, V* out) {
   const BN* v2 = tag(arg2) == V_NAT ? nat_bn(arg2) : bn_from_u64(arena, 0);
   const BN* r = nullptr;
   switch (op) {
-    case ADD: r = bn_add(arena, v1, v2); break;
-    case SUB: r = bn_sub(arena, v1, v2); break;
-    case MUL: r = bn_mul(arena, v1, v2); break;
-    case POW: {
+    case OP_ADD: r = bn_add(arena, v1, v2); break;
+    case OP_SUB: r = bn_sub(arena, v1, v2); break;
+    case OP_MUL: r = bn_mul(arena, v1, v2); break;
+    case OP_POW: {
       if (!bn_fits_u64(v2) || bn_low(v2) > 0xFFFFFFFFull) fast_fail("exponent does not fit 32 bits");
       u64 k = bn_low(v2);
       bool base_gt_1 = !(bn_fits_u64(v1) && bn_low(v1) <= 1);
@@ -539,25 +469,25 @@ bool FK::reduce_nat(V v, V* out) {
       r = bn_pow(arena, v1, k);
       break;
     }
-    case GCD: r = bn_gcd(arena, v1, v2); break;
-    case MOD: r = bn_mod(arena, v1, v2); break;
-    case DIV: r = bn_div(arena, v1, v2); break;
-    case BEQ: {
+    case OP_GCD: r = bn_gcd(arena, v1, v2); break;
+    case OP_MOD: r = bn_mod(arena, v1, v2); break;
+    case OP_DIV: r = bn_div(arena, v1, v2); break;
+    case OP_BEQ: {
       bool eq = bn_eq(v1, v2);
       arena.release_to(mark);
       *out = eq ? WKV(Bool_true) : WKV(Bool_false);
       return true;
     }
-    case BLE: {
+    case OP_BLE: {
       bool le = bn_cmp(v1, v2) <= 0;
       arena.release_to(mark);
       *out = le ? WKV(Bool_true) : WKV(Bool_false);
       return true;
     }
-    case LAND: r = bn_and(arena, v1, v2); break;
-    case LOR: r = bn_or(arena, v1, v2); break;
-    case XOR: r = bn_xor(arena, v1, v2); break;
-    case SHL: {
+    case OP_LAND: r = bn_and(arena, v1, v2); break;
+    case OP_LOR: r = bn_or(arena, v1, v2); break;
+    case OP_XOR: r = bn_xor(arena, v1, v2); break;
+    case OP_SHL: {
       if (bn_is_zero(v1)) {
         r = v1;
         break;
@@ -568,13 +498,13 @@ bool FK::reduce_nat(V v, V* out) {
       r = bn_shl(arena, v1, k);
       break;
     }
-    case SHR:
+    case OP_SHR:
       if (!bn_fits_u64(v2)) r = bn_from_u64(arena, 0);
       else r = bn_shr(arena, v1, bn_low(v2));
       break;
     default: fast_fail("nat op");
   }
-  if ((op == ADD || op == SUB || op == MUL) && nat_size_in_bytes(r) > NAT_MAX_SIZE) fast_fail("numeral too large");
+  if ((op == OP_ADD || op == OP_SUB || op == OP_MUL) && nat_size_in_bytes(r) > NAT_MAX_SIZE) fast_fail("numeral too large");
   V res = mk_nat_bn(r);
   // The digits are kept only if this literal is new.
   if (bigs.n == bigs_before) arena.release_to(mark);

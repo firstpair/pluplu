@@ -92,6 +92,7 @@ u32 FK::words(V v) {
   const Val& n = at(v);
   switch (n.w & 15u) {
     case V_APP: return ((n.w >> VSUB_SHIFT) + 2) / 2;
+    case V_CONST: return 2;
     case V_LAM: case V_PI: case V_PILAM: case V_RUN: {
       u64 m = reads(n.a);
       u32 k = (u32)__builtin_popcountll(m & ~(1ull << 63));
@@ -132,7 +133,7 @@ void FK::clear_tier(Tier& T) {
   // One declaration may have made it large: give the memory back.
   if (T.used() > (1u << 23)) renew_pages(mem + (size_t)T.first * 8, (size_t)T.used() * 8);
   T.n = T.first;
-  if (64 - T.shift > T.base_bits + 2) {
+  if (64 - T.shift > T.base_bits + 1) {
     free(T.tab);
     tab_init(T, T.base_bits);
     return;
@@ -181,12 +182,37 @@ V FK::intern(u32 w, const u32* p, u32 k, u32 open) {
   return add_value(T, i, hbits, w, p, k);
 }
 
-// A constant carries its declaration, looked up when the value is made.
+// Which native function a constant is, of those that this export's prelude has
+// been seen to define as Lean does.
+static u32 native_op(u32 name) {
+  const u32 fs[] = {WK.Nat_add, WK.Nat_sub, WK.Nat_mul, WK.Nat_pow, WK.Nat_gcd, WK.Nat_mod, WK.Nat_div,
+                    WK.Nat_beq, WK.Nat_ble, WK.Nat_land, WK.Nat_lor, WK.Nat_xor, WK.Nat_shiftLeft,
+                    WK.Nat_shiftRight};
+  if (!P.nat_ok) return FK::OP_NONE;
+  for (u32 i = 0; i < sizeof(fs) / sizeof(fs[0]); i++)
+    if (fs[i] == name) return P.op(i) ? FK::OP_ADD + i : FK::OP_NONE;
+  if (name == WK.Nat_succ) return FK::OP_SUCC;
+  if (name == WK.ByteArray_size) return P.ba_size ? FK::OP_SIZE : FK::OP_NONE;
+  if (name == WK.ByteArray_getAsNat) return P.ba_get ? FK::OP_GET : FK::OP_NONE;
+  return FK::OP_NONE;
+}
+
+// A constant carries its declaration, and what it may do in its first word:
+// both follow from the name and the levels.
 V FK::mk_const(u32 name, u32 list) {
-  V v = intern1(V_CONST, name, list, 0);
-  if (UNLIKELY(!at(v).decl)) {
-    if (const Decl* d = find(name)) at(v).decl = (u32)(d - G.decls) + 1;
+  const Decl* d = find(name);
+  u32 f = 0;
+  if (LIKELY(d != nullptr)) {
+    if (d->kind == DK_DEF) f = LP[list] == d->nlp ? VF_DELTA : 0;
+    else if (d->kind == DK_REC || d->kind == DK_QUOT) f = VF_CORE;
+    else if (d->kind == DK_INDUCT) f = VF_FORMER;
   }
+  if (list == 0)
+    if (u32 op = native_op(name)) f |= VF_NAT | op << VSUB_SHIFT;
+  const u64 ci = d ? const_info(d) : CI_KNOWN;
+  alignas(8) u32 p[4] = {name, list, (u32)ci, (u32)(ci >> 32)};
+  V v = intern(V_CONST | f, p, 2, 0);
+  if (d) at(v).decl = (u32)(d - G.decls) + 1;
   return v;
 }
 
@@ -217,7 +243,7 @@ V FK::mk_app(V h, const V* as, u32 n) {
   for (u32 i = 0; i < n; i++) o |= p[k++] = as[i];
   for (u32 i = 0; i < hn; i++) o |= p[k++] = hs[i];
   p[k] = 0;
-  V r = intern(V_APP | (u32)total << VSUB_SHIFT, p, (k + 1) / 2, o);
+  V r = intern(V_APP | (at(h).w & VF_HEAD) | (u32)total << VSUB_SHIFT, p, (k + 1) / 2, o);
   fsp = save;
   return r;
 }
@@ -234,8 +260,7 @@ V FK::mk_app_fwd(V h, const V* as, u32 n) {
 
 // What the row reads of the frame, behind the row itself.
 V FK::mk_closure(u32 t, u32 row, const V* top, u64 cx) {
-  const u32 w = G.nodes[row].w;
-  const u32 head_word = t | ((w & F_LPARAM) ? (u32)cx << VSUB_SHIFT : 0);
+  const u32 head_word = closure_word(t, row, cx);
   const u64 m = reads(row);
   alignas(8) u32 small[66];
   if (LIKELY(!(m >> 63))) {
@@ -546,7 +571,7 @@ NOINLINE V FK::eval_closed_miss(u32 row, u32 sub) {
 
 V FK::eval_open(u32 row, const V* top, u64 cx) {
   const u32 t = G.nodes[row].w & 15u;
-  if (t == T_LAM || t == T_PI) return mk_closure(t == T_LAM ? V_LAM : V_PI, row, top, cx);
+  if (t == T_LAM || t == T_PI) return mk_closure(t == T_LAM ? V_LAM | VF_CORE : V_PI, row, top, cx);
   return cached<VALUE>(row, top, cx);
 }
 
@@ -561,7 +586,7 @@ V FK::eval_miss(u32 row, const V* top, u64 cx) {
     case T_APP: return eval_app(row, top, cx);
     case T_SORT: return mk_sort(lvl(n.a, (u32)cx));
     case T_CONST: return mk_const(n.a, lvl_list(const_levels(n), (u32)cx));
-    case T_LAM: return mk_closure(V_LAM, row, top, cx);
+    case T_LAM: return mk_lam(row, top, cx);
     case T_PI: return mk_closure(V_PI, row, top, cx);
     case T_LET: return eval_let(row, top, cx);
     case T_PROJ: return mk_proj(n.a, n.b, eval(n.c, top, cx));
@@ -592,7 +617,7 @@ V FK::eval_app(u32 row, const V* top, u64 cx) {
   if (UNLIKELY(tag(h) == V_APP)) return mk_app(h, p + 1, n);
   p[0] = h;
   p[n + 1] = 0;
-  return intern(V_APP | n << VSUB_SHIFT, p, (n + 2) / 2, o | h);
+  return intern(V_APP | (at(h).w & VF_HEAD) | n << VSUB_SHIFT, p, (n + 2) / 2, o | h);
 }
 
 NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
@@ -610,6 +635,56 @@ NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
   V v = mk_app(eval(fn, top, cx), as, n);
   fsp = save;
   return v;
+}
+
+bool FK::is_closure_of(V v, u32 t, u32 row, const V* top, u64 cx) {
+  if (at(v).a != row || at(v).w != closure_word(t, row, cx)) return false;
+  u64 m = reads(row);
+  const V* c = rest(v);
+  if (UNLIKELY(m >> 63)) return v == mk_closure(t, row, top, cx);
+  for (; m; m &= m - 1)
+    if (top[__builtin_ctzll(m)] != *c++) return false;
+  return true;
+}
+
+bool FK::is_value_of(V v, u32 row, const V* top, u64 cx) {
+  for (;;) {
+    const Node* n = &G.nodes[row];
+    const u32 w = n->w;
+    switch (w & 15u) {
+      case T_BVAR: return top[n->a] == v;
+      case T_APP: {
+        if (w < (1u << SUP_SHIFT)) return eval(row, top, cx) == v;
+        if (tag(v) != V_APP) return false;
+        const V* as = rest(v);
+        const u32 na = nargs(v);
+        u32 i = 0;
+        do {
+          if (i == na || !is_value_of(as[i], n->b, top, cx)) return false;
+          i++;
+          row = n->a;
+          n = &G.nodes[row];
+        } while ((n->w & 15u) == T_APP);
+        if (LIKELY(i == na)) {
+          v = at(v).a;
+          continue;
+        }
+        // The head's value brings arguments of its own.
+        const V h = eval(row, top, cx);
+        if (tag(h) != V_APP || nargs(h) != na - i || at(h).a != at(v).a) return false;
+        return memcmp(rest(h), as + i, (size_t)(na - i) * 4) == 0;
+      }
+      case T_LAM: return is_closure_of(v, V_LAM | VF_CORE, row, top, cx);
+      case T_PI: return is_closure_of(v, V_PI, row, top, cx);
+      case T_PROJ:
+        if (tag(v) != V_PROJ || at(v).a != n->a || field(v) != n->b) return false;
+        row = n->c;
+        v = at(v).b;
+        continue;
+      case T_MDATA: row = n->a; continue;
+      default: return eval(row, top, cx) == v;
+    }
+  }
 }
 
 V FK::eval_let(u32 row, const V* top, u64 cx) {
@@ -678,8 +753,8 @@ void FK::init() {
   tier[0].lim = OPEN;
   tier[1].first = OPEN;
   tier[1].lim = 1u << ID_BITS;
-  tier[0].base_bits = 17;
-  tier[1].base_bits = 17;
+  tier[0].base_bits = 20;
+  tier[1].base_bits = 18;
   for (Tier& T : tier) {
     tab_init(T, T.base_bits);
     T.n = T.first;
