@@ -264,7 +264,7 @@ V FK::mk_closure(u32 t, u32 row, const V* top, u64 cx) {
   const u64 m = reads(row);
   alignas(8) u32 small[66];
   if (LIKELY(!(m >> 63))) {
-    small[0] = row;
+    small[0] = first_copy(row);
     u32 k = 1 + gather(m, top, small + 1);
     small[k] = 0;
     u32 o = 0;
@@ -276,7 +276,7 @@ V FK::mk_closure(u32 t, u32 row, const V* top, u64 cx) {
   V* const save = fsp;
   fsp -= far[0] + 68;
   u32* p = (u32*)(((uintptr_t)fsp + 7) & ~(uintptr_t)7);
-  p[0] = row;
+  p[0] = row;   // rows that read this far have no copies
   u32 k = 1 + gather(m & ~(1ull << 63), top, p + 1);
   for (u32 i = 1; i <= far[0]; i++) p[k++] = top[far[i]];
   p[k] = 0;
@@ -470,7 +470,7 @@ const FK::RdSlot* FK::wide_reads(u32 row) {
     far.clear();
     far.append(both.d, both.n);
   };
-  const Node n = G.nodes[row];
+  const Row n = G.nodes[row];
   switch (node_tag(n.w)) {
     case T_BVAR:
       if (n.a < 63) m = 1ull << n.a;
@@ -581,7 +581,7 @@ V FK::eval_miss(u32 row, const V* top, u64 cx) {
   FK_CHECK_STACK();
   st.evals++;
   steps++;
-  const Node& n = G.nodes[row];
+  const Row& n = G.nodes[row];
   switch (n.w & 15u) {
     case T_APP: return eval_app(row, top, cx);
     case T_SORT: return mk_sort(lvl(n.a, (u32)cx));
@@ -603,7 +603,7 @@ V FK::eval_miss(u32 row, const V* top, u64 cx) {
 V FK::eval_app(u32 row, const V* top, u64 cx) {
   alignas(8) u32 p[APP_INLINE + 2];
   u32 n = 0, o = 0;
-  const Node* x = &G.nodes[row];
+  const Row* x = &G.nodes[row];
   u32 fn;
   do {
     if (UNLIKELY(n == APP_INLINE)) return eval_app_long(row, top, cx);
@@ -637,11 +637,11 @@ NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
   return v;
 }
 
-static FORCE_INLINE u32 LP_count(const Node* n) { return const_levels(*n)[0]; }   // of a constant's row
+static FORCE_INLINE u32 LP_count(const Row* n) { return const_levels(*n)[0]; }   // of a constant's row
 
 bool FK::is_closure_of(V v, u32 t, u32 row, const V* top, u64 cx) {
   if ((at(v).w & 15u) != (t & 15u)) return false;
-  if (at(v).a == row && at(v).w == closure_word(t, row, cx)) {
+  if (at(v).a == first_copy(row) && at(v).w == closure_word(t, row, cx)) {
     u64 m = reads(row);
     const V* c = rest(v);
     if (UNLIKELY(m >> 63)) return v == mk_closure(t, row, top, cx);
@@ -649,7 +649,7 @@ bool FK::is_closure_of(V v, u32 t, u32 row, const V* top, u64 cx) {
       if (top[__builtin_ctzll(m)] != *c++) return false;
     return true;
   }
-  // The file may have the same function twice, or with other names.
+  // What the one has as a value the other may spell out.
   V* const save = fsp;
   u64 cv;
   const V* tv = open_frame(v, 0, &cv);
@@ -662,7 +662,7 @@ bool FK::is_value_of(V v, u32 row, const V* top, u64 cx) {
   for (;;) {
     if (UNLIKELY(look == 0)) return false;
     look--;
-    const Node* n = &G.nodes[row];
+    const Row* n = &G.nodes[row];
     const u32 w = n->w;
     switch (w & 15u) {
       case T_BVAR: return top[n->a] == v;
@@ -727,8 +727,8 @@ bool FK::same_term(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb, u32
   for (;;) {
     if (UNLIKELY(look == 0)) return false;
     look--;
-    const Node* a = &G.nodes[ra];
-    const Node* b = &G.nodes[rb];
+    const Row* a = &G.nodes[ra];
+    const Row* b = &G.nodes[rb];
     const u32 x = a->w & 15u, y = b->w & 15u;
     if (x == T_BVAR || y == T_BVAR) {
       const bool in_a = x == T_BVAR && a->a < under, in_b = y == T_BVAR && b->a < under;
@@ -739,16 +739,7 @@ bool FK::same_term(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb, u32
       if (under && (under > 62 || (reads(row) & ((1ull << under) - 1)))) return false;
       return x == T_BVAR ? is_value_of(ta[a->a], rb, tb, cb) : is_value_of(tb[b->a], ra, ta, ca);
     }
-    if (ra == rb && (!(a->w & F_LPARAM) || (u32)ca == (u32)cb)) {
-      u64 m = reads(ra);
-      if (!(m >> 63) && under < 63) {
-        for (m = m >> under << under; m; m &= m - 1) {
-          const u32 i = (u32)__builtin_ctzll(m);
-          if (ta[i] != tb[i]) return false;
-        }
-        return true;
-      }
-    }
+    if (first_copy(ra) == first_copy(rb) && same_reads(ra, ta, ca, rb, tb, cb, under)) return true;
     if (x == T_MDATA) {
       ra = a->a;
       continue;
@@ -791,7 +782,7 @@ V FK::eval_let(u32 row, const V* top, u64 cx) {
   V* const save = fsp;
   V* t = grow_frame(top, cx, depth);
   do {
-    const Node& n = G.nodes[row];
+    const Row& n = G.nodes[row];
     const V x = reads0(n.c) ? eval(n.b, t, cx) : PH;
     *--t = x;
     cx += CELL;

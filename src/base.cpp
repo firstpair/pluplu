@@ -40,6 +40,17 @@ void* xrealloc(void* p, size_t n) {
   return q;
 }
 
+// All large arrays are filled from one end and read all over.
+static void want_huge_pages(void* p, size_t bytes) {
+#ifdef MADV_HUGEPAGE
+  static const bool off = getenv("PLU_SMALL_PAGES") != nullptr;
+  if (bytes >= ((size_t)4 << 20) && !off) madvise(p, bytes, MADV_HUGEPAGE);
+#else
+  (void)p;
+  (void)bytes;
+#endif
+}
+
 void* reserve_pages(size_t bytes) {
   if (bytes == 0) bytes = 1;
   int flags = MAP_PRIVATE | MAP_ANON;
@@ -48,6 +59,7 @@ void* reserve_pages(size_t bytes) {
 #endif
   void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
   if (p == MAP_FAILED) decline("cannot reserve %zu bytes", bytes);
+  want_huge_pages(p, bytes);
   return p;
 }
 
@@ -65,6 +77,7 @@ void renew_pages(void* p, size_t bytes) {
   flags |= MAP_NORESERVE;
 #endif
   if (mmap((void*)lo, hi - lo, PROT_READ | PROT_WRITE, flags, -1, 0) == MAP_FAILED) decline("cannot renew pages");
+  want_huge_pages((void*)lo, hi - lo);
 }
 
 double now_seconds() {

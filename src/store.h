@@ -8,13 +8,14 @@
 #include "bignum.h"
 
 // ---------------------------------------------------------------------------
-// Expressions. One 16-byte node per row of the export, at the row's own id.
+// Expressions. One 24-byte record per row of the export, at the row's own id;
+// the reference kernel's own terms are the first four words of one.
 
 enum Tag : u32 {
   T_BVAR = 0,   // a = index (saturating)
   T_SORT,       // a = level id
   T_CONST,      // a = name id, (b, c) = pointer to level list [n, l1..ln]
-  T_APP,        // a = function, b = argument, c = more of what it reads, see SUP_MORE
+  T_APP,        // a = function, b = argument (and c of a row of the export is the reader's)
   T_LAM,        // a = binder type, b = body, c = binder name | binder info << 30
   T_PI,         // same
   T_LET,        // a = type, b = value, c = body; F_X = nondep
@@ -31,38 +32,48 @@ static const u32 F_LPARAM = 1u << 5;   // mentions a universe parameter
 static const u32 F_FVAR = 1u << 6;     // mentions a free variable (local stores only)
 static const u32 F_LET = 1u << 6;      // is or contains a let (rows of the export only)
 static const u32 F_X = 1u << 7;        // tag-specific
+static const u32 F_COPY = 1u << 8;     // Row::rep is the row's first copy (rows of the export only)
 // Local stores keep the loose bound variable range above bit 8.
 static const u32 LBR_SHIFT = 8;
 static const u32 LBR_SAT = 0xFFFFFFu;  // saturating
 // Rows of the export keep there which loose bound variables the row reads:
-// bit i for variable i below 23, exactly; bit 23 says that some variable from
-// the 23rd on may be read, and then bit 22 may be set without a read. A clear
-// bit always means "not read"; no bit at all means a closed term.
-static const u32 SUP_SHIFT = 8;
-static const u32 SUP_BITS = 23;
-static const u32 SUP_OVF = 1u << 23;
-// An application with bit 23 says in its c which ones: bit i for variable
-// 23 + i, exactly, and bit 22 is exact too. SUP_MORE instead: not known here.
-static const u32 SUP_MORE = 1u << 31;
+// bit i for variable i below 22, and bit 22 if Row::hi is not 0, which has a
+// bit for each of the next 31. All of them exact, but for a row with HI_MORE:
+// it reads, or may read, variables beyond, and may not read the last of the 31.
+// A clear bit always means "not read"; no bit at all means a closed term.
+static const u32 SUP_SHIFT = 9;
+static const u32 SUP_BITS = 22;
+static const u32 SUP_OVF = 1u << 22;
+static const u32 HI_MORE = 1u << 31;
+static const u32 SUP_KNOWN = SUP_BITS + 31;   // variables below this have a bit
 
 struct Node {
   u32 w, a, b, c;
 };
 
+// Two rows are copies of each other if they are the same term up to the
+// numbering of their loose variables, binder names aside: what the one reads
+// stands, in order, where the other has what it reads. Lean exports the same
+// term again for every depth it occurs at, so that half of all rows are copies.
+// What is known of a row for some values of its variables holds for its copies.
+struct Row {
+  u32 w, a, b, c;
+  u32 hi;
+  u32 rep;        // F_COPY: the first copy; otherwise the reader's concern
+  operator Node() const { return Node{w, a, b, c}; }
+};
+static_assert(sizeof(Row) == 24, "rows are packed");
+
 FORCE_INLINE u32 node_tag(u32 w) { return w & 15u; }
 FORCE_INLINE u32 node_lbr(u32 w) { return w >> LBR_SHIFT; }
 FORCE_INLINE u32 node_sup(u32 w) { return w >> SUP_SHIFT; }
-// What a binder's body reads, seen from outside the binder.
-FORCE_INLINE u32 sup_under_binder(u32 m) {
-  return ((m & (SUP_OVF - 1)) >> 1) | ((m & SUP_OVF) ? (SUP_OVF | (SUP_OVF >> 1)) : 0);
-}
-FORCE_INLINE u64 node_u64(const Node& n) { return (u64)n.a | ((u64)n.b << 32); }
-FORCE_INLINE const void* node_ptr(const Node& n) { return (const void*)(uintptr_t)node_u64(n); }
-FORCE_INLINE const u32* const_levels(const Node& n) {
+template <class N> FORCE_INLINE u64 node_u64(const N& n) { return (u64)n.a | ((u64)n.b << 32); }
+template <class N> FORCE_INLINE const void* node_ptr(const N& n) { return (const void*)(uintptr_t)node_u64(n); }
+template <class N> FORCE_INLINE const u32* const_levels(const N& n) {
   return (const u32*)(uintptr_t)((u64)n.b | ((u64)n.c << 32));
 }
-FORCE_INLINE u32 binder_name(const Node& n) { return n.c & 0x3FFFFFFFu; }
-FORCE_INLINE u32 binder_info(const Node& n) { return n.c >> 30; }
+template <class N> FORCE_INLINE u32 binder_name(const N& n) { return n.c & 0x3FFFFFFFu; }
+template <class N> FORCE_INLINE u32 binder_info(const N& n) { return n.c >> 30; }
 
 // ---------------------------------------------------------------------------
 // Names and levels.
@@ -142,7 +153,7 @@ static const u32 CREF_STR = 0xFFFFFFFEu;
 // The store.
 
 struct Store {
-  Node* nodes = nullptr;
+  Row* nodes = nullptr;
   u32 nnodes = 0;
   u32 node_cap = 0;
   NameEnt* names = nullptr;
@@ -171,6 +182,11 @@ struct Store {
 };
 
 extern Store G;
+
+FORCE_INLINE u32 first_copy(u32 row) {
+  const Row& n = G.nodes[row];
+  return n.w & F_COPY ? n.rep : row;
+}
 
 // Result of reading: 0 ok, EXIT_REJECT for a malformed export.
 int read_export(const char* path, int threads, bool verbose);

@@ -365,13 +365,13 @@ struct FK {
   // from the 63rd on, which far_reads lists.
   FORCE_INLINE static bool reads0(u32 row) { return node_sup(G.nodes[row].w) & 1u; }
   // The row's own word shows that it has no loose variable. One that has none
-  // may not show it, if there are 23 binders or more in it.
+  // may not show it, if there are very many binders in it.
   FORCE_INLINE static bool closed_row(u32 row) { return G.nodes[row].w < (1u << SUP_SHIFT); }
   FORCE_INLINE u64 reads(u32 row) {
-    const Node& n = G.nodes[row];
+    const Row& n = G.nodes[row];
     const u32 m = node_sup(n.w);
     if (LIKELY(!(m & SUP_OVF))) return m;
-    if ((n.w & 15u) == T_APP && !(n.c & SUP_MORE)) return (m & (SUP_OVF - 1)) | (u64)n.c << SUP_BITS;
+    if (LIKELY(!(n.hi & HI_MORE))) return (m & (SUP_OVF - 1)) | (u64)n.hi << SUP_BITS;
     return wide_reads(row)->m;
   }
   // For the type, value or rule of a declaration, which the file does not
@@ -387,7 +387,7 @@ struct FK {
 
   // ---- evaluation (fast_eval.cpp)
   FORCE_INLINE V eval(u32 row, const V* top, u64 cx) {
-    const Node& n = G.nodes[row];
+    const Row& n = G.nodes[row];
     const u32 w = n.w;
     if ((w & 15u) == T_BVAR) {
       DCHECK(n.a < (cx >> 32) && top[n.a] > PH);
@@ -511,7 +511,7 @@ struct FK {
   // The type of a row at the values of its variables. CHK: check it as well,
   // and all rows it is made of; else it is known to be well typed.
   template <bool CHK> FORCE_INLINE V type_row(u32 row, const V* top, u64 cx) {
-    const Node& n = G.nodes[row];
+    const Row& n = G.nodes[row];
     if ((n.w & 15u) == T_BVAR) {
       DCHECK(n.a < (cx >> 32) && top[n.a] > PH);
       return type_of(top[n.a]);
@@ -561,7 +561,7 @@ struct FK {
   bool known_eq(V a, V b);
   void put_eq(V a, V b);
   bool def_eq_binding(V a, V b);
-  bool same_reads(u32 row, const V* s, u64 scx, const V* t, u64 tcx);
+  bool same_reads(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb, u32 under);
   bool def_eq_levels(u32 list1, u32 list2);
   bool def_eq_args(V a, V b);
   // The same function with as many arguments on both sides (its universe
@@ -650,7 +650,8 @@ template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
   if (UNLIKELY(left)) return cached_more<K>(row, top, cx);
   // At most five values: the sixth place is the substitution's.
   q2 |= lv << 32;
-  const u32 key = K == VALUE ? row : row | TYPE_ROW;
+  const u32 cls = w & F_COPY ? G.nodes[row].rep : row;
+  const u32 key = K == VALUE ? cls : cls | TYPE_ROW;
   const u64 h = (q0 ^ ((u64)key * 0xD6E8FEB86659FD93ull)) * 0x9E3779B97F4A7C15ull + q1 * 0xC2B2AE3D27D4EB4Full +
                 q2 * 0x165667B19E3779F9ull;
   C6* s = &c6[h >> (64 - c6_bits)];
@@ -680,7 +681,7 @@ template <FK::Kind K> NOINLINE V FK::cached_more(u32 row, const V* top, u64 cx) 
     if (w & F_LPARAM) p[13] = (u32)cx;
     u64 q[7];
     memcpy(q, p, sizeof q);
-    const u32 key = K == VALUE ? row : row | TYPE_ROW;
+    const u32 key = K == VALUE ? first_copy(row) : first_copy(row) | TYPE_ROW;
     const u64 h = (q[0] ^ ((u64)key * 0xD6E8FEB86659FD93ull)) * 0x9E3779B97F4A7C15ull +
                   q[1] * 0xC2B2AE3D27D4EB4Full + q[2] * 0x165667B19E3779F9ull + q[3] * 0x85EBCA77C2B2AE63ull +
                   q[4] * 0x27D4EB2F165667C5ull + q[5] * 0xFF51AFD7ED558CCDull + q[6] * 0xC4CEB9FE1A85EC53ull;

@@ -94,7 +94,7 @@ Class type_class(u32 row, Context& ctx) {
       row = strip(G.nodes[row].a);
       m++;
     }
-    const Node& h = G.nodes[row];
+    const Row& h = G.nodes[row];
     if (node_tag(h.w) == T_CONST) {
       if (const Decl* d = safe_decl(h.a)) r = former_class(d->type, m, d, const_levels(h));
     } else if (node_tag(h.w) == T_BVAR && h.a < ctx.n) {
@@ -123,12 +123,12 @@ Class type_class(u32 row, Context& ctx) {
 
 // May the row read variable i? "Yes" unless its word shows that it does not.
 bool may_read(u32 row, u32 i) {
-  const Node& n = G.nodes[row];
+  const Row& n = G.nodes[row];
   const u32 m = node_sup(n.w);
   if (i < SUP_BITS) return (m >> i) & 1u;
   if (!(m & SUP_OVF)) return false;
-  if (node_tag(n.w) != T_APP || (n.c & SUP_MORE) || i - SUP_BITS >= 31) return true;
-  return (n.c >> (i - SUP_BITS)) & 1u;
+  if ((n.hi & HI_MORE) || i >= SUP_KNOWN) return true;
+  return (n.hi >> (i - SUP_BITS)) & 1u;
 }
 
 }  // namespace

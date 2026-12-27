@@ -152,75 +152,267 @@ template <class T> FORCE_INLINE T get_field(const T& src) { return __atomic_load
 // Store::level_flags while reading: LV_READY says that LV_PARAM is known.
 const u8 LV_PARAM = 1, LV_READY = 2;
 
-// The attributes of a row with these fields (F_READY, F_LPARAM and the
-// variables it reads, see store.h), or 0 if those of a part are not there yet.
-FORCE_INLINE u32 row_attrs(u32 tag, u32 a, u32 b, u32 c) {
-  const Node* nodes = G.nodes;
-  u32 x, y, z;
+// ---------------------------------------------------------------------------
+// What a row's parts tell about it: its attributes, the variables that it
+// reads, and which row it is a copy of (store.h). All of it is worked out while
+// the row is written, or later if a part is in a chunk that another thread is
+// still at. Several threads may do the same row at once: they find the same.
+
+// The first row of each class of copies is found through the newest class
+// among those of its parts, whose own first row links to the first class made
+// so, and an application to the second as well. That settles nearly all: a term
+// is mostly the only one to be made of its newest part, and the links of a
+// copied term lie together as its rows do. The others are in a table.
+struct CopyTable {
+  std::atomic<u64>* slot = nullptr;   // hash << 32 | row + 1
+  u64 mask = 0;
+  size_t bytes = 0;
+  static const u32 NEAR = 8, FAR = 32;
+
+  void open(u64 file_size) {
+    u64 n = 1024;
+    while (n < file_size / 240) n <<= 1;
+    mask = n - 1;
+    bytes = (size_t)n * 8;
+    slot = (std::atomic<u64>*)reserve_pages(bytes);
+  }
+  void close() {
+    release_pages((void*)slot, bytes);
+    slot = nullptr;
+  }
+  // The row among those with this hash for which is(row) holds; if there is
+  // none, `id`, which is put in; NONE if there is no room.
+  template <class F> FORCE_INLINE u32 find_or_put(u64 h, u64 near, u32 id, F&& is) {
+    u64 i = near + (h & (NEAR - 1));
+    for (u32 k = 0; k < NEAR + FAR; k++) {
+      if (k == NEAR) i = h >> 20;
+      std::atomic<u64>& s = slot[i++ & mask];
+      u64 x = s.load(std::memory_order_acquire);
+      if (!x) {
+        if (s.compare_exchange_strong(x, (h >> 32 << 32) | (id + 1), std::memory_order_acq_rel)) return id;
+      }
+      if (x >> 32 != h >> 32) continue;
+      const u32 r = (u32)x - 1;
+      if (r == id || is(r)) return r;
+    }
+    return NONE;
+  }
+};
+CopyTable g_copies;
+
+FORCE_INLINE u32 row_word(u32 id) { return __atomic_load_n(&G.nodes[id].w, __ATOMIC_ACQUIRE); }
+
+// The class of a part whose word is w. All variables are one class.
+const u32 VARIABLE = NONE;
+FORCE_INLINE u32 class_of(u32 id, u32 w) {
+  if ((w & 15u) == T_BVAR) return VARIABLE;
+  return w & F_COPY ? get_field(G.nodes[id].rep) : id;
+}
+FORCE_INLINE bool is_class(u32 id, u32 cls) { return class_of(id, row_word(id)) == cls; }
+FORCE_INLINE u64 mask_of(u32 id, u32 w) {
+  return (node_sup(w) & (SUP_OVF - 1)) | (u64)get_field(G.nodes[id].hi) << SUP_BITS;
+}
+FORCE_INLINE u64 mask_of(u32 id) { return mask_of(id, get_field(G.nodes[id].w)); }
+
+// What a row is made of: the classes of its parts (for a projection the name
+// and the field in place of the first two), the variables that they read as
+// seen from the row, and whether a binder's body reads what it binds.
+struct Parts {
+  u32 ca, cb, cc;
+  u32 inner;
+  u64 x, y, z;
+};
+
+// Do the variables of p.x, p.y and p.z lie among each other as those of q's?
+FORCE_INLINE bool same_order(Parts p, Parts q) {
+  u64 u = p.x | p.y | p.z, v = q.x | q.y | q.z;
+  for (;;) {
+    // A run of variables with no gap in either.
+    if (!u || !v) return u == v;
+    const int s = __builtin_ctzll(u), t = __builtin_ctzll(v);
+    u >>= s; p.x >>= s; p.y >>= s; p.z >>= s;
+    v >>= t; q.x >>= t; q.y >>= t; q.z >>= t;
+    const u64 differ = (p.x ^ q.x) | (p.y ^ q.y) | (p.z ^ q.z);
+    if (!differ) return true;
+    const int run = __builtin_ctzll(~(u & v));   // there are at most 53 variables
+    if (differ & (((u64)1 << run) - 1)) return false;
+    u >>= run; p.x >>= run; p.y >>= run; p.z >>= run;
+    v >>= run; q.x >>= run; q.y >>= run; q.z >>= run;
+  }
+}
+
+// Is row q of this kind and made of these parts?
+template <u32 TAG> FORCE_INLINE bool same_row(u32 q, const Parts& p) {
+  const Row& r = G.nodes[q];
+  if (node_tag(get_field(r.w)) != TAG) return false;
+  if (TAG == T_PROJ) return r.a == p.ca && r.b == p.cb && is_class(r.c, p.cc);
+  if (!is_class(r.a, p.ca)) return false;
+  if (TAG == T_MDATA) return true;
+  if (!is_class(r.b, p.cb)) return false;
+  Parts o;
+  o.x = mask_of(r.a);
+  o.y = mask_of(r.b);
+  o.z = 0;
+  if (TAG == T_LAM || TAG == T_PI) {
+    if ((o.y & 1) != p.inner) return false;
+    o.y >>= 1;
+  } else if (TAG == T_LET) {
+    if (!is_class(r.c, p.cc)) return false;
+    o.z = mask_of(r.c);
+    if ((o.z & 1) != p.inner) return false;
+    o.z >>= 1;
+  }
+  return same_order(p, o);
+}
+
+template <u32 TAG> NOINLINE u32 copy_in_table(u32 id, u32 hang, const Parts& p) {
+  u64 h = ((u64)p.ca << 32 | p.cb) * 0x9E3779B97F4A7C15ull;
+  // Of the variables only what is the same for every copy, and cheap.
+  const u64 u = p.x | p.y | p.z, both = p.x & (p.y | p.z);
+  const u64 low = u & (0 - u);
+  h = (h ^ (h >> 29) ^ ((u64)p.cc << 8 | TAG << 1 | p.inner)) * 0xD6E8FEB86659FD93ull;
+  h = (h ^ (h >> 31) ^ ((both != 0) | (u64)((p.x & low) != 0) << 1 | (u64)((p.y & low) != 0) << 2 |
+                        (u64)(p.x > p.y) << 3 | (u64)((both & (both - 1)) != 0) << 4)) *
+      0xC2B2AE3D27D4EB4Full;
+  h ^= h >> 32;
+  const u64 near = hang == VARIABLE ? h >> 24 : (u64)hang >> 2;
+  const u32 r = g_copies.find_or_put(h, near, id, [&](u32 q) { return same_row<TAG>(q, p); });
+  return r == NONE ? id : r;
+}
+
+// The first copy of row `id`, or `id` itself if this is the first; `hang` is
+// the newest class among those of its parts, which are ready.
+template <u32 TAG> FORCE_INLINE u32 copy_of(u32 id, u32 hang, const Parts& p) {
+  if (LIKELY(hang != VARIABLE)) {
+    u32* link = &G.nodes[hang].rep;
+    u32 q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
+    if (!q && __atomic_compare_exchange_n(link, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
+    if (q == id + 1 || same_row<TAG>(q - 1, p)) return q - 1;
+    if (node_tag(get_field(G.nodes[hang].w)) == T_APP) {
+      // An application has room for a second link.
+      link = &G.nodes[hang].c;
+      q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
+      if (!q && __atomic_compare_exchange_n(link, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
+      if (q == id + 1 || same_row<TAG>(q - 1, p)) return q - 1;
+    }
+  }
+  return copy_in_table<TAG>(id, hang, p);
+}
+FORCE_INLINE u32 newest(u32 a, u32 b) { return (i32)a > (i32)b ? a : b; }   // VARIABLE is older than all
+
+// Finish the row, whose own fields are written: w is the word without its
+// attributes. False if a part is not ready.
+FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
+  Row* const nodes = G.nodes;
+  Row& n = nodes[id];
+  const u32 tag = w & 15u;
+  const u32 MASK = ~0u << SUP_SHIFT;
+  u32 hi = 0;
+  auto done = [&](u32 word) {
+    if (UNLIKELY(hi != 0)) put_field(n.hi, hi);
+    __atomic_store_n(&n.w, w | word | F_READY, __ATOMIC_RELEASE);
+    return true;
+  };
+  // r: the first copy.
+  auto done_as = [&](u32 word, u32 r) {
+    if (r != id) {
+      put_field(n.rep, r);
+      word |= F_COPY;
+    }
+    return done(word);
+  };
   switch (tag) {
-    case T_BVAR: return F_READY | ((a < SUP_BITS ? 1u << a : SUP_OVF) << SUP_SHIFT);
+    case T_BVAR:
+      if (LIKELY(a < SUP_BITS)) return done(1u << (SUP_SHIFT + a));
+      hi = a < SUP_KNOWN ? 1u << (a - SUP_BITS) : HI_MORE;
+      return done(SUP_OVF << SUP_SHIFT);
     case T_SORT: {
-      u8 f = get_field(G.level_flags[a]);
-      return f & LV_READY ? F_READY | ((f & LV_PARAM) ? F_LPARAM : 0) : 0;
+      const u8 f = get_field(G.level_flags[a]);
+      if (!(f & LV_READY)) return false;
+      return done(f & LV_PARAM ? F_LPARAM : 0);
     }
     case T_CONST: {
       const u32* us = (const u32*)(uintptr_t)((u64)b | ((u64)c << 32));
       u8 all = LV_READY, any = 0;
       for (u32 i = 1; i <= us[0]; i++) {
-        u8 f = get_field(G.level_flags[us[i]]);
+        const u8 f = get_field(G.level_flags[us[i]]);
         all &= f;
         any |= f;
       }
-      return all ? F_READY | ((any & LV_PARAM) ? F_LPARAM : 0) : 0;
+      if (!all) return false;
+      return done(any & LV_PARAM ? F_LPARAM : 0);
     }
-    case T_APP:
-      x = get_field(nodes[a].w);
-      y = get_field(nodes[b].w);
-      if (!(x & y & F_READY)) return 0;
-      return ((x | y) & (F_LPARAM | F_LET | (~0u << SUP_SHIFT))) | F_READY;
-    case T_LAM: case T_PI:
-      x = get_field(nodes[a].w);
-      y = get_field(nodes[b].w);
-      if (!(x & y & F_READY)) return 0;
-      return ((x | y) & (F_LPARAM | F_LET)) | F_READY | ((node_sup(x) | sup_under_binder(node_sup(y))) << SUP_SHIFT);
-    case T_LET:
-      x = get_field(nodes[a].w);
-      y = get_field(nodes[b].w);
-      z = get_field(nodes[c].w);
-      if (!(x & y & z & F_READY)) return 0;
-      return ((x | y | z) & F_LPARAM) | F_LET | F_READY |
-             ((node_sup(x) | node_sup(y) | sup_under_binder(node_sup(z))) << SUP_SHIFT);
-    case T_PROJ:
-      x = get_field(nodes[c].w);
-      return x & F_READY ? x & (F_READY | F_LPARAM | F_LET | (~0u << SUP_SHIFT)) : 0;
-    case T_MDATA:
-      x = get_field(nodes[a].w);
-      return x & F_READY ? x & (F_READY | F_LPARAM | F_LET | (~0u << SUP_SHIFT)) : 0;
-    default: return F_READY;   // literals
-  }
-}
-
-// The variables from the 23rd on that a row whose attributes are there reads,
-// as an application has them in c. Whoever finds F_READY in w must find c as
-// well, hence the fence; it goes with the release in put_wide.
-u32 reads_more(u32 row) {
-  const Node& n = G.nodes[row];
-  const u32 w = get_field(n.w);
-  if (!(node_sup(w) & SUP_OVF)) return 0;
-  switch (node_tag(w)) {
-    case T_BVAR: {
-      const u32 i = get_field(n.a) - SUP_BITS;
-      return i < 31 ? 1u << i : SUP_MORE;
+    case T_APP: {
+      const u32 x = row_word(a), y = row_word(b);
+      if (UNLIKELY(!(x & y & F_READY))) return false;
+      const u32 at = (x | y) & (F_LPARAM | F_LET | MASK);
+      if (at < (1u << SUP_SHIFT)) return done(at);
+      if (UNLIKELY(at >> 31)) {
+        hi = get_field(nodes[a].hi) | get_field(nodes[b].hi);
+        if (hi & HI_MORE) return done(at);
+      }
+      const u32 ca = class_of(a, x), cb = class_of(b, y);
+      return done_as(at, copy_of<T_APP>(id, newest(ca, cb), Parts{ca, cb, 0, 0, mask_of(a, x), mask_of(b, y), 0}));
     }
-    case T_APP:
-      __atomic_thread_fence(__ATOMIC_ACQUIRE);
-      return get_field(n.c);
-    default: return SUP_MORE;
+    case T_LAM: case T_PI: {
+      const u32 x = row_word(a), y = row_word(b);
+      if (UNLIKELY(!(x & y & F_READY))) return false;
+      const u64 mx = mask_of(a, x), my = mask_of(b, y);
+      const u32 flags = (x | y) & (F_LPARAM | F_LET);
+      const u64 more = (u64)HI_MORE << SUP_BITS;
+      if (UNLIKELY((mx | my) & more)) {
+        // The body may read the first variable beyond the known ones.
+        const u64 m = mx | ((my & ~more) >> 1) | more | ((my & more) >> 1);
+        hi = (u32)(m >> SUP_BITS);
+        return done(flags | ((u32)(m & (SUP_OVF - 1)) | SUP_OVF) << SUP_SHIFT);
+      }
+      const u64 m = mx | my >> 1;
+      if (!m) return done(flags);
+      hi = (u32)(m >> SUP_BITS);
+      const u32 at = flags | ((u32)(m & (SUP_OVF - 1)) | (hi ? SUP_OVF : 0)) << SUP_SHIFT;
+      const u32 ca = class_of(a, x), cb = class_of(b, y);
+      const Parts p{ca, cb, 0, (u32)(my & 1), mx, my >> 1, 0};
+      return done_as(at, tag == T_LAM ? copy_of<T_LAM>(id, newest(ca, cb), p) : copy_of<T_PI>(id, newest(ca, cb), p));
+    }
+    case T_LET: {
+      const u32 x = row_word(a), y = row_word(b), z = row_word(c);
+      if (UNLIKELY(!(x & y & z & F_READY))) return false;
+      const u64 mx = mask_of(a, x), my = mask_of(b, y), mz = mask_of(c, z);
+      const u32 flags = ((x | y | z) & F_LPARAM) | F_LET;
+      const u64 more = (u64)HI_MORE << SUP_BITS;
+      if (UNLIKELY((mx | my | mz) & more)) {
+        const u64 m = mx | my | ((mz & ~more) >> 1) | more | ((mz & more) >> 1);
+        hi = (u32)(m >> SUP_BITS);
+        return done(flags | ((u32)(m & (SUP_OVF - 1)) | SUP_OVF) << SUP_SHIFT);
+      }
+      const u64 m = mx | my | mz >> 1;
+      if (!m) return done(flags);
+      hi = (u32)(m >> SUP_BITS);
+      const u32 at = flags | ((u32)(m & (SUP_OVF - 1)) | (hi ? SUP_OVF : 0)) << SUP_SHIFT;
+      const u32 ca = class_of(a, x), cb = class_of(b, y), cc = class_of(c, z);
+      return done_as(at, copy_of<T_LET>(id, newest(newest(ca, cb), cc),
+                                        Parts{ca, cb, cc, (u32)(mz & 1), mx, my, mz >> 1}));
+    }
+    case T_PROJ: {
+      const u32 x = row_word(c);
+      if (UNLIKELY(!(x & F_READY))) return false;
+      const u32 at = x & (F_LPARAM | F_LET | MASK);
+      hi = get_field(nodes[c].hi);
+      if (at < (1u << SUP_SHIFT) || (hi & HI_MORE)) return done(at);
+      const u32 cc = class_of(c, x);
+      return done_as(at, copy_of<T_PROJ>(id, cc, Parts{a, b, cc, 0, 0, 0, 0}));
+    }
+    case T_MDATA: {
+      const u32 x = row_word(a);
+      if (UNLIKELY(!(x & F_READY))) return false;
+      const u32 at = x & (F_LPARAM | F_LET | MASK);
+      hi = get_field(nodes[a].hi);
+      if (at < (1u << SUP_SHIFT) || (hi & HI_MORE)) return done(at);
+      const u32 ca = class_of(a, x);
+      return done_as(at, copy_of<T_MDATA>(id, ca, Parts{ca, 0, 0, 0, 0, 0, 0}));
+    }
+    default: return done(0);   // literals
   }
-}
-NOINLINE void put_wide(Node& n, u32 w, u32 a, u32 b) {
-  put_field(n.c, reads_more(a) | reads_more(b));
-  __atomic_store_n(&n.w, w, __ATOMIC_RELEASE);
 }
 
 struct Chunk {
@@ -295,14 +487,14 @@ struct Worker {
   // ---- rows ---------------------------------------------------------------
   FORCE_INLINE void put(u64 ie, u32 w, u32 a, u32 b, u32 c) {
     define(2, ie);
-    u32 at = row_attrs(w & 15u, a, b, c);
-    if (UNLIKELY(!at)) ck->late.push((u32)ie);
-    Node& n = G.nodes[ie];
+    Row& n = G.nodes[ie];
     put_field(n.a, a);
     put_field(n.b, b);
     put_field(n.c, c);
-    if (UNLIKELY((w & 15u) == T_APP && (node_sup(at) & SUP_OVF))) put_wide(n, w | at, a, b);
-    else put_field(n.w, w | at);
+    if (UNLIKELY(!finish_row((u32)ie, w, a, b, c))) {
+      put_field(n.w, w);
+      ck->late.push((u32)ie);
+    }
   }
   FORCE_INLINE void put_ptr(u64 ie, u32 w, const void* p, u32 c) {
     u64 v = (u64)(uintptr_t)p;
@@ -720,7 +912,7 @@ struct Worker {
 
   // ---- payloads -------------------------------------------------------------
   enum Payload : u8 { P_NONE, P_NAME, P_LEVEL, P_EXPR, P_DECL, P_HEADER };
-  struct Row {
+  struct Parsed {
     Payload pl = P_NONE;
     u32 tag = 0, a = 0, b = 0, c = 0, flags = 0;
     u32 lname = 0;           // let: binder name
@@ -731,13 +923,13 @@ struct Worker {
     bool copied = false;
   };
   // Strings needed after more parsing are copied to the arena first.
-  void hold(Row& r) {
+  void hold(Parsed& r) {
     const Str* k = keep_str(r.s, r.sn);
     r.s = k->s;
     r.copied = true;
   }
 
-  void name_str(Row& r) {
+  void name_str(Parsed& r) {
     expect('{');
     u32 seen = 0;
     members([&](Key k) {
@@ -749,7 +941,7 @@ struct Worker {
     r.pl = P_NAME;
     r.nkind = NK_STR;
   }
-  void name_num(Row& r) {
+  void name_num(Parsed& r) {
     expect('{');
     u32 seen = 0;
     members([&](Key k) {
@@ -761,7 +953,7 @@ struct Worker {
     r.pl = P_NAME;
     r.nkind = NK_NUM;
   }
-  void expr_app(Row& r) {
+  void expr_app(Parsed& r) {
     expect('{');
     u32 seen = 0;
     members([&](Key k) {
@@ -773,7 +965,7 @@ struct Worker {
     r.pl = P_EXPR;
     r.tag = T_APP;
   }
-  void expr_binder(Row& r, u32 tag) {
+  void expr_binder(Parsed& r, u32 tag) {
     expect('{');
     u32 seen = 0, bi = 0, name = 0;
     members([&](Key k) {
@@ -788,7 +980,7 @@ struct Worker {
     r.pl = P_EXPR;
     r.tag = tag;
   }
-  void expr_let(Row& r) {
+  void expr_let(Parsed& r) {
     expect('{');
     u32 seen = 0;
     members([&](Key k) {
@@ -803,7 +995,7 @@ struct Worker {
     r.pl = P_EXPR;
     r.tag = T_LET;
   }
-  void expr_const(Row& r) {
+  void expr_const(Parsed& r) {
     expect('{');
     u32 seen = 0;
     r.list_at = list.n;
@@ -816,7 +1008,7 @@ struct Worker {
     r.pl = P_EXPR;
     r.tag = T_CONST;
   }
-  void expr_proj(Row& r) {
+  void expr_proj(Parsed& r) {
     expect('{');
     u32 seen = 0;
     members([&](Key k) {
@@ -829,7 +1021,7 @@ struct Worker {
     r.pl = P_EXPR;
     r.tag = T_PROJ;
   }
-  void expr_mdata(Row& r) {
+  void expr_mdata(Parsed& r) {
     expect('{');
     u32 seen = 0;
     members([&](Key k) {
@@ -1207,7 +1399,7 @@ struct Worker {
     expect('{');
     int idx_kind = 0;   // 1 in, 2 il, 3 ie
     u64 idx = 0;
-    Row r;
+    Parsed r;
     members([&](Key k) {
       switch (k) {
         case kIn: case kIl: case kIe:
@@ -1970,21 +2162,14 @@ void settle_row(u32 root, Vec<u32>& stack) {
   stack.push(root);
   while (stack.n) {
     u32 id = stack.back();
-    Node& n = G.nodes[id];
-    u32 w = get_field(n.w);
-    if (w & F_READY) {
-      stack.n--;
-      continue;
-    }
-    u32 at = row_attrs(node_tag(w), n.a, n.b, n.c);
-    if (at) {
-      if (node_tag(w) == T_APP && (node_sup(at) & SUP_OVF)) put_wide(n, w | at, n.a, n.b);
-      else put_field(n.w, w | at);
+    const Row& n = G.nodes[id];
+    u32 w = row_word(id);
+    if ((w & F_READY) || finish_row(id, w, n.a, n.b, n.c)) {
       stack.n--;
       continue;
     }
     auto part = [&](u32 k) {
-      if (!(get_field(G.nodes[k].w) & F_READY)) stack.push(k);
+      if (!(row_word(k) & F_READY)) stack.push(k);
     };
     switch (node_tag(w)) {
       case T_APP: case T_LAM: case T_PI: part(n.a); part(n.b); break;
@@ -2014,6 +2199,63 @@ struct Reader {
   std::atomic<bool> failed{false};
   std::vector<Worker*> workers;
 
+  // The chunks are fitted together in order, as soon as all before are parsed:
+  // from then on it is certain that what they mention is there. Then the rows
+  // that had to wait for another chunk are finished, soon, since every row made
+  // of one that waits has to wait as well.
+  std::atomic<u8>* parsed = nullptr;
+  std::atomic<u64> nfit{0};           // chunks fitted
+  std::atomic<u64> next_settle{0};    // the next chunk whose late rows nobody has taken
+  std::atomic_flag fitting = ATOMIC_FLAG_INIT;
+  u32 run[3] = {1, 1, 0};             // ids defined by the chunks fitted
+  const char* misfit = nullptr;
+  std::atomic<u64> nlate{0};
+
+  void fit() {
+    while (nfit.load() < nchunks && parsed[nfit.load()].load()) {
+      if (fitting.test_and_set(std::memory_order_acquire)) return;   // whoever is at it looks again
+      while (nfit.load() < nchunks && parsed[nfit.load()].load() && !misfit) {
+        Chunk& ck = chunks[nfit.load()];
+        ck.row_base = run[2];
+        for (int k = 0; k < 3; k++) {
+          if (ck.known[k]) {
+            if (ck.first[k] != run[k]) misfit = "ids out of order";
+            run[k] = ck.next[k];
+          } else if (ck.pend[k] > run[k]) {
+            misfit = "reference to a later row";
+          }
+        }
+        if (misfit) break;
+        if (ck.known[1]) {
+          for (u32 i = ck.first[1]; i < ck.next[1]; i++) {
+            const LevelEnt& l = G.levels[i];
+            if (!(get_field(G.level_flags[i]) & LV_READY))
+              put_field(G.level_flags[i], Worker::level_attrs(l.kind, l.a, l.b));
+          }
+        }
+        nfit.fetch_add(1);
+      }
+      const bool stop = misfit != nullptr;
+      fitting.clear(std::memory_order_release);
+      if (stop) {
+        failed.store(true);
+        return;
+      }
+    }
+  }
+  // Finish the late rows of chunks that are fitted, if there are any.
+  void settle(Vec<u32>& stack) {
+    for (;;) {
+      u64 i = next_settle.load();
+      if (i >= nfit.load()) return;
+      if (!next_settle.compare_exchange_weak(i, i + 1)) continue;
+      Vec<u32>& late = chunks[i].late;
+      nlate.fetch_add(late.n, std::memory_order_relaxed);
+      for (u32 j = 0; j < late.n; j++) settle_row(late[j], stack);
+      late.release();
+    }
+  }
+
   // Read [off, off + want) into w.buf, zero padded. Returns the byte count.
   size_t fill(Worker& w, u64 off, size_t want, size_t keep) {
     if (off + want > size) want = (size_t)(size - off);
@@ -2031,10 +2273,21 @@ struct Reader {
 
   void work(int t) {
     Worker& w = *workers[t];
+    Vec<u32> stack;
     for (;;) {
+      settle(stack);
       u64 ci = next_chunk.fetch_add(1);
       if (ci >= nchunks || failed.load(std::memory_order_relaxed)) break;
       Chunk& ck = chunks[ci];
+      struct Done {   // however the chunk is left
+        Reader& r;
+        u64 ci;
+        ~Done() {
+          if (r.failed.load()) return;
+          r.parsed[ci].store(1);
+          r.fit();
+        }
+      } done{*this, ci};
       w.ck = &ck;
       if (ci == 0) {
         ck.known[0] = ck.known[1] = ck.known[2] = true;
@@ -2107,7 +2360,8 @@ int read_export(const char* path, int threads, bool verbose) {
   G.node_cap = (u32)ecap;
   G.names = (NameEnt*)reserve_pages((size_t)ncap * sizeof(NameEnt));
   G.levels = (LevelEnt*)reserve_pages((size_t)lcap * sizeof(LevelEnt));
-  G.nodes = (Node*)reserve_pages((size_t)ecap * sizeof(Node));
+  G.nodes = (Row*)reserve_pages((size_t)ecap * sizeof(Row));
+  g_copies.open(R.size);
   G.names[0].pre = 0;
   G.names[0].len_kind = 0;
   G.names[0].str = (const u8*)"";
@@ -2120,6 +2374,7 @@ int read_export(const char* path, int threads, bool verbose) {
   if ((u64)threads > R.nchunks) threads = R.nchunks ? (int)R.nchunks : 1;
   for (int t = 0; t < threads; t++) R.workers.push_back(new Worker());
   R.chunks = new Chunk[R.nchunks ? R.nchunks : 1];
+  R.parsed = new std::atomic<u8>[R.nchunks ? R.nchunks : 1]();
 
   // The header decides the format before anything else is parsed. A file of
   // no bytes has none: it is the empty environment.
@@ -2151,28 +2406,14 @@ int read_export(const char* path, int threads, bool verbose) {
   close(R.fd);
   double t1 = now_seconds();
 
-  // Fit the chunks together.
-  u32 run[3] = {1, 1, 0};
+  if (R.misfit || R.failed.load()) {
+    if (verbose) fprintf(stderr, "rejected: %s\n", R.misfit ? R.misfit : "malformed export");
+    return EXIT_REJECT;
+  }
+  const u32* run = R.run;
   u64 ndecls = 0, ntasks = 0, lines = 0;
   for (u64 i = 0; i < R.nchunks; i++) {
-    Chunk& ck = R.chunks[i];
-    if (ck.failed || R.failed.load()) {
-      if (verbose) fprintf(stderr, "rejected: malformed export\n");
-      return EXIT_REJECT;
-    }
-    ck.row_base = run[2];
-    for (int k = 0; k < 3; k++) {
-      if (ck.known[k]) {
-        if (ck.first[k] != run[k]) {
-          if (verbose) fprintf(stderr, "rejected: ids out of order\n");
-          return EXIT_REJECT;
-        }
-        run[k] = ck.next[k];
-      } else if (ck.pend[k] > run[k]) {
-        if (verbose) fprintf(stderr, "rejected: reference to a later row\n");
-        return EXIT_REJECT;
-      }
-    }
+    const Chunk& ck = R.chunks[i];
     ndecls += ck.decls.n;
     ntasks += ck.tasks.n;
     lines += ck.lines;
@@ -2257,28 +2498,15 @@ int read_export(const char* path, int threads, bool verbose) {
     G.ncrefs = total;
   }
 
-  // Attributes that waited for another chunk: the levels' in order, then the
-  // rows'. From here on every row has its own, and rows do not change.
-  for (u32 i = 1; i < G.nlevels; i++) {
-    const LevelEnt& l = G.levels[i];
-    if (!(G.level_flags[i] & LV_READY)) G.level_flags[i] = Worker::level_attrs(l.kind, l.a, l.b);
-  }
-  u64 nlate = 0;
-  {
-    for (u64 i = 0; i < R.nchunks; i++) nlate += R.chunks[i].late.n;
-    std::atomic<u64> nextc{0};
-    run_parallel(nlate ? threads : 1, [&](int) {
-      Vec<u32> stack;
-      for (;;) {
-        u64 i = nextc.fetch_add(1);
-        if (i >= R.nchunks) break;
-        Vec<u32>& late = R.chunks[i].late;
-        for (u32 j = 0; j < late.n; j++) settle_row(late[j], stack);
-        late.release();
-      }
-    });
-  }
+  // The last of the late rows. From here on every row has its attributes, and
+  // rows do not change.
+  run_parallel(R.next_settle.load() < R.nchunks ? threads : 1, [&](int) {
+    Vec<u32> stack;
+    R.settle(stack);
+  });
+  const u64 nlate = R.nlate.load();
   for (u32 i = 0; i < G.nlevels; i++) G.level_flags[i] &= LV_PARAM;
+  g_copies.close();
 
   // Index the names and look for two ids with one spelling.
   {
@@ -2314,7 +2542,7 @@ int read_export(const char* path, int threads, bool verbose) {
       canon[i] = prev == NONE ? i : prev;
     }
     for (u32 i = 0; i < G.nnodes; i++) {
-      Node& n = G.nodes[i];
+      Row& n = G.nodes[i];
       switch (node_tag(n.w)) {
         case T_CONST: case T_PROJ: n.a = canon[n.a]; break;
         case T_LAM: case T_PI: n.c = canon[binder_name(n)] | (binder_info(n) << 30); break;

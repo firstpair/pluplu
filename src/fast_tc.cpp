@@ -328,7 +328,7 @@ template <bool CHK> V FK::type_miss(u32 row, const V* top, u64 cx) {
   tick();
   if (CHK) st.checks++;
   else st.types++;
-  const Node& n = G.nodes[row];
+  const Row& n = G.nodes[row];
   switch (n.w & 15u) {
     case T_APP: return type_app<CHK>(row, top, cx);
     case T_SORT: return mk_sort(L.succ(lvl(n.a, (u32)cx)));
@@ -382,7 +382,7 @@ template <bool CHK> V FK::type_app(u32 row, const V* top, u64 cx) {
       const V cod = at(T).cod;
       V* t = open_frame(T, i, &tcx);
       do {
-        const Node& b = G.nodes[row_t];
+        const Row& b = G.nodes[row_t];
         const V x = check_arg(ar[i - 1], top, cx, b.a, t, tcx, reads0(b.b));
         *--t = x;
         tcx += CELL;
@@ -499,7 +499,7 @@ template <bool CHK> V FK::type_lam(u32 row, const V* top, u64 cx) {
   for (u32 r = row; row_tag(r) == T_LAM; r = G.nodes[r].b) depth++;
   V* t = grow_frame(top, cx, depth);
   do {
-    const Node& b = G.nodes[row];
+    const Row& b = G.nodes[row];
     ensure_sort(type_row<true>(b.a, t, cx));
     const V x = reads0(b.b) ? open_local(eval(b.a, t, cx)) : PH;
     *--t = x;
@@ -526,7 +526,7 @@ template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
   const u64 cx0 = cx;
   const u32 row0 = row;
   do {
-    const Node& b = G.nodes[row];
+    const Row& b = G.nodes[row];
     if (CHK) stk.push(at(ensure_sort(type_row<true>(b.a, t, cx))).a);
     const V x = reads0(b.b) ? open_local(eval(b.a, t, cx)) : PH;
     *--t = x;
@@ -554,7 +554,7 @@ template <bool CHK> V FK::type_pi(u32 row, const V* top, u64 cx) {
 }
 
 void FK::check_let(u32 row, const V* top, u64 cx) {
-  const Node& n = G.nodes[row];
+  const Row& n = G.nodes[row];
   ensure_sort(type_row<true>(n.a, top, cx));
   const V D = eval(n.a, top, cx);
   if (row_tag(n.b) == T_LAM) {
@@ -571,7 +571,7 @@ template <bool CHK> V FK::type_let(u32 row, const V* top, u64 cx) {
   for (u32 r = row; row_tag(r) == T_LET; r = G.nodes[r].c) depth++;
   V* t = grow_frame(top, cx, depth);
   do {
-    const Node& n = G.nodes[row];
+    const Row& n = G.nodes[row];
     if (CHK) check_let(row, t, cx);
     const V x = reads0(n.c) ? eval(n.b, t, cx) : PH;
     *--t = x;
@@ -595,7 +595,7 @@ void FK::check_row(u32 row, const V* top, u64 cx, V type) {
     for (u32 r = row; row_tag(r) == T_LET; r = G.nodes[r].c) depth++;
     V* f = grow_frame(top, cx, depth);
     do {
-      const Node& n = G.nodes[row];
+      const Row& n = G.nodes[row];
       check_let(row, f, cx);
       const V x = reads0(n.c) ? eval(n.b, f, cx) : PH;
       *--f = x;
@@ -627,8 +627,8 @@ void FK::check_fun(u32 row, const V* top, u64 cx, V type) {
       u64 tcx;
       V* t = open_frame(W, depth, &tcx);
       for (u32 k = 0; k < depth; k++) {
-        const Node& b = G.nodes[row];
-        const Node& e = G.nodes[tr];
+        const Row& b = G.nodes[row];
+        const Row& e = G.nodes[tr];
         const V D = eval(e.a, t, tcx), A = eval(b.a, f, cx);
         check_dom(b.a, f, cx, A, D);
         if (A != D && !def_eq(A, D)) fast_fail("function type mismatch");
@@ -670,13 +670,13 @@ bool FK::known_eq(V a, V b) {
 void FK::put_eq(V a, V b) { eq_yes[((a | b) & OPEN) != 0].put(pair_key(a, b), 1); }
 
 // Does the row find the same in both frames?
-bool FK::same_reads(u32 row, const V* s, u64 scx, const V* t, u64 tcx) {
-  if ((G.nodes[row].w & F_LPARAM) && (u32)scx != (u32)tcx) return false;
-  u64 m = reads(row);
-  if (m >> 63) return false;
-  for (; m; m &= m - 1) {
-    const u32 i = (u32)__builtin_ctzll(m);
-    if (s[i] != t[i]) return false;
+bool FK::same_reads(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb, u32 under) {
+  if ((G.nodes[ra].w & F_LPARAM) && (u32)ca != (u32)cb) return false;
+  u64 m = reads(ra), k = reads(rb);
+  if ((m | k) >> 63) return false;
+  for (; m; m &= m - 1, k &= k - 1) {
+    const u32 i = (u32)__builtin_ctzll(m), j = (u32)__builtin_ctzll(k);
+    if (i < under || j < under ? i != j : ta[i] != tb[j]) return false;
   }
   return true;
 }
@@ -716,8 +716,8 @@ bool FK::def_eq_binding(V a, V b) {
   bool r = false;
   V d = db;
   for (u32 k = 1;; k++) {
-    const Node& x = G.nodes[ra];
-    const Node& y = G.nodes[rb];
+    const Row& x = G.nodes[ra];
+    const Row& y = G.nodes[rb];
     const V l = reads0(x.b) || reads0(y.b) ? open_local(d) : PH;
     *--ta = l;
     *--tb = l;
@@ -725,7 +725,7 @@ bool FK::def_eq_binding(V a, V b) {
     cb += CELL;
     ra = x.b;
     rb = y.b;
-    if (ra == rb && same_reads(ra, ta, ca, tb, cb)) {
+    if (first_copy(ra) == first_copy(rb) && same_reads(ra, ta, ca, rb, tb, cb, 0)) {
       r = true;
       break;
     }
@@ -1469,8 +1469,8 @@ bool FK::check_decl(const Decl* d) {
       // it has just been checked, and one frame serves both.
       u32 v = d->value, t = d->type;
       while (row_tag(v) == T_LAM && row_tag(t) == T_PI) {
-        const Node& b = G.nodes[v];
-        const Node& e = G.nodes[t];
+        const Row& b = G.nodes[v];
+        const Row& e = G.nodes[t];
         V A = eval(e.a, fsp, cx);
         if (b.a != e.a) {
           const V D = A;
