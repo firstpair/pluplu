@@ -318,7 +318,7 @@ V FK::mk_const_miss(u32 name, u32 list) {
     if (!s) break;
     const V id = s & ID_MASK;
     if (((s ^ hbits) >> ID_BITS) == 0 && load64(&at(id).a) == first && tag(id) == V_CONST) {
-      const_place(name, list) = ConstSlot{name, list, id, 0};
+      const_place(under(name, list)) = ConstSlot{under(name, list), id, 0};
       return id;
     }
     i = (i + 1) & T.mask;
@@ -337,13 +337,13 @@ V FK::mk_const_miss(u32 name, u32 list) {
   memcpy(p, &ci, 8);
   const V v = put_far(T, i, hbits, add_value(T, V_CONST | f, first, p, 2));
   if (d) at(v).decl = (u32)(d - G.decls) + 1;
-  const_place(name, list) = ConstSlot{name, list, v, 0};
+  const_place(under(name, list)) = ConstSlot{under(name, list), v, 0};
   return v;
 }
 NOINLINE V FK::eval_const_miss(u32 row, u32 sub) {
   const Row& n = G.nodes[row];
   const V v = mk_const(n.a, lvl_list(const_levels(n), sub));
-  named_place(row, sub) = NamedSlot{row, sub, v, 0};
+  named_place(under(row, sub)) = NamedSlot{under(row, sub), v, 0};
   return v;
 }
 
@@ -1074,6 +1074,7 @@ void FK::full_caches() {
 void FK::set_places(u32 most) {
   auto bits = [&](u32 all) { return 64 - (all < most ? all : most); };
   drop = Places{bits(full.shut), bits(full.loose), bits(full.level), bits(full.list), bits(full.constant), bits(full.equal)};
+  loose_mask = (u32)(((sizeof(Loose) << (64 - drop.loose)) - 1) & ~(sizeof(Loose) - 1));
 }
 void FK::clear_open_caches() {
   memset((void*)eq_last, 0, sizeof(u64) << (64 - drop.equal));

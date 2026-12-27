@@ -244,21 +244,19 @@ struct FK {
   // its list of levels under the substitution, and then the value of the
   // constant with that list. The reader keeps equal lists once, so that the
   // address tells which.
-  struct NamedSlot { u32 row, sub, val, pad; };
+  struct NamedSlot { u64 key; u32 val, pad; };
   struct ListSlot { const u32* gl; u32 sub, list; };
-  struct ConstSlot { u32 name, list, val, pad; };
+  struct ConstSlot { u64 key; u32 val, pad; };
   NamedSlot* named = nullptr;
   ListSlot* llc = nullptr;
   ConstSlot* cvc = nullptr;
-  FORCE_INLINE NamedSlot& named_place(u32 row, u32 sub) const {
-    return named[spot((u64)row << 32 | sub, drop.constant)];
-  }
+  // The key of a row under a substitution, in all of these.
+  static FORCE_INLINE u64 under(u32 row, u32 sub) { return (u64)row << 32 | sub; }
+  FORCE_INLINE NamedSlot& named_place(u64 key) const { return named[spot(key, drop.constant)]; }
   FORCE_INLINE ListSlot& list_place(const u32* gl, u32 sub) const {
     return llc[spot((u64)(uintptr_t)gl ^ (u64)sub << 40, drop.list)];
   }
-  FORCE_INLINE ConstSlot& const_place(u32 name, u32 list) const {
-    return cvc[spot((u64)name << 32 | list, drop.constant)];
-  }
+  FORCE_INLINE ConstSlot& const_place(u64 key) const { return cvc[spot(key, drop.constant)]; }
   // ---- literals
   Vec<const BN*> bigs;
   Vec<const Str*> strs;
@@ -267,11 +265,15 @@ struct FK {
   // each 0 if not known. With the type goes UNCHECKED if the row has only been
   // typed, with the value PART if it does not show all of the row (see left_out).
   static const u32 UNCHECKED = 1u << 31, PART = 1u << 31;
-  struct Shut { u32 row, sub, val, typ; };                 // rows without loose variables
+  struct Shut { u64 key; u32 val, typ; };                      // rows without loose variables
   struct alignas(64) Loose { u32 key[14], val, typ; };     // up to twelve values, first copy, substitution;
   static const u32 KEY_VALUES = 12;                        // rows that read more: V_RUN
   Shut* shut = nullptr;
   Loose* loose = nullptr;
+  u32 loose_mask = 0;         // picks an entry's distance in bytes from a hash
+  FORCE_INLINE Loose& loose_place(const vec::Key& key) const {
+    return *(Loose*)((char*)loose + (vec::place(key) & loose_mask));
+  }
   // ---- which variables a row reads, where its own word does not say
   struct RdSlot { u64 m; u32 row, far; };
   RdSlot* rds = nullptr;
@@ -408,8 +410,9 @@ struct FK {
   // Levels come in Lean's normal form, so that most that are equal are the same.
   V mk_sort(Lv l) { return intern1(V_SORT, L.normalize(l), 0, 0); }
   FORCE_INLINE V mk_const(u32 name, u32 list) {
-    const ConstSlot& s = const_place(name, list);
-    if (LIKELY(s.name == name && s.list == list)) return s.val;
+    const u64 key = under(name, list);
+    const ConstSlot& s = const_place(key);
+    if (LIKELY(s.key == key)) return s.val;
     return mk_const_miss(name, list);
   }
   V mk_const_miss(u32 name, u32 list);
@@ -544,28 +547,28 @@ struct FK {
   // theirs would have left the instruction cache when they are needed again.
   NOINLINE V value(u32 row, const V* top, u64 cx);
   FORCE_INLINE V eval_const(u32 row, const Row& n, u64 cx) {
-    const u32 r = first_copy(row, n), sub = if_flag(n.w, F_LPARAM, (u32)cx);
-    const NamedSlot& s = named_place(r, sub);
-    if (LIKELY(s.row == r && s.sub == sub)) return s.val;
-    return eval_const_miss(r, sub);
+    const u64 key = under(first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
+    const NamedSlot& s = named_place(key);
+    if (LIKELY(s.key == key)) return s.val;
+    return eval_const_miss((u32)(key >> 32), (u32)key);
   }
   // What a short way calls when it does not suffice is NOINLINE, and is so where
   // it is declared: here, in typing and in conversion. All these call each other,
   // and within a cycle of calls FTLC inlines next to nothing, FORCE_INLINE or
   // not. So the short ways must not be in one.
   NOINLINE V eval_const_miss(u32 row, u32 sub);
-  FORCE_INLINE Shut& shut_place(u32 row, u32 sub) const {
-    return shut[spot((u64)row << 32 | sub, drop.shut)];
-  }
+  FORCE_INLINE Shut& shut_place(u64 key) const { return shut[spot(key, drop.shut)]; }
   // The place, made this key's own.
   FORCE_INLINE Shut& shut_take(u32 row, u32 sub) const {
-    Shut& s = shut_place(row, sub);
-    if (s.row != row || s.sub != sub) s = Shut{row, sub, 0, 0};
+    const u64 key = under(row, sub);
+    Shut& s = shut_place(key);
+    if (s.key != key) s = Shut{key, 0, 0};
     return s;
   }
   FORCE_INLINE V eval_closed(u32 row, u32 sub) {
-    const Shut& s = shut_place(row, sub);
-    if (LIKELY(s.row == row && s.sub == sub && s.val)) {
+    const u64 key = under(row, sub);
+    const Shut& s = shut_place(key);
+    if (LIKELY(s.key == key && s.val)) {
       count_hit();
       left_out += s.val >> 31;
       return s.val & ID_MASK;
@@ -849,11 +852,12 @@ extern template V FK::type_open<false>(u32 row, const V* top, u64 cx, vec::Kept&
 // the entry gets its key at once, and nothing has to be kept.
 FORCE_INLINE V FK::cached_value(u32 row, const V* top, u64 cx) {
   const Row& n = G.nodes[row];
-  const u32 m = node_sup(n.w);
   // At least one bit is set, unless the row reads further than its word shows.
-  if (UNLIKELY(vec::count(m) > KEY_VALUES || (m & SUP_OVF) || !vec::near(m))) return cached_far<VALUE>(row, top, cx);
+  // Then the last one is, SUP_OVF, and so all above it are, which is not near.
+  const u64 m = (u64)((i64)(i32)n.w >> SUP_SHIFT);
+  if (UNLIKELY(!vec::near(m))) return cached_far<VALUE>(row, top, cx);
   const vec::Key key = vec::near_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
-  Loose* const e = &loose[vec::place(key, drop.loose)];
+  Loose* const e = &loose_place(key);
   if (LIKELY(vec::is_key(e->key, key))) {
     if (LIKELY(e->val != 0)) {
       count_hit();
@@ -871,10 +875,10 @@ FORCE_INLINE V FK::cached_value(u32 row, const V* top, u64 cx) {
 template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx, vec::Kept& wait) {
   static_assert(K != VALUE);
   const Row& n = G.nodes[row];
-  const u32 m = node_sup(n.w);
-  if (UNLIKELY(vec::count(m) > KEY_VALUES || (m & SUP_OVF) || !vec::near(m))) return cached_far<K>(row, top, cx);
+  const u64 m = (u64)((i64)(i32)n.w >> SUP_SHIFT);
+  if (UNLIKELY(!vec::near(m))) return cached_far<K>(row, top, cx);
   const vec::Key key = vec::near_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
-  Loose* const e = &loose[vec::place(key, drop.loose)];
+  Loose* const e = &loose_place(key);
   if (LIKELY(vec::is_key(e->key, key))) {
     const u32 had = e->typ;
     if (LIKELY(had != 0) && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
@@ -903,8 +907,9 @@ template <FK::Kind K> NOINLINE V FK::cached_far(u32 row, const V* top, u64 cx) {
   if ((n.hi & HI_MORE) && !seen_wide(row, K == VALUE)) return miss<K>(row, top, cx);
   const u64 m = reads(row);
   if (UNLIKELY(vec::count(m) - 1 >= KEY_VALUES || m >> 63)) return cached_run<K>(row, top, cx);
-  const vec::Key key = vec::far_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
-  Loose* const e = &loose[vec::place(key, drop.loose)];
+  const u32 r = first_copy(row, n), sub = if_flag(n.w, F_LPARAM, (u32)cx);
+  const vec::Key key = vec::near(m) ? vec::near_key(m, top, r, sub) : vec::far_key(m, top, r, sub);
+  Loose* const e = &loose_place(key);
   if (vec::is_key(e->key, key)) {
     const u32 had = K == VALUE ? e->val : e->typ;
     if (LIKELY(had != 0) && (K != TYPE_CHECKED || !(had & UNCHECKED))) {

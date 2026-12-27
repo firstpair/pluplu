@@ -217,9 +217,9 @@ FORCE_INLINE u32 hash_words(u32 w, u64 first, const u32* p, u32 k) {
 // no two inlined functions share a place on the stack. So a function with many
 // lookups in it has one Kept, and hands it to all: only one of them can wait.
 struct Kept { u32 w[16]; };
-// near: the values are within sixteen places of each other, which needs no
-// memory to put them together.
-FORCE_INLINE bool near(u64 m) { return !(m >> __builtin_ctzll(m) >> 16); }
+// near: the values are within twelve places of each other, which needs no
+// memory to put them together, and there are no more than twelve.
+FORCE_INLINE bool near(u64 m) { return !(m >> __builtin_ctzll(m) >> 12); }
 
 #if VEC_AVX2
 typedef __m256i Half;
@@ -255,19 +255,17 @@ FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
   b[14] = b[15] = 0;
   return Key{_mm256_loadu_si256((const __m256i*)b), _mm256_loadu_si256((const __m256i*)(b + 8))};
 }
-// Each word of the first half times the word below it, and the sum of these.
+// Where the entry of a key is: its bits from the sixth on may be used. The two
+// halves are put together, each word times its neighbour, and the sum of these.
 // Values and rows have fewer than 32 bits, so that with the constants no factor
-// is 0, which would hide the other. The place is what remains of 64 bits when
-// the last `drop` are gone.
-FORCE_INLINE u64 place(const Key& k, u32 drop) {
-  const __m256i a = _mm256_xor_si256(k.lo, _mm256_setr_epi32((int)0x9E3779B1, (int)0xC2B2AE3D, (int)0xD6E8FEB9, (int)0x85EBCA77,
-                                                             (int)0xFF51AFD7, (int)0xC4CEB9FE, (int)0xA0761D65, (int)0xE7037ED1));
-  const __m256i b = _mm256_xor_si256(k.hi, _mm256_setr_epi32((int)0x8EBC6AF1, (int)0x9E6C63D1, (int)0xD1B54A33, (int)0xEB44ACCB,
-                                                             (int)0xB5297A4D, (int)0x94D049BB, (int)0xBF58476D, (int)0xDB4F0B91));
-  const __m256i s = _mm256_add_epi64(_mm256_mul_epu32(a, b), _mm256_mul_epu32(_mm256_srli_epi64(a, 32), _mm256_srli_epi64(b, 32)));
+// is 0, which would hide the other.
+FORCE_INLINE u64 place(const Key& k) {
+  const __m256i a = _mm256_xor_si256(_mm256_xor_si256(k.lo, k.hi),
+                                     _mm256_setr_epi32((int)0x9E3779B1, (int)0xC2B2AE3D, (int)0xD6E8FEB9, (int)0x85EBCA77,
+                                                       (int)0xFF51AFD7, (int)0xC4CEB9FE, (int)0xA0761D65, (int)0xE7037ED1));
+  const __m256i s = _mm256_mul_epu32(a, _mm256_srli_epi64(a, 32));
   const __m128i t = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
-  const u64 h = (u64)_mm_cvtsi128_si64(_mm_add_epi64(t, _mm_unpackhi_epi64(t, t)));
-  return h * 0x9E3779B97F4A7C15ull >> drop;
+  return (u64)_mm_cvtsi128_si64(_mm_add_epi64(t, _mm_unpackhi_epi64(t, t))) >> 20;
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   const u32 a = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_load_si256((const __m256i*)e), k.lo));
@@ -337,13 +335,13 @@ FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
   r.hi.val[1] = last(x, y);
   return r;
 }
-FORCE_INLINE u64 place(const Key& k, u32 drop) {
+FORCE_INLINE u64 place(const Key& k) {
   const uint8x16_t none = vdupq_n_u8(0);
   uint8x16_t h = vaesmcq_u8(vaeseq_u8(k.lo.val[0], k.hi.val[1]));
   h = vaesmcq_u8(vaeseq_u8(h, k.lo.val[1]));
   h = vaesmcq_u8(vaeseq_u8(h, k.hi.val[0]));
   h = vaesmcq_u8(vaeseq_u8(h, none));
-  return vgetq_lane_u64(vreinterpretq_u64_u8(h), 0) >> drop;
+  return vgetq_lane_u64(vreinterpretq_u64_u8(h), 0);
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   const u8* p = (const u8*)e;
@@ -377,11 +375,11 @@ FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
   return k;
 }
 FORCE_INLINE Key near_key(u64 m, const u32* src, u32 x, u32 y) { return far_key(m, src, x, y); }
-FORCE_INLINE u64 place(const Key& k, u32 drop) {
+FORCE_INLINE u64 place(const Key& k) {
   u64 h = mum(k.lo.q[0] ^ k.hi.q[2] ^ 0x243F6A8885A308D3ull, k.lo.q[1] ^ 0x13198A2E03707344ull);
   h ^= mum(k.lo.q[2] ^ 0xA4093822299F31D0ull, k.lo.q[3] ^ 0x082EFA98EC4E6C89ull);
   if (k.hi.q[0] | k.hi.q[1]) h ^= mum(k.hi.q[0] ^ 0x452821E638D01377ull, k.hi.q[1] ^ 0xBE5466CF34E90C6Cull);
-  return h * 0x9E3779B97F4A7C15ull >> drop;
+  return h * 0x9E3779B97F4A7C15ull >> 32;
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   u64 d = 0;

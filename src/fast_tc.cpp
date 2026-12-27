@@ -309,8 +309,9 @@ V FK::type_of_miss(V v) {
 // Types of rows.
 
 template <bool CHK> V FK::type_closed(u32 row, u32 sub) {
-  const Shut& s = shut_place(row, sub);
-  if (LIKELY(s.row == row && s.sub == sub && s.typ) && (!CHK || !(s.typ & UNCHECKED))) {
+  const u64 key = under(row, sub);
+  const Shut& s = shut_place(key);
+  if (LIKELY(s.key == key && s.typ) && (!CHK || !(s.typ & UNCHECKED))) {
     count_hit();
     return s.typ & ID_MASK;
   }
