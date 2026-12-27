@@ -152,6 +152,42 @@ def export(case, wrong):
         else:
             expected = case != "elem miss"
             rhs = true if expected != wrong else false
+    elif case.startswith("rec "):
+        # The same rule is applied to different fields, and the same
+        # recursor to different motives, base cases and steps.
+        x, y, z = (expr(bvar=i) for i in range(3))
+        motive = binder(nat, nat)
+        if case == "rec prefixes":
+            def count(base, delta, n):
+                step = binder(nat, binder(nat, call("Nat.add", x, lit(delta))))
+                return call("Nat.rec", motive, lit(base), step, lit(n), us=[one])
+
+            lhs = call("Nat.add", count(2, 3, 6), count(8, 7, 3))
+            rhs = lit(31 if wrong else 49)
+        elif case == "rec fields":
+            ty = call("List", nat, us=[0])
+            xs = call("List.nil", nat, us=[0])
+            for a in (7, 3, 5, 2):
+                xs = call("List.cons", nat, lit(a), xs, us=[0])
+            length = call("List.length", nat, y, us=[0])
+            body = call("Nat.add", z, call("Nat.add", x, length))
+            step = binder(nat, binder(ty, binder(nat, body)))
+            lhs = call("List.rec", nat, binder(ty, nat), lit(4), step, xs, us=[one, 0])
+            rhs = lit(21 if wrong else 27)
+        elif case == "rec function":
+            fn = binder(nat, nat, "forallE")
+            body = apply(y, call("Nat.add", x, call("Nat.succ", z)))
+            step = binder(nat, binder(fn, binder(nat, body)))
+            lhs = call("Nat.rec", binder(nat, fn), binder(nat, x), step, lit(4), lit(3), us=[one])
+            rhs = lit(9 if wrong else 13)
+        else:
+            result_type = binder(nat, nat, "forallE")
+            step = binder(nat, binder(nat, call("Nat.succ", x)))
+            lhs = binder(nat, call("Nat.rec", motive, x, step, lit(7), us=[one]))
+            rhs = x
+            for _ in range(6 if wrong else 7):
+                rhs = call("Nat.succ", rhs)
+            rhs = binder(nat, rhs)
     elif case.startswith("lets"):
         # The outermost value is just outside a block of 64 bindings.
         # In the last expression it is read under another binder as well.
@@ -286,6 +322,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "test.ndjson"
         for case in ("iterate", "iterate nonlinear", "iterate dependent", "iterate once", "iterate overflow",
+                     "rec prefixes", "rec fields", "rec function", "rec local",
                      "lets nested", "lets shared",
                      "wrap ignore", "wrap read", "wrap swap", "wrap partial",
                      "size nested", "size outside", "size extending", "size opaque",

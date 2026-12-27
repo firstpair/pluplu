@@ -29,6 +29,7 @@ void RK::begin_task(u32 task, bool names_apart) {
   stk.clear();
   lstk.clear();
   c_major.clear();
+  c_rule.clear();
   for (u32 i = 0; i < WKI_COUNT; i++) wkc[i] = NONE;
   new_tc();
 }
@@ -545,11 +546,12 @@ bool RK::inductive_reduce_rec(E e, bool cheap_rec, bool cheap_proj, E* out) {
   u32 base = stk.n;
   S.get_app_args(e, stk);
   u32 nargs = stk.n - base;
-  u32 major_idx = rec->n1 + rec->n3 + rec->n4 + rec->n2;
-  if (major_idx >= nargs) {
+  const u64 pos = (u64)rec->n1 + rec->n3 + rec->n4 + rec->n2;
+  if (pos >= nargs) {
     stk.n = base;
     return false;
   }
+  const u32 major_idx = (u32)pos;
   E major = stk[base + major_idx];
   if (rec->flags & RF_K) major = to_cnstr_when_K(induct, rec->n1, major, cheap_rec, cheap_proj);
   if (!is_prop(infer(major))) major = cheap_rec ? whnf_core(major, cheap_rec, cheap_proj) : whnf(major);
@@ -588,18 +590,17 @@ bool RK::inductive_reduce_rec(E e, bool cheap_rec, bool cheap_proj, E* out) {
     stk.n = base;
     return false;
   }
-  // rhs_args = params, motives, minors, then the constructor's fields
-  u32 nfixed = rec->n1 + rec->n3 + rec->n4;
-  u32 abase = stk.n;
-  for (u32 i = 0; i < nfixed; i++) stk.push(stk[base + i]);
-  for (u32 i = 0; i < nfields; i++) stk.push(stk[mbase + nmajor - nfields + i]);
-  u32 nrhs = stk.n - abase;
-  E rhs = ci_rule_rhs(rec, rule[2]);
-  for (u32 i = 0; i < nrhs; i++) {
-    if (S.tag(rhs) != T_LAM) kfail("recursor rule is not a function of its arguments");
-    rhs = S.bind_body(rhs);
-  }
-  {
+  // A recursive call keeps the levels, parameters, motives and minors.
+  // Its indices and major premise determine which rule and fields to use.
+  const u32 nfixed = rec->n1 + rec->n3 + rec->n4;
+  const u32 fields = mbase + nmajor - nfields;
+  auto body = [&]() {
+    E r = ci_rule_rhs(rec, rule[2]);
+    for (u32 i = 0; i < nfixed + nfields; i++) {
+      if (S.tag(r) != T_LAM) kfail("recursor rule is not a function of its arguments");
+      r = S.bind_body(r);
+    }
+    if (!rec->nlp || !S.has_lparam(r)) return r;
     Lv tmp[8];
     Vec<Lv> big;
     Lv* lv = tmp;
@@ -609,9 +610,27 @@ bool RK::inductive_reduce_rec(E e, bool cheap_rec, bool cheap_proj, E* out) {
       lv = big.d;
     }
     for (u32 i = 0; i < nls; i++) lv[i] = S.const_lvls(rec_fn)[1 + i];
-    rhs = S.instantiate_lparams(rhs, rec->lps, lv, nls);
+    return S.instantiate_lparams(r, rec->lps, lv, nls);
+  };
+  E fixed = e;
+  for (u32 i = nfixed; i < nargs; i++) fixed = S.app_fn(fixed);
+  E rhs;
+  if (rec->task != LOCAL_TASK && !S.has_loose_bvars(fixed)) {
+    // Closed arguments can be substituted under the fields without
+    // lifting. The key includes the rule even for a nullary constructor.
+    const u64 key = (u64)fixed << 32 | (u32)(rule - rules);
+    if (u32* old = c_rule.find(key)) rhs = *old;
+    else {
+      rhs = S.instantiate_core(body(), nfields, stk.d + base, nfixed, true);
+      c_rule.put(key, rhs);
+    }
+    rhs = S.instantiate_rev(rhs, stk.d + fields, nfields);
+  } else {
+    const u32 start = stk.n;
+    for (u32 i = 0; i < nfixed; i++) stk.push(stk[base + i]);
+    for (u32 i = 0; i < nfields; i++) stk.push(stk[fields + i]);
+    rhs = S.instantiate_rev(body(), stk.d + start, nfixed + nfields);
   }
-  rhs = S.instantiate_rev(rhs, stk.d + abase, nrhs);
   if (nargs > major_idx + 1) {
     rhs = S.mk_app_n(rhs, stk.d + base + major_idx + 1, nargs - major_idx - 1);
   }
