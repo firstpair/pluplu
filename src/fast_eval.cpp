@@ -114,16 +114,24 @@ void FK::grow_tab(Tier& T) {
 }
 
 void FK::clear_tier(Tier& T) {
-  // One declaration may have made it large: give the memory back.
   NearLine* const lines = near_lines + (T.first >> LINE_SHIFT);
-  const size_t line_bytes = ((size_t)(T.used() >> LINE_SHIFT) + 2) * sizeof(NearLine);
-  if (T.used() > (1u << 23)) {
+  const size_t nlines = (size_t)(T.used() >> LINE_SHIFT) + 2;
+  if (T.used() > large) {
+    // One declaration made it large: give the memory back. The first lines are
+    // read before there is a value, so they are written to at once: see
+    // populate_pages.
     renew_pages(mem + (size_t)T.first * 8, (size_t)T.used() * 8);
-    renew_pages(lines, line_bytes);
+    renew_pages(lines, nlines * sizeof(NearLine));
+    memset((void*)lines, 0, 2 * sizeof(NearLine));
     T.lim = T.first;
+  } else {
+    memset((void*)lines, 0, nlines * sizeof(NearLine));
   }
-  memset((void*)lines, 0, T.used() > (1u << 23) ? 2 * sizeof(NearLine) : line_bytes);
-  if (T.nblocks > (1u << 17)) renew_pages(T.blocks, (size_t)T.nblocks * sizeof(NearLine));
+#ifdef PLU_DEBUG
+  // What a line kept would be the name of a value that is no more.
+  for (size_t i = 0; i < nlines; i++) CHECK(lines[i].n == 0);
+#endif
+  if (T.nblocks > large >> 6) renew_pages(T.blocks, (size_t)T.nblocks * sizeof(NearLine));
   T.n = T.first;
   T.made = 0;
   T.nblocks = 0;
@@ -918,11 +926,13 @@ void FK::init() {
   set_places(k);
   closed_limit = 3u << 20;      // 24 MB
   open_limit = 3u << 18;        // 6 MB
-  if (const char* s = getenv("PLU_VALUES")) {   // in units of 8 bytes: closed,open
-    unsigned x, y;
-    int k = sscanf(s, "%u,%u", &x, &y);
+  large = 1u << 23;             // 64 MB
+  if (const char* s = getenv("PLU_VALUES")) {   // in units of 8 bytes: closed,open,large
+    unsigned x, y, z;
+    int k = sscanf(s, "%u,%u,%u", &x, &y, &z);
     if (k >= 1) closed_limit = x;
-    if (k >= 1) open_limit = k == 2 ? y : x;
+    if (k >= 1) open_limit = k >= 2 ? y : x;
+    if (k >= 3) large = z;
   }
   if (const char* s = getenv("PLU_VALUE_CAP")) {
     u32 cap = (u32)strtoul(s, nullptr, 10);

@@ -305,6 +305,7 @@ struct FK {
   ProbeBudget probe;
   u32 closed_limit = 0;       // at a declaration boundary past this many units of closed values all is
   u32 open_limit = 0;         // dropped, past this many of open ones those
+  u32 large = 0;              // a store of more units than this gives its memory back then
   const char* why = nullptr;
   FastStats st;
 

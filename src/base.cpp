@@ -68,10 +68,16 @@ void release_pages(void* p, size_t bytes) {
 }
 
 void renew_pages(void* p, size_t bytes) {
-  // Whole pages inside the range only.
-  uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
-  uintptr_t lo = ((uintptr_t)p + page - 1) & ~(page - 1), hi = ((uintptr_t)p + bytes) & ~(page - 1);
-  if (hi <= lo) return;
+  // Only whole pages can go. What the range has of a page at either end is
+  // cleared by hand: the caller relies on finding nothing but zeros.
+  const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE), from = (uintptr_t)p, to = from + bytes;
+  const uintptr_t lo = (from + page - 1) & ~(page - 1), hi = to & ~(page - 1);
+  if (hi <= lo) {
+    memset(p, 0, bytes);
+    return;
+  }
+  memset(p, 0, lo - from);
+  memset((void*)hi, 0, to - hi);
   int flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
 #ifdef MAP_NORESERVE
   flags |= MAP_NORESERVE;
