@@ -10,8 +10,8 @@
 //   - `Nat.add`, `sub`, `mul`, `pow`, `beq`, `ble`, `shiftLeft`, `shiftRight`
 //     are computed natively once their defining equations hold by the kernel's
 //     own conversion, on variables, with the native rule off;
-//   - `List.length`, `List.concat`, `List.set` and `List.get!Internal` use
-//     checked equations on list constructors. The dependent `List.get`
+//   - `List.length`, `List.concat`, `List.set`, `List.getD` and `List.get!Internal`
+//     use checked equations on constructors. The dependent `List.get`
 //     uses a release fingerprint that covers the Fin index as well.
 //   - `Nat.div`, `mod`, `gcd`, `land`, `lor`, `xor`, the byte array functions
 //     and the `String` type have no such equations. They are recognised by a
@@ -44,13 +44,15 @@ struct Prelude {
   bool bytes_data = false;    // format 3.2: the data of a byte array literal
   bool ba_size = false;       // `ByteArray.size` on a literal
   bool ba_get = false;        // `ByteArray.getAsNat!` on a literal
-  u32 list_length = NONE, list_concat = NONE, list_set = NONE;
+  u32 ball_lt = NONE, dec_intro = NONE;  // bounded decisions with a Boolean field
+  u32 list_length = NONE, list_concat = NONE, list_set = NONE, list_get_d = NONE;
   u32 list_get = NONE;        // List.get!Internal, once both cons equations hold
   u32 list_get_fin = NONE, fin_mk = NONE;  // List.get with a Fin index
   bool list_op(u32 name) const {
-    return name != NONE && (name == list_length || name == list_concat || name == list_set || name == list_get_fin);
+    return name != NONE && (name == list_length || name == list_concat || name == list_set ||
+                            name == list_get_d || name == list_get_fin);
   }
-  u32 list_arity(u32 name) const { return name == list_length ? 2 : name == list_set ? 4 : 3; }
+  u32 list_arity(u32 name) const { return name == list_length ? 2 : (name == list_set || name == list_get_d) ? 4 : 3; }
   FORCE_INLINE bool op(u32 o) const { return (native >> o) & 1u; }
 };
 extern Prelude P;

@@ -18,6 +18,8 @@ enum Kind : u32 {
   ROW, FK_VALUE,               // thunks: export row + environment, or FK value
   LAMBDA, CTOR, NUM,           // body + environment, constructor + fields, small Nat
   BIND,                        // thunk + parent
+  RANGE,                       // every numeral in [0,x), with x > 1
+  UNAVAILABLE,                 // an erased proof, never forced successfully
   MOVED
 };
 struct Cell {
@@ -39,6 +41,7 @@ struct Machine {
   u32 list_row = NONE;
   Vec<Id> prefix;              // heads seen so far, then the remaining tail
   bool indexing = false;
+  bool try_ranges = true, used_range = false;
   u32 depth = 0;
   u32 fuel = 1u << 30;
   // At most 12 MiB for the two semispaces, plus the argument stack.
@@ -186,6 +189,27 @@ struct Machine {
     return v.x;
   }
 
+  // The two operands vary independently over concrete numerals. Keep
+  // a result only when every choice gives the same numeral or Boolean.
+  // Even equal bounds do not tell us that two indices are the same.
+  Cell uniform(NatOp op, Cell a, Cell b) {
+    u32 lo_a = a.kind == NUM ? a.x : 0, hi_a = a.kind == NUM ? a.x : a.x - 1;
+    u32 lo_b = b.kind == NUM ? b.x : 0, hi_b = b.kind == NUM ? b.x : b.x - 1;
+    switch (op) {
+      case OP_MUL: if (!hi_a || !hi_b) return {NUM, 0, 0}; break;
+      case OP_SUB: if (hi_a <= lo_b) return {NUM, 0, 0}; break;
+      case OP_DIV: if (!hi_b || hi_a < lo_b) return {NUM, 0, 0}; break;
+      case OP_MOD: if (!hi_a || (lo_b == 1 && hi_b == 1)) return {NUM, 0, 0}; break;
+      case OP_BEQ: if (hi_a < lo_b || hi_b < lo_a) return {CTOR, WK.Bool_false, 0}; break;
+      case OP_BLE:
+        if (hi_a <= lo_b) return {CTOR, WK.Bool_true, 0};
+        if (lo_a > hi_b) return {CTOR, WK.Bool_false, 0};
+        break;
+      default: break;
+    }
+    stop();
+  }
+
   // Only use native operations admitted by this export's prelude.
   // If an operation is not admitted the regular delta rule still applies.
   bool nat_op(u32 name, Cell& out) {
@@ -199,8 +223,15 @@ struct Machine {
     else if (name == WK.Nat_ble) op = OP_BLE;
     else return false;
     if (!P.op(op)) return false;
-    u32 a = number(stack.pop());
-    u32 b = number(stack.pop());
+    Cell lhs = force(stack.pop());
+    if (lhs.kind != NUM && lhs.kind != RANGE) stop();
+    Cell rhs = force(stack.pop());
+    if (rhs.kind != NUM && rhs.kind != RANGE) stop();
+    if (lhs.kind == RANGE || rhs.kind == RANGE) {
+      out = uniform(op, lhs, rhs);
+      return true;
+    }
+    u32 a = lhs.x, b = rhs.x;
     u32 x;
     switch (op) {
       case OP_ADD: if (__builtin_add_overflow(a, b, &x)) stop(); break;
@@ -248,6 +279,40 @@ struct Machine {
     return true;
   }
 
+  // Nat.decidableBallLT n P H tests H 0, ..., H (n-1), in order.
+  // The release fingerprint covers the recursion and Decidable's layout.
+  // We need only the Boolean field. Missing proofs are thunks, so
+  // any attempt to inspect one stops evaluation in force().
+  bool bounded(Cell& out) {
+    const u32 n = number(stack.back());
+    u32 result = WK.Bool_true;
+    const bool range = try_ranges && n > 1;
+    for (u32 i = 0; i < n; i++) {
+      k.tick();
+      // force can move the heap. Reload H from the rooted argument stack.
+      Cell h = force(stack[stack.n - 3]);
+      if (h.kind != LAMBDA || node_tag(G.nodes[h.x].w) != T_LAM) return false;
+      used_range |= range;
+      Id index = alloc(range ? Cell{RANGE, n, 0} : Cell{NUM, i, 0});
+      Id env = extend(h.x, index, h.env);
+      u32 body = G.nodes[h.x].b;
+      env = extend(body, alloc({UNAVAILABLE, 0, 0}), env);
+      Cell d = force(alloc({ROW, body, env}));
+      if (d.kind != CTOR || d.x != P.dec_intro) stop();
+      Cell b = force(lookup(d.env, 0));
+      if (b.kind != CTOR || b.env || (b.x != WK.Bool_true && b.x != WK.Bool_false)) stop();
+      if (b.x == WK.Bool_false) {
+        result = b.x;
+        break;
+      }
+      if (range) break;
+    }
+    stack.n -= 3;
+    Id proof = alloc({BIND, alloc({UNAVAILABLE, 0, 0}), 0});
+    out = {CTOR, P.dec_intro, alloc({BIND, alloc({CTOR, result, 0}), proof})};
+    return true;
+  }
+
   Cell constant(u32 name, u32 levels, u32 count) {
     const Decl* d = k.find(name);
     if (!d || d->nlp != levels) stop();
@@ -260,6 +325,10 @@ struct Machine {
       }
       Cell v;
       if (count == 2 && nat_op(name, v)) return v;
+    }
+    if (name == P.ball_lt && count == 3) {
+      Cell v;
+      if (bounded(v)) return v;
     }
     if (name == P.list_get && count >= 4 && !indexing) {
       Cell v;
@@ -277,7 +346,7 @@ struct Machine {
 
   Cell force(Id id) {
     Cell cur = (*heap)[id];
-    if (cur.kind == CTOR || cur.kind == NUM || cur.kind == LAMBDA) return cur;
+    if (cur.kind == CTOR || cur.kind == NUM || cur.kind == RANGE || cur.kind == LAMBDA) return cur;
     CHECK_STACK();
     if (++depth > 8192) stop();
     stack.push(id);
@@ -333,7 +402,7 @@ struct Machine {
           cur.env = extend(cur.x, stack.pop(), cur.env);
           cur.kind = ROW;
           break;
-        case NUM: case CTOR:
+        case NUM: case RANGE: case CTOR:
           if (stack.n != base) stop();
           goto done;
         default: stop();
@@ -360,12 +429,18 @@ bool FK::closed_bool(V v, u32 expected) {
   // parameters, fields or universe arguments. Exports supply their own Bool.
   const Decl* d = find(expected);
   if (!d || d->kind != DK_CTOR || d->n1 != WK.Bool || d->nlp || d->n3 || d->n4) return false;
-  Machine machine(*this);
-  try {
-    machine.alloc({});  // 0 is the empty environment
-    Cell c = machine.force(machine.alloc({FK_VALUE, v, 0}));
-    return c.kind == CTOR && c.x == expected && !c.env;
-  } catch (Unknown&) {
-    return false;
+  // When a symbolic index is observed, discard the entire speculative
+  // heap. Every memoized thunk on the second pass uses concrete indices.
+  for (u32 pass = 0; pass < 2; pass++) {
+    Machine machine(*this);
+    machine.try_ranges = pass == 0;
+    try {
+      machine.alloc({});  // 0 is the empty environment
+      Cell c = machine.force(machine.alloc({FK_VALUE, v, 0}));
+      return c.kind == CTOR && c.x == expected && !c.env;
+    } catch (Unknown&) {
+      if (!machine.used_range) break;
+    }
   }
+  return false;
 }

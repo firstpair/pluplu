@@ -598,7 +598,7 @@ static const Pin PINS[] = {
     {nullptr, nullptr, nullptr}};
 
 static const char* PIN_ROOTS[] = {"Nat.div", "Nat.mod", "Nat.gcd", "Nat.land", "Nat.lor", "Nat.xor",
-                                  "List.get", "String", "ByteArray", "UInt8.ofNat", "ByteArray.size", "ByteArray.getAsNat!"};
+                                  "Nat.decidableBallLT", "List.get", "String", "ByteArray", "UInt8.ofNat", "ByteArray.size", "ByteArray.getAsNat!"};
 
 static bool pinned(const char* dotted, bool verbose) {
   u32 name = find_name_path(dotted);
@@ -683,7 +683,7 @@ struct Equations {
 
   // Check both the polymorphic type and the equations on arbitrary
   // elements and tails. No native list reductions run during admission.
-  enum ListOp { LENGTH, CONCAT, SET };
+  enum ListOp { LENGTH, CONCAT, SET, GET_D };
   u32 list_op(const char* path, ListOp op) {
     u32 name = find_name_path(path);
     const Decl* d = safe_decl(name);
@@ -698,9 +698,12 @@ struct Equations {
     if (op == LENGTH) {
       if (!g_const0(body, WK.Nat)) return NONE;
     } else {
-      if (op == SET && (!g_pi(body, &dom, &body) || !g_const0(dom, WK.Nat))) return NONE;
-      u32 i = op == SET ? 2 : 1;
-      if (!g_pi(body, &dom, &body) || !g_bvar(dom, i) || !list_of(body, i + 1)) return NONE;
+      bool indexed = op == SET || op == GET_D;
+      if (indexed && (!g_pi(body, &dom, &body) || !g_const0(dom, WK.Nat))) return NONE;
+      u32 i = indexed ? 2 : 1;
+      if (!g_pi(body, &dom, &body) || !g_bvar(dom, i)) return NONE;
+      bool result_ok = op == GET_D ? g_bvar(body, i + 1) : list_of(body, i + 1);
+      if (!result_ok) return NONE;
     }
 
     RStore& S = K.S;
@@ -718,8 +721,10 @@ struct Equations {
       auto cat = [&](E l) { return S.mk_app(S.mk_app(f, l), a); };
       return eq(cat(nil), cons(a, nil)) && eq(cat(xs), cons(head, cat(tail))) ? name : NONE;
     }
-    auto set = [&](E l, E i) { return S.mk_app(S.mk_app(S.mk_app(f, l), i), a); };
-    return eq(set(xs, zero), cons(a, tail)) && eq(set(xs, s(x)), cons(head, set(tail, x))) ? name : NONE;
+    auto apply = [&](E l, E i) { return S.mk_app(S.mk_app(S.mk_app(f, l), i), a); };
+    if (op == GET_D)
+      return eq(apply(xs, zero), head) && eq(apply(xs, s(x)), apply(tail, x)) ? name : NONE;
+    return eq(apply(xs, zero), cons(a, tail)) && eq(apply(xs, s(x)), cons(head, apply(tail, x))) ? name : NONE;
   }
 
   // For an arbitrary α : Type u and instance, verify the two reductions
@@ -827,12 +832,19 @@ void prelude_admit(bool verbose) {
     if (P.op(OP_DIV) && fn_decl(WK.Nat_shiftRight, N, N, N) && Q->eq(Q->ap(WK.Nat_shiftRight, x, Z), x) &&
         Q->eq(Q->ap(WK.Nat_shiftRight, x, S1(y)), Q->ap(WK.Nat_div, Q->ap(WK.Nat_shiftRight, x, y), two)))
       P.native |= 1u << OP_SHR;
+    // Older releases had separate isTrue and isFalse constructors.
+    u32 intro = find_name_path("Decidable.intro");
+    if (ctor_decl(intro, find_name_path("Decidable"), 0, 1, 2, 0) && pinned("Nat.decidableBallLT", verbose)) {
+      P.ball_lt = find_name_path("Nat.decidableBallLT");
+      P.dec_intro = intro;
+    }
     u32 getter = find_name_path("List.get!Internal");
     if (Q->list_get(getter)) P.list_get = getter;
     if (list_shape()) {
       P.list_length = Q->list_op("List.length", Equations::LENGTH);
       P.list_concat = Q->list_op("List.concat", Equations::CONCAT);
       P.list_set = Q->list_op("List.set", Equations::SET);
+      P.list_get_d = Q->list_op("List.getD", Equations::GET_D);
       // The recursive Fin index carries a dependent proof. Pin the
       // entire definition, including Fin.mk and the bound on its value.
       if (pinned("List.get", verbose)) {
@@ -877,9 +889,11 @@ void prelude_admit(bool verbose) {
     fprintf(stderr, "prelude: Nat %s; native:", P.nat_ok ? "ok" : "not Lean's");
     for (u32 i = 0; i < OP_COUNT; i++)
       if (P.op(i)) fprintf(stderr, " %s", names[i]);
+    if (P.ball_lt != NONE) fprintf(stderr, " ballLT");
     if (P.list_length != NONE) fprintf(stderr, " listLength");
     if (P.list_concat != NONE) fprintf(stderr, " listConcat");
     if (P.list_set != NONE) fprintf(stderr, " listSet");
+    if (P.list_get_d != NONE) fprintf(stderr, " listGetD");
     if (P.list_get_fin != NONE) fprintf(stderr, " listGetFin");
     if (P.list_get != NONE) fprintf(stderr, " listGet");
     static const char* st[3] = {"not Lean's", "ok", "unknown"};

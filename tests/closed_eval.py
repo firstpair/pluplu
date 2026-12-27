@@ -16,10 +16,11 @@ GOOD = Path(".data/arena/good")
 GET = "List.get!Internal"
 
 
-def decision(index, expected, result, forged=False, overflow=False):
-    # Reuse the actual prelude, through the declaration of instInhabitedNat.
+def decision(index, expected, result, forged=False, overflow=False, get_d=False):
+    source = "magma-string-n4" if get_d else "magma-list-deep-n21"
+    stop = "List.getD" if get_d else "instInhabitedNat"
     rows, names, terms = [], [""], []
-    for line in (GOOD / "perf/magma-list-deep-n21.ndjson").read_text().splitlines():
+    for line in (GOOD / f"perf/{source}.ndjson").read_text().splitlines():
         row = json.loads(line)
         rows.append(row)
         if "in" in row:
@@ -30,7 +31,13 @@ def decision(index, expected, result, forged=False, overflow=False):
             terms.append(row)
         if "def" in row:
             d = row["def"]
-            if forged and names[d["name"]] == GET:
+            if forged and get_d and names[d["name"]] == "List.getD":
+                # A getD with the same type that always returns its last argument.
+                last = d["value"]
+                for _ in range(3):
+                    last = terms[last]["lam"]["body"]
+                terms[last]["lam"]["body"] = next(t["ie"] for t in terms if t.get("bvar") == 0)
+            if forged and not get_d and names[d["name"]] == GET:
                 # Same type and name, but always return the instance's default.
                 body = d["value"]
                 for _ in range(4):
@@ -38,7 +45,7 @@ def decision(index, expected, result, forged=False, overflow=False):
                 inst = next(t["ie"] for t in terms if t.get("bvar") == 2)
                 terms[body].clear()
                 terms[body].update(ie=body, proj=dict(idx=0, struct=inst, typeName=names.index("Inhabited")))
-            if names[d["name"]] == "instInhabitedNat":
+            if names[d["name"]] == stop:
                 break
 
     def expr(**fields):
@@ -68,13 +75,19 @@ def decision(index, expected, result, forged=False, overflow=False):
     xs = call("List.nil", nat, us=[0])
     for a in (7, 3):
         xs = call("List.cons", nat, lit(a), xs, us=[0])
-    item = call(GET, nat, call("instInhabitedNat"), xs, lit(index), us=[0])
+    if get_d:
+        item = call("List.getD", nat, xs, lit(index), lit(11), us=[0])
+    else:
+        item = call(GET, nat, call("instInhabitedNat"), xs, lit(index), us=[0])
     if overflow:
         item = call("Nat.add", item, lit(2**32 - 1))
     declare("lookupProbe", nat, item)
     a, b = call("lookupProbe"), lit(expected)
-    prop = call("Eq", nat, a, b, us=[one])
-    test = call("Decidable.decide", prop, call("Nat.decEq", a, b))
+    if get_d:
+        test = call("Nat.beq", a, b)
+    else:
+        prop = call("Eq", nat, a, b, us=[one])
+        test = call("Decidable.decide", prop, call("Nat.decEq", a, b))
     want = call("Bool.true" if result else "Bool.false")
     declare("decisionProbe", call("Eq", call("Bool"), test, want, us=[one]),
             call("Eq.refl", call("Bool"), want, us=[one]))
@@ -117,6 +130,15 @@ def main():
                     raise SystemExit(log)
                 print(f"ok decision {index=} {expected=} {result=} {forged=} {overflow=}")
 
+        for index, expected, forged in [(0, 3, False), (1, 7, False), (2, 11, False), (0, 11, True)]:
+            for result in (True, False):
+                rows = decision(index, expected, result, forged=forged, get_d=True)
+                path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+                log = compare(int(not result))
+                if ("listGetD" in log.replace(";", " ").split()) == forged:
+                    raise SystemExit(log)
+                print(f"ok getD {index=} {expected=} {result=} {forged=}")
+
         # Keep the offsets small enough for both reference checkers.
         original = (GOOD / "other/nat-lit-offset.ndjson").read_text()
         for k, m in [(4, 3), (4, 2), (1, 0), (0, 1)]:
@@ -127,7 +149,8 @@ def main():
     # Bound work rather than elapsed time. A retry in the reference kernel
     # could otherwise hide a lost shortcut.
     for case, steps in [("perf/magma-list-deep-n36", 3_000_000),
-                        ("perf/magma-list-pair-n21", 125_000_000),
+                        ("perf/magma-list-pair-n21", 50_000),
+                        ("perf/magma-list-pair-n7", 50_000),
                         ("other/nat-lit-offset", 50_000),
                         ("perf/unfold-before-literal-fallback", 50_000)]:
         path = GOOD / (case + ".ndjson")

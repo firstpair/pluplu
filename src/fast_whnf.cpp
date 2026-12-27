@@ -408,6 +408,29 @@ bool FK::unfold(V v, V* out) {
     *out = m;
     return true;
   }
+  // Nat.add recurses on its right operand. Its admitted zero equation
+  // works with an open left operand too. After the first step only look
+  // for zeros already known or exposed by one ordinary unfolding.
+  if (is_open(v) && is_nat_op(v) && is_const0(head(v), WK.Nat_add)) {
+    V x = v;
+    do {
+      V y = arg(x, 1);
+      if (!is_nat_zero(y)) {
+        if (!is_open(y) || is_nat_op(y) || !unfold(y, &y)) break;
+        if (!is_nat_zero(y)) {
+          if (tag(y) != V_APP && tag(y) != V_PROJ && tag(y) != V_CONST) break;
+          V z = x == v ? whnf(y) : at(y).whnf;
+          if (!z || !is_nat_zero(z)) break;
+        }
+      }
+      tick();
+      x = arg(x, 0);
+    } while (is_open(x) && nargs(x) == 2 && head(x) == head(v));
+    if (x != v) {
+      *out = at(v).unf = x;
+      return true;
+    }
+  }
   const Decl* d = is_delta(v);
   V r;
   if (tag(v) == V_CONST) {
@@ -682,7 +705,7 @@ bool FK::reduce_list(V v, V* out) {
     i = whnf(i);
     if (tag(i) != V_NAT || !nat_small(i)) return false;
     u64 n = nat_u64(i);
-    if (name == P.list_get_fin) {
+    if (name == P.list_get_fin || name == P.list_get_d) {
       while (n) {
         tick();
         xs = whnf(arg(xs, 2));
