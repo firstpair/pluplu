@@ -126,6 +126,7 @@ struct ExportRec {
 }  // namespace
 
 void supply_recursors(bool quot_init, bool verbose) {
+  if (!G.bare_blocks) return;
   struct Missing { u32 task, name; };
   Vec<Missing> missing;
   for (u32 i = 0; i < G.ntasks; i++) {

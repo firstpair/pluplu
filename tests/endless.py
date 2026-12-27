@@ -122,6 +122,9 @@ def export(lhs, rhs):
                  us=[one, 0, 0])
     declare("spinPair", pi(nat, pair), lam(nat, call(
         "Nat.rec", lam(nat, pair), mk(var(0), var(0)), lam(nat, lam(pair, again)), lit(HUGE), us=[one])))
+    # The fields by functions, as a structure comes with them.
+    declare("left", pi(pair, nat), lam(pair, project(var(0), 0)), "abbrev")
+    declare("right", pi(pair, nat), lam(pair, project(var(0), 1)), "abbrev")
     # The first half forgets the argument, the second one is the argument.
     declare("half", pi(nat, pair), lam(nat, mk(long(), var(0))))
 
@@ -148,6 +151,8 @@ def export(lhs, rhs):
             return call("Decidable.decide", call("Eq", nat, call("zeros"), n, us=[one]),
                         call("Nat.decEq", call("zeros"), n))
         t = call(head, number[which.pop(0)])
+        if which and which[0] in ("left", "right"):
+            return call(which[0], t)
         return project(t, int(which[0])) if which else t
 
     ty = call("Bool") if rhs.startswith("Bool.") else nat
@@ -162,6 +167,8 @@ CASES = [
     ("later a", "later b", True),
     ("spinPair a 0", "spinPair b 0", True),
     ("spinPair a 1", "spinPair b 1", True),
+    ("spinPair a left", "spinPair b left", True),
+    ("spinPair a right", "spinPair b right", True),
     ("forget a", "forget b", True),
     ("forget a", "forget c", True),
     ("keep a", "keep b", True),
@@ -169,12 +176,20 @@ CASES = [
     ("half a 0", "half c 0", True),
     ("half a 1", "half b 1", True),
     ("half a 1", "half c 1", False),
+    ("half a left", "half c left", True),
+    ("half a left", "half c 0", True),
+    ("half a right", "half b right", True),
+    ("half a right", "half c right", False),
     ("late d", "late e", True),
     ("late d", "late f", False),
     ("late a", "late c", False),
     ("latePair d 0", "latePair f 0", True),
     ("latePair d 1", "latePair e 1", True),
     ("latePair d 1", "latePair f 1", False),
+    ("latePair d left", "latePair f left", True),
+    ("latePair d right", "latePair e right", True),
+    ("latePair d right", "latePair e 1", True),
+    ("latePair d right", "latePair f right", False),
     ("zeros= 0", "Bool.true", True),
     ("zeros= 0", "Bool.false", False),
     ("zeros= 1", "Bool.false", True),

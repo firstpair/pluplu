@@ -585,6 +585,7 @@ struct Chunk {
   Vec<u32> late;              // rows whose attributes wait for another chunk's
   u64 lines = 0;
   bool failed = false;
+  bool bare = false;          // is there a block without recursors?
 };
 
 #if VEC_TEXT
@@ -1670,6 +1671,7 @@ struct Worker {
     t.ntypes = dtypes.n;
     t.nctors = dctors.n;
     t.nrecs = drecs.n;
+    ck->bare |= !drecs.n;
     t.kind = TK_INDUCT;
     t.rows_end = ck->known[2] ? ck->next[2] : NONE;
     u32 task = ck->tasks.n;
@@ -3049,6 +3051,7 @@ int read_export(const char* path, int threads, bool verbose) {
     ndecls += ck.decls.n;
     ntasks += ck.tasks.n;
     lines += ck.lines;
+    G.bare_blocks |= ck.bare;
   }
   if (ndecls >= 0x7FFFFFFFull) decline("too many declarations");
   G.nnames = run[0];

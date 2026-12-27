@@ -182,6 +182,7 @@ struct Store {
   u32 ndecls = 0;
   Task* tasks = nullptr;
   u32 ntasks = 0;
+  bool bare_blocks = false;   // are there blocks without recursors? (implicit.cpp)
   u32* decl_of_name = nullptr; // name id -> declaration id, or NONE
   int format = 32;      // 31: export format 3.1 (Lean 4.37 rules); 32: format 3.2 (4.38)
   bool dup_names = false;
