@@ -598,7 +598,7 @@ static const Pin PINS[] = {
     {nullptr, nullptr, nullptr}};
 
 static const char* PIN_ROOTS[] = {"Nat.div", "Nat.mod", "Nat.gcd", "Nat.land", "Nat.lor", "Nat.xor",
-                                  "List.get", "String", "ByteArray", "UInt8.ofNat", "ByteArray.size", "ByteArray.getAsNat!"};
+                                  "Nat.decidableBallLT", "List.get", "String", "ByteArray", "UInt8.ofNat", "ByteArray.size", "ByteArray.getAsNat!"};
 
 static bool pinned(const char* dotted, bool verbose) {
   u32 name = find_name_path(dotted);
@@ -827,6 +827,12 @@ void prelude_admit(bool verbose) {
     if (P.op(OP_DIV) && fn_decl(WK.Nat_shiftRight, N, N, N) && Q->eq(Q->ap(WK.Nat_shiftRight, x, Z), x) &&
         Q->eq(Q->ap(WK.Nat_shiftRight, x, S1(y)), Q->ap(WK.Nat_div, Q->ap(WK.Nat_shiftRight, x, y), two)))
       P.native |= 1u << OP_SHR;
+    // Older releases had separate isTrue and isFalse constructors.
+    u32 intro = find_name_path("Decidable.intro");
+    if (ctor_decl(intro, find_name_path("Decidable"), 0, 1, 2, 0) && pinned("Nat.decidableBallLT", verbose)) {
+      P.ball_lt = find_name_path("Nat.decidableBallLT");
+      P.dec_intro = intro;
+    }
     u32 getter = find_name_path("List.get!Internal");
     if (Q->list_get(getter)) P.list_get = getter;
     if (list_shape()) {
@@ -877,6 +883,7 @@ void prelude_admit(bool verbose) {
     fprintf(stderr, "prelude: Nat %s; native:", P.nat_ok ? "ok" : "not Lean's");
     for (u32 i = 0; i < OP_COUNT; i++)
       if (P.op(i)) fprintf(stderr, " %s", names[i]);
+    if (P.ball_lt != NONE) fprintf(stderr, " ballLT");
     if (P.list_length != NONE) fprintf(stderr, " listLength");
     if (P.list_concat != NONE) fprintf(stderr, " listConcat");
     if (P.list_set != NONE) fprintf(stderr, " listSet");

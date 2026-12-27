@@ -44,6 +44,7 @@ struct Prelude {
   bool bytes_data = false;    // format 3.2: the data of a byte array literal
   bool ba_size = false;       // `ByteArray.size` on a literal
   bool ba_get = false;        // `ByteArray.getAsNat!` on a literal
+  u32 ball_lt = NONE, dec_intro = NONE;  // bounded decisions with a Boolean field
   u32 list_length = NONE, list_concat = NONE, list_set = NONE;
   u32 list_get = NONE;        // List.get!Internal, once both cons equations hold
   u32 list_get_fin = NONE, fin_mk = NONE;  // List.get with a Fin index

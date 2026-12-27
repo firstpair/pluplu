@@ -127,7 +127,8 @@ def main():
     # Bound work rather than elapsed time. A retry in the reference kernel
     # could otherwise hide a lost shortcut.
     for case, steps in [("perf/magma-list-deep-n36", 3_000_000),
-                        ("perf/magma-list-pair-n21", 125_000_000),
+                        ("perf/magma-list-pair-n21", 50_000),
+                        ("perf/magma-list-pair-n7", 50_000),
                         ("other/nat-lit-offset", 50_000),
                         ("perf/unfold-before-literal-fallback", 50_000)]:
         path = GOOD / (case + ".ndjson")
