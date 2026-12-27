@@ -190,6 +190,9 @@ FORCE_INLINE u32 first_copy(u32 row) {
 
 // Result of reading: 0 ok, EXIT_REJECT for a malformed export.
 int read_export(const char* path, int threads, bool verbose);
+// For tests: two numbers for all that is in the store, however it came there.
+// The second is about which rows are copies of each other.
+void store_digest(u64 out[2]);
 
 // Find the name with this prefix and string component, or NONE.
 u32 find_name_str(u32 pre, const u8* s, size_t len);

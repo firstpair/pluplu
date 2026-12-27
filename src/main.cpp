@@ -10,6 +10,7 @@ int main(int argc, char** argv) {
   int threads = (int)std::thread::hardware_concurrency();
   bool verbose = false;
   bool read_only = false;
+  bool digest = false;
   const char* only = nullptr;
   const char* print_pins = nullptr;
   const char* print_closure = nullptr;
@@ -19,6 +20,7 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "-j") && i + 1 < argc) threads = atoi(argv[++i]);
     else if (!strcmp(argv[i], "-v")) verbose = true;
     else if (!strcmp(argv[i], "--read-only")) read_only = true;
+    else if (!strcmp(argv[i], "--digest")) digest = true;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
     else if (!strcmp(argv[i], "--stack-mb") && i + 1 < argc) stack_mb = (size_t)atol(argv[++i]);
     else if (!strcmp(argv[i], "--print-pins") && i + 1 < argc) print_pins = argv[++i];
@@ -55,6 +57,12 @@ int main(int argc, char** argv) {
   if (print_pins) {
     // Fingerprints of this export's built-in definitions, for src/pins.inc.
     prelude_print_pins(print_pins);
+    return 0;
+  }
+  if (digest) {
+    u64 d[2];
+    store_digest(d);
+    printf("%016llx %016llx\n", (unsigned long long)d[0], (unsigned long long)d[1]);
     return 0;
   }
   if (read_only) return 0;

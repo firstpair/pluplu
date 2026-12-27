@@ -15,6 +15,7 @@
 // lean4export writes them take a fast path; any other shape takes the general
 // parser below, which decides the same way.
 #include "store.h"
+#include "vec.h"
 #include "wk.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -450,6 +451,63 @@ struct Chunk {
   bool failed = false;
 };
 
+#if VEC_TEXT
+// Four lines of five are applications, written like this:
+//   {"app":{"arg":B,"fn":A},"ie":ID}
+// and ID is the number after the last row's. So what stands between the second
+// number of one line and the first of the next is known before it is read, and
+// is at most 32 bytes long while ID has at most nine digits.
+struct Between {
+  static const u32 ID_MAX = 999999999;
+  alignas(32) u8 s[64];
+  vec::Text text, one;   // one: 1 where ID has its last digit
+  u32 id = ID_MAX + 100;   // not set yet
+  u32 last = 0;          // where that digit is
+  u32 left = 0;          // how far it is from 9
+  u32 len = 0;           // of the line's end
+  u32 end = 0, all = 0;  // a bit for each byte of the line's end, and of all
+  void set(u32 to) {
+    u8 d[10];
+    u32 n = 0;
+    for (u32 v = to; v || !n; v /= 10) d[n++] = (u8)('0' + v % 10);
+    memset(s, 0, sizeof s);
+    memcpy(s, "},\"ie\":", 7);
+    for (u32 i = 0; i < n; i++) s[7 + i] = d[n - 1 - i];
+    memcpy(s + 7 + n, "}\n{\"app\":{\"arg\":", 16);
+    id = to;
+    last = 6 + n;
+    left = 9 - to % 10;
+    len = 9 + n;
+    end = (1u << len) - 1;
+    all = (u32)(((u64)1 << (23 + n)) - 1);
+    u8 o[32] = {0};
+    o[last] = 1;
+    one = vec::text(o);
+    text = vec::text(s);
+  }
+  FORCE_INLINE void next() {
+    if (UNLIKELY(!left)) return carry();
+    id++;
+    left--;
+    text = vec::add(text, one);
+  }
+  // The last digit is a 9. (In s it is still what it was after the last carry.)
+  NOINLINE void carry() {
+    u32 i = last;
+    do s[i--] = '0'; while (i > 6 && s[i] == '9');
+    if (i == 6) return set(id + 1);
+    s[i]++;
+    id++;
+    left = 9;
+    text = vec::text(s);
+  }
+  FORCE_INLINE void go_to(u32 to) {
+    if (UNLIKELY(to - id > 8)) return set(to);
+    while (id != to) next();
+  }
+};
+#endif
+
 struct Worker {
   Arena arena{(size_t)1 << 20};   // strings, big literals, lists: lives as long as the store
   Vec<u8> buf;
@@ -626,6 +684,10 @@ struct Worker {
 
   // ---- the fast path --------------------------------------------------------
   bool fast_line(const u8*& pp);
+#if VEC_TEXT
+  Between between;
+  u32 app_lines(const u8*& q, const u8* limit, u32 most);
+#endif
 
   // ---- the general parser ---------------------------------------------------
   const u8* p = nullptr;   // cursor
@@ -1928,6 +1990,50 @@ FORCE_INLINE bool Worker::fast_line(const u8*& pp) {
 #undef END_ROW2
 }
 
+#if VEC_TEXT
+// Reads applications from q on as long as they are written as above, at most
+// `most` lines, which start before limit. Returns how many; q is after them.
+u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
+  static const u32 START = 14;   // {"app":{"arg":
+  if (!EQ16(q, "{\"app\":{\"arg\":") || !ck->known[2]) return 0;
+  const u32 first = ck->next[2], room = cap(2) < Between::ID_MAX ? cap(2) : Between::ID_MAX;
+  if (first >= room) return 0;
+  const u32 stop = most < room - first ? first + most : room;
+  between.go_to(first);
+  Between t = between;
+  const u8* p = q;
+  for (;;) {
+    const u8* x = p + START;
+    const u64 d = vec::digits(vec::text(x));
+    const u32 m = (u32)__builtin_ctzll(~d);
+    const u8* y = x + m + 6;
+    const u32 n = (u32)__builtin_ctzll(~(d >> (m + 6)));
+    // One to nine digits each. What begins with a 0 is left to others.
+    if (UNLIKELY(m - 1 > 8 || n - 1 > 8 || *x == '0' || *y == '0')) break;
+    if (UNLIKELY(load64(x + m) << 16 != lit_val(",\"fn\":", 6, 0) << 16)) break;
+    y += n;
+    const u32 same = vec::same(vec::text(y), t.text);
+    if (UNLIKELY((same & t.end) != t.end)) break;
+    u32 a, b;
+    vec::two_numbers(x + m, m, y, n, &b, &a);
+    if (UNLIKELY(a >= t.id || b >= t.id)) break;
+    Row& r = G.nodes[t.id];   // all 0 until now
+    put_field(r.a, a);
+    put_field(r.b, b);
+    put_field(r.w, (u32)T_APP);
+    __builtin_prefetch(&G.nodes[a]);
+    __builtin_prefetch(&G.nodes[b]);
+    p = y + t.len;
+    t.next();
+    if ((same & t.all) != t.all || t.id == stop || p >= limit) break;
+  }
+  between = t;
+  ck->next[2] = t.id;
+  q = p;
+  return t.id - first;
+}
+#endif
+
 void Worker::parse(const u8* begin, const u8* limit, bool first_chunk) {
   // Lines that start in [begin, limit) are ours. The data extends to
   // data_end, which is past the end of the last such line.
@@ -1943,6 +2049,15 @@ void Worker::parse(const u8* begin, const u8* limit, bool first_chunk) {
   }
   while (q < limit) {
     for (u32 k = 0; k < BATCH && q < limit; k++) {
+#if VEC_TEXT
+      if (LIKELY(!g_general_only)) {
+        if (const u32 n = app_lines(q, limit, BATCH - k)) {
+          lines += n;
+          k += n - 1;
+          continue;
+        }
+      }
+#endif
       lines++;
       if (LIKELY(!g_general_only) && LIKELY(fast_line(q))) continue;
       const u8* nl = (const u8*)memchr(q, '\n', (size_t)(data_end - q));
@@ -1952,7 +2067,7 @@ void Worker::parse(const u8* begin, const u8* limit, bool first_chunk) {
     }
     finish_rows();
   }
-  ck->lines = lines;
+  ck->lines += lines;
 }
 
 // ---------------------------------------------------------------------------
@@ -2257,6 +2372,10 @@ void settle_row(u32 root, Vec<u32>& stack) {
 namespace {
 
 const size_t CHUNK = (size_t)2 << 20;
+// The text comes in pieces small enough to stay in the processor's own cache
+// together with the rows that are made of them.
+static const size_t PIECE = getenv("PLU_PIECE") ? strtoull(getenv("PLU_PIECE"), nullptr, 10) : (size_t)128 << 10;
+const size_t FRONT = 64;   // bytes that may be looked at before the text
 
 struct Reader {
   int fd = -1;
@@ -2396,39 +2515,46 @@ struct Reader {
         ck.first[2] = ck.next[2] = 0;
         w.unfinished = 0;
       }
-      u64 start = ci * CHUNK;
-      u64 stop = start + CHUNK < size ? start + CHUNK : size;
+      const u64 stop = (ci + 1) * CHUNK < size ? (ci + 1) * CHUNK : size;
       // One byte before the chunk tells whether a line starts at its start.
-      u64 from = ci == 0 ? 0 : start - 1;
-      size_t have = fill(w, from, (size_t)(stop - from) + 4096, 0);
-      const u8* base = w.buf.d;
-      const u8* begin = base;
-      if (ci != 0) {
-        const u8* nl = (const u8*)memchr(base, '\n', have < (size_t)(stop - from) ? have : (size_t)(stop - from));
-        if (!nl) continue;   // no line starts in this chunk
-        begin = nl + 1;
-      }
-      // Extend the data until the last line that starts before `stop` ends.
-      for (;;) {
-        u64 end_off = from + have;
-        if (end_off >= size) break;
-        // Is there a newline at or after the last byte of the chunk proper?
-        size_t tail_from = (size_t)(stop - from) - 1;
-        if (have > tail_from && memchr(w.buf.d + tail_from, '\n', have - tail_from)) break;
-        size_t more = have < ((size_t)1 << 30) ? have : ((size_t)1 << 30);
-        if (more < 65536) more = 65536;
-        size_t off_begin = (size_t)(begin - w.buf.d);
-        size_t got = fill(w, end_off, more, have);
-        begin = w.buf.d + off_begin;
-        base = w.buf.d;
-        if (got == 0) break;
-        have += got;
-      }
-      w.data_end = w.buf.d + have;
-      w.at_file_end = from + have >= size;
-      const u8* limit = w.buf.d + (size_t)(stop - from);
+      u64 to = ci == 0 ? 0 : ci * CHUNK - 1;   // the file has been read up to here,
+      size_t have = 0;                         // the last bytes of it are in the buffer,
+      bool found = ci == 0;                    // and there is the chunk's first line
+      bool header = ci == 0;
+      size_t want = PIECE;
       try {
-        w.parse(begin, limit, ci == 0);
+        for (;;) {
+          const size_t got = fill(w, to, want, FRONT + have);
+          to += got;
+          have += got;
+          u8* const text = w.buf.d + FRONT;
+          const bool all = got == 0 || to >= size;
+          // Lines that start before `own` are the chunk's.
+          const size_t own = (size_t)(stop - (to - have));
+          size_t at = 0;
+          if (!found) {
+            const u8* nl = (const u8*)memchr(text, '\n', have < own ? have : own);
+            if (!nl) {
+              if (all || have >= own) break;   // no line starts in this chunk
+              have = 0;
+              continue;
+            }
+            found = true;
+            at = (size_t)(nl + 1 - text);
+          }
+          size_t whole = have;   // the end of the last line that is here to its end
+          if (!all) while (whole > at && text[whole - 1] != '\n') whole--;
+          if (at < whole && at < own) {
+            w.data_end = text + whole;
+            w.at_file_end = all;
+            w.parse(text + at, text + (whole < own ? whole : own), header);
+            header = false;
+          }
+          if (all || whole >= own) break;
+          have -= whole;
+          memmove(text, text + whole, have);
+          want = have > PIECE ? have : PIECE;   // a long line is not to be looked through many times
+        }
       } catch (const ParseError&) {
         ck.failed = true;
         failed.store(true);
@@ -2723,4 +2849,89 @@ int read_export(const char* path, int threads, bool verbose) {
             G.dup_names ? ", duplicate names merged" : "");
   }
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// For tests.
+
+void store_digest(u64 out[2]) {
+  u64 h = 0;
+  auto word = [&](u64 x) {
+    h = (h ^ x) * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 32;
+  };
+  auto words = [&](const u32* p, size_t n) {
+    word(n);
+    for (size_t i = 0; i < n; i++) word(p[i]);
+  };
+  auto bytes = [&](const u8* p, size_t n) {
+    word(n);
+    for (size_t i = 0; i < n; i++) word(p[i]);
+  };
+  for (u64 x : {(u64)G.format, (u64)G.nnames, (u64)G.nlevels, (u64)G.nnodes, (u64)G.ndecls, (u64)G.ntasks, G.nlines}) word(x);
+  for (u32 i = 1; i < G.nnames; i++) {
+    const NameEnt& e = G.names[i];
+    word(e.pre);
+    word(e.len_kind);
+    if (name_kind(e) == NK_NUM) word(e.num);
+    else bytes(e.str, name_len(e));
+  }
+  for (u32 i = 0; i < G.nlevels; i++)
+    for (u32 x : {G.levels[i].kind, G.levels[i].a, G.levels[i].b, (u32)G.level_flags[i]}) word(x);
+  for (u32 i = 0; i < G.nnodes; i++) {
+    const Row& n = G.nodes[i];
+    word(n.w & ~F_COPY);
+    word(n.hi);
+    switch (node_tag(n.w)) {
+      case T_CONST: {
+        const u32* l = const_levels(n);
+        word(n.a);
+        words(l + 1, l[0]);
+        break;
+      }
+      case T_STR: case T_BYTES: {
+        const Str* s = (const Str*)node_ptr(n);
+        bytes(s->s, s->len);
+        break;
+      }
+      case T_NAT:
+        if (n.w & F_X) word(bn_hash((const BN*)node_ptr(n)));
+        else word(node_u64(n));
+        break;
+      default:
+        word(n.a);
+        word(n.b);
+        if (node_tag(n.w) != T_APP) word(n.c);
+        break;
+    }
+  }
+  for (u32 i = 0; i < G.ndecls; i++) {
+    const Decl& d = G.decls[i];
+    for (u32 x : {d.name, d.type, d.value, (u32)d.kind, (u32)d.safety, (u32)d.hint, (u32)d.flags, d.height, d.task,
+                  d.n1, d.n2, d.n3, d.n4})
+      word(x);
+    words(d.lps, d.nlp);
+    if (!d.ext) continue;
+    u32 n = 1 + d.ext[0];
+    if (d.kind == DK_INDUCT) n += 1 + d.ext[n];
+    if (d.kind == DK_REC) n += 1 + 3 * d.ext[n];
+    words(d.ext, n);
+  }
+  for (u32 i = 0; i < G.ntasks; i++) {
+    const Task& t = G.tasks[i];
+    for (u32 x : {t.first, t.ntypes, t.nctors, t.nrecs, t.rows_end, (u32)t.kind}) word(x);
+  }
+  for (u32 i = 0; i < G.nlets; i++) word(G.lets[i]);
+  for (u64 i = 0; i < G.ncrefs; i++) word(G.crefs[i]);
+  out[0] = h;
+  // Each row's class by its first row in the file.
+  h = 0;
+  Vec<u32> least;
+  least.resize_zero(G.nnodes);
+  for (u32 i = 0; i < G.nnodes; i++) {
+    u32& x = least[first_copy(i)];
+    if (!x) x = i + 1;
+    word(x);
+  }
+  out[1] = h;
 }
