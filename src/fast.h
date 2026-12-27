@@ -620,6 +620,23 @@ struct FK {
   // Its declaration if it unfolds.
   const Decl* is_delta(V v) const { return may_unfold(v) ? decl_of(head(v)) : nullptr; }
   bool unfold(V v, V* out);                // delta, and beta with the arguments at hand
+  // A definition that is nothing but a field of its last argument, as Lean makes
+  // one for every field of a structure: how many arguments it has, which field
+  // it is, and of what. No arguments: the definition is something else.
+  struct FieldFn { const Decl* d; u32 arity, sname, idx; };
+  FieldFn field_fns[512] = {};
+  FORCE_INLINE const FieldFn& field_fn(const Decl* d) {
+    FieldFn& f = field_fns[(size_t)(d - G.decls) & 511u];
+    if (UNLIKELY(f.d != d)) find_field_fn(f, d);
+    return f;
+  }
+  static void find_field_fn(FieldFn& f, const Decl* d);
+  // A call of one, with all its arguments?
+  FORCE_INLINE bool is_field_call(V v) {
+    if (tag(v) != V_APP || !may_unfold(v)) return false;
+    const FieldFn& f = field_fn(decl_of(at(v).a));
+    return f.arity && nargs(v) >= f.arity;
+  }
   V apply(V f, const V* as, u32 n);        // a function value to arguments, last first
   bool reduce_rec(V v, bool cheap_proj, V* out);
   bool quot_reduce(V v, V* out);

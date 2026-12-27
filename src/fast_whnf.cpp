@@ -445,6 +445,20 @@ NOINLINE V FK::whnf_core_miss(V v0, bool cheap_proj) {
 // ---------------------------------------------------------------------------
 // Unfolding definitions.
 
+void FK::find_field_fn(FieldFn& f, const Decl* d) {
+  f = FieldFn{d, 0, 0, 0};
+  if (d->kind != DK_DEF || !closed_row(d->value)) return;
+  u32 row = d->value, n = 0;
+  while (node_tag(G.nodes[row].w) == T_LAM) {
+    row = G.nodes[row].b;
+    n++;
+  }
+  const Row& p = G.nodes[row];
+  if (!n || node_tag(p.w) != T_PROJ) return;
+  const Row& s = G.nodes[p.c];
+  if (node_tag(s.w) == T_BVAR && s.a == 0) f = FieldFn{d, n, p.a, p.b};
+}
+
 bool FK::unfold(V v, V* out) {
   if (!may_unfold(v)) return false;
   if (u32 m = at(v).unf) {
@@ -478,6 +492,18 @@ bool FK::unfold(V v, V* out) {
   V r;
   if (tag(v) == V_CONST) {
     r = eval_decl(d->value, sub_of(v));
+  } else if (is_field_call(v)) {
+    // Instances are found inside one another, by a chain of such calls. The
+    // projection in between would be made only to be reduced.
+    FK_CHECK_STACK();
+    const FieldFn f = field_fn(d);
+    const V s = arg(v, f.arity - 1);
+    r = read_field(s, f.sname, f.idx);
+    if (!r) {
+      r = mk_proj(f.sname, f.idx, s);
+      if (tag(r) == V_PROJ) at(r).core = at(r).corec = r;
+    }
+    r = mk_app(r, rest(v), nargs(v) - f.arity);
   } else {
     const u32 n = nargs(v);
     u32 used = 0;

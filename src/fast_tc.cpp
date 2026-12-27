@@ -1030,7 +1030,9 @@ V FK::step(V v) {
 // budget did not suffice.
 int FK::step_on_budget(V v, V* out, u64 budget, bool far) {
   V u = v;
-  if (!far) {
+  // The structure that a field is of may take long to reduce.
+  const bool field = !far && !at(v).unf && is_field_call(v);
+  if (!far && !field) {
     unfold(v, &u);
     switch (tag(u)) {
       case V_APP: case V_PROJ: break;
@@ -1041,8 +1043,12 @@ int FK::step_on_budget(V v, V* out, u64 budget, bool far) {
       return 1;
     }
   }
-  if (probing) {   // on that budget
+  auto go = [&] {
+    if (field) unfold(v, &u);
     *out = far ? whnf(u) : whnf_core(u, true);
+  };
+  if (probing) {   // on that budget
+    go();
     return 1;
   }
   const u64 hard0 = step_hard;
@@ -1051,7 +1057,7 @@ int FK::step_on_budget(V v, V* out, u64 budget, bool far) {
   const bool eager0 = eager_reduce;
   if (budget < step_hard - steps) step_hard = steps + budget;
   int r = 1;
-  if (attempt(run_out, [&] { *out = far ? whnf(u) : whnf_core(u, true); })) {
+  if (attempt(run_out, go)) {
     r = -1;
     stk.n = stk0;
     fsp = fsp0;
