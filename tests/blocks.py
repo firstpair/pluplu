@@ -8,8 +8,11 @@ type of a field where only typing can find fault with it, since the field's type
 unfolds to one that does not mention it. "after": the same term in a definition
 after the block, where all of it is known, is fine.
 
-Run with python3 tests/blocks.py ./pluplu [path/to/leanchecker].
-The optional oracle must support format 3.2 and --from-export.
+Every case is written in format 3.2 and again in format 3.1, whose rules are
+those of Lean 4.37.
+
+Run with python3 tests/blocks.py ./pluplu [leanchecker of Lean 4.38 [of 4.37]].
+The optional oracles must support --from-export.
 """
 import os
 import subprocess
@@ -23,8 +26,10 @@ A, B, a, b, p = c("A"), c("B"), c("a"), c("b"), c("p")
 
 
 class File(Export):
-    def __init__(self):
+    def __init__(self, version="3.2.0"):
         super().__init__()
+        self.version = version
+        self.rows[0]["meta"]["format"]["version"] = version
         self.rows.append({"il": 2, "succ": 1})
         self.level = {}
         self.axiom("A", TYPE)
@@ -59,10 +64,14 @@ class File(Export):
             idx = 0
             fields = [self.count(t) - params for _, t in ctors]
             one = len(ctors) == 1 and self.count(ty) == params
-            ts.append(dict(all=names, ctors=[self.name(x) for x, _ in ctors], hasEta=one and not rec, hasLargeElim=large,
-                           hasProjections=one if projections is None else projections, isImpredicative=False, isK=False, isRec=rec, isUnsafe=False,
-                           levelParams=lps, name=self.name(n), numIndices=self.count(ty) - params,
-                           numNested=nested, numParams=params, type=self.term(ty)))
+            if self.version < "3.2":
+                more = dict(isReflexive=False)
+            else:
+                more = dict(hasEta=one and not rec, hasLargeElim=large, hasProjections=one if projections is None else projections,
+                            isImpredicative=False, isK=False)
+            ts.append(dict(all=names, ctors=[self.name(x) for x, _ in ctors], isRec=rec, isUnsafe=False, levelParams=lps,
+                           name=self.name(n), numIndices=self.count(ty) - params, numNested=nested, numParams=params,
+                           type=self.term(ty), **more))
             for (x, t), k in zip(ctors, fields):
                 cs.append(dict(cidx=idx, induct=self.name(n), isUnsafe=False, levelParams=lps, name=self.name(x),
                                numFields=k, numParams=params, type=self.term(t)))
@@ -174,8 +183,8 @@ def cases():
     yield "good: let", [dict(types=[("N", TYPE, [("N.z", N), ("N.c", pi("h", let("y", A, a, A), N))])])], None
 
 
-def export(blocks, after, warm):
-    f = File()
+def export(blocks, after, warm, version):
+    f = File(version)
     for x in blocks:
         f.block(**x)
     if after and warm != "no":
@@ -186,35 +195,39 @@ def export(blocks, after, warm):
 
 def main():
     binary = os.path.abspath(sys.argv[1])
-    oracle = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
+    oracles = [os.path.abspath(x) for x in sys.argv[2:] if x != "-v"]
     n = wrong = accepted = 0
     with tempfile.TemporaryDirectory() as d:
-        for name, blocks, after in cases():
-            for warm in ("no", "after") if after else ("no",):
-                path = os.path.join(d, "case.ndjson")
-                with open(path, "w") as f:
-                    f.write(export(blocks, after, warm))
-                got = {}
-                for what, env in (("reference kernel", {"PLU_FAST": "0"}), ("pluplu", {}), ("both", {"PLU_BOTH": "1"}),
-                                  ("general reader", {"PLU_READER": "general"})):
-                    r = subprocess.run([binary, "-j", "1", path], env={**os.environ, **env}, stdin=subprocess.DEVNULL,
-                                       capture_output=True)
-                    got[what] = r.returncode
-                if oracle:
-                    r = subprocess.run([oracle, "--silent", "--from-export", path], stdin=subprocess.DEVNULL, capture_output=True)
-                    got["Lean"] = 0 if r.returncode == 0 else 1
-                n += 1
-                if name.startswith("undecided") and warm == "after":
-                    good = got.pop("Lean", 0) == 0 and set(got.values()) == {2}
-                else:
-                    good = len(set(got.values())) == 1 and set(got.values()) <= {0, 1}
-                if name.startswith("good") and got["reference kernel"] != 0:
-                    good = False
-                accepted += got["reference kernel"] == 0
-                if not good:
-                    wrong += 1
-                if not good or "-v" in sys.argv[3:]:
-                    print("%-45s %-6s %s" % (name, warm, " ".join("%s=%d" % x for x in got.items())))
+        path = os.path.join(d, "case.ndjson")
+        for k, version in enumerate(("3.2.0", "3.1.0")):
+            for name, blocks, after in cases():
+                for warm in ("no", "after") if after else ("no",):
+                    with open(path, "w") as f:
+                        f.write(export(blocks, after, warm, version))
+                    got = {}
+                    for what, env in (("reference kernel", {"PLU_FAST": "0"}), ("pluplu", {}), ("both", {"PLU_BOTH": "1"}),
+                                      ("general reader", {"PLU_READER": "general"})):
+                        r = subprocess.run([binary, "-j", "1", path], env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                                           capture_output=True)
+                        got[what] = r.returncode
+                    if k < len(oracles):
+                        r = subprocess.run([oracles[k], "--silent", "--from-export", path], stdin=subprocess.DEVNULL,
+                                           capture_output=True)
+                        got["Lean"] = 0 if r.returncode == 0 else 1
+                    n += 1
+                    if name.startswith("undecided") and warm == "after":
+                        good = got.pop("Lean", 0) == 0 and set(got.values()) == {2}
+                    else:
+                        good = len(set(got.values())) == 1 and set(got.values()) <= {0, 1}
+                    # Lean 4.37 does not yet take a structure of proofs for one with a single element.
+                    fine = name.startswith("good") and not (k and warm == "after" and name == "good: one element")
+                    if fine and got["reference kernel"] != 0:
+                        good = False
+                    accepted += got["reference kernel"] == 0
+                    if not good:
+                        wrong += 1
+                    if not good or "-v" in sys.argv[2:]:
+                        print("%s %-45s %-6s %s" % (version, name, warm, " ".join("%s=%d" % x for x in got.items())))
     print("%d cases, %d accepted, %d wrong" % (n, accepted, wrong))
     return 1 if wrong else 0
 
