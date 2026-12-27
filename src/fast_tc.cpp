@@ -1342,7 +1342,11 @@ bool FK::try_eta_struct(V t, V s) {
   }
   bool r = true;
   u32 ns = nargs(s);
+  // Fields that are proofs prove the same: t and s have the same type, and the
+  // fields before, which the proposition may mention, are equal by then.
+  const u64 skip = skip_args(s);
   for (u32 i = nparams; i < ns; i++) {
+    if (skipped(skip, ns, ns - 1 - i)) continue;
     V proj = mk_proj(induct, i - nparams, t);
     if (!def_eq(proj, arg(s, i))) {
       r = false;
