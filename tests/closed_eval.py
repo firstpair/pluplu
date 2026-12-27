@@ -113,7 +113,7 @@ def main():
                 rows = decision(index, expected, result, forged, overflow)
                 path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
                 log = compare(int(result != actual))
-                if (" listGet" in log) == forged:
+                if ("listGet" in log.replace(";", " ").split()) == forged:
                     raise SystemExit(log)
                 print(f"ok decision {index=} {expected=} {result=} {forged=} {overflow=}")
 
