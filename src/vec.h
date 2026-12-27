@@ -343,4 +343,90 @@ FORCE_INLINE bool is_key(const u32* e, const Key& k) {
 FORCE_INLINE void put_key(u32* e, const Key& k) { memcpy(e, &k, 64); }   // the entry's own words become 0
 #endif
 
+// Which of 16 bytes are t: the i-th sets bit i * STEP, or some of the bits up
+// to the next one's. In plain C++ a byte may also be said to be t if one before
+// it is.
+#if VEC_AVX2
+const u32 STEP = 1;
+FORCE_INLINE u64 which(const u8* p, u8 t) {
+  return (u32)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)p), _mm_set1_epi8((char)t)));
+}
+#elif VEC_NEON
+const u32 STEP = 4;
+FORCE_INLINE u64 which(const u8* p, u8 t) {
+  const uint16x8_t x = vreinterpretq_u16_u8(vceqq_u8(vld1q_u8(p), vdupq_n_u8(t)));
+  return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(x, 4)), 0) & 0x1111111111111111ull;
+}
+#else
+const u32 STEP = 1;
+FORCE_INLINE u64 which(const u8* p, u8 t) {
+  const u64 one = 0x0101010101010101ull, top = one << 7;
+  u64 r = 0;
+  for (u32 i = 0; i < 2; i++) {
+    const u64 x = load64(p + 8 * i) ^ (one * t);
+    r |= ((((x - one) & ~x & top) >> 7) * 0x0102040810204080ull >> 56) << (8 * i);
+  }
+  return r;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Text by the 32 bytes, where there are vectors.
+#if VEC_AVX2
+#define VEC_TEXT 1
+typedef __m256i Text;
+FORCE_INLINE Text text(const u8* p) { return _mm256_loadu_si256((const __m256i*)p); }
+FORCE_INLINE Text add(Text x, Text y) { return _mm256_add_epi8(x, y); }
+// Bit i: the bytes i are equal; byte i is a decimal digit.
+FORCE_INLINE u32 same(Text x, Text y) { return (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)); }
+FORCE_INLINE u32 digits(Text x) {
+  x = _mm256_sub_epi8(x, _mm256_set1_epi8('0'));
+  return same(_mm256_min_epu8(x, _mm256_set1_epi8(9)), x);
+}
+// Two numbers, x of m digits that end before p and y of n that end before q.
+// Both have one to nine. Sixteen bytes before p and q are read.
+FORCE_INLINE void two_numbers(const u8* p, u32 m, const u8* q, u32 n, u32* x, u32* y) {
+  alignas(32) static const u8 LAST[32] = {0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+                                          255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
+  auto both = [](const u8* a, const u8* b) {
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)a)), _mm_loadu_si128((const __m128i*)b), 1);
+  };
+  __m256i v = _mm256_and_si256(_mm256_sub_epi8(both(p - 16, q - 16), _mm256_set1_epi8('0')), both(LAST + m, LAST + n));
+  v = _mm256_maddubs_epi16(v, _mm256_set1_epi16(10 | 1 << 8));
+  v = _mm256_madd_epi16(v, _mm256_set1_epi32(100 | 1 << 16));
+  v = _mm256_madd_epi16(_mm256_packus_epi32(v, v), _mm256_set1_epi32(10000 | 1 << 16));
+  // Of each: the digits before the last eight, and these.
+  v = _mm256_add_epi64(_mm256_mul_epu32(v, _mm256_set1_epi64x(100000000)), _mm256_srli_epi64(v, 32));
+  *x = (u32)_mm_cvtsi128_si32(_mm256_castsi256_si128(v));
+  *y = (u32)_mm_cvtsi128_si32(_mm256_extracti128_si256(v, 1));
+}
+#elif VEC_NEON
+#define VEC_TEXT 1
+typedef uint8x16x2_t Text;
+FORCE_INLINE Text text(const u8* p) { return vld1q_u8_x2(p); }
+FORCE_INLINE Text add(Text x, Text y) { return Text{{vaddq_u8(x.val[0], y.val[0]), vaddq_u8(x.val[1], y.val[1])}}; }
+FORCE_INLINE u32 bits(uint8x16_t x, uint8x16_t y) {
+  const uint8x16_t bit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040201008040201ull));
+  uint8x16_t r = vpaddq_u8(vandq_u8(x, bit), vandq_u8(y, bit));
+  r = vpaddq_u8(r, r);
+  return vgetq_lane_u32(vreinterpretq_u32_u8(vpaddq_u8(r, r)), 0);
+}
+FORCE_INLINE u32 same(Text x, Text y) { return bits(vceqq_u8(x.val[0], y.val[0]), vceqq_u8(x.val[1], y.val[1])); }
+FORCE_INLINE u32 digits(Text x) {
+  const uint8x16_t zero = vdupq_n_u8('0'), ten = vdupq_n_u8(10);
+  return bits(vcltq_u8(vsubq_u8(x.val[0], zero), ten), vcltq_u8(vsubq_u8(x.val[1], zero), ten));
+}
+FORCE_INLINE u32 number(const u8* p, u32 n) {
+  const u32 gone = n < 8 ? 64 - 8 * n : 0;
+  u64 v = (load64(p - 8) ^ 0x3030303030303030ull) >> gone << gone;
+  v = v * 10 + (v >> 8);
+  v = ((v & 0x000000FF000000FFull) * 0x000F424000000064ull + ((v >> 16) & 0x000000FF000000FFull) * 0x0000271000000001ull) >> 32;
+  return (u32)v + (n == 9 ? (p[-9] - '0') * 100000000u : 0);
+}
+FORCE_INLINE void two_numbers(const u8* p, u32 m, const u8* q, u32 n, u32* x, u32* y) {
+  *x = number(p, m);
+  *y = number(q, n);
+}
+#endif
+
 }  // namespace vec

@@ -275,7 +275,13 @@ V FK::type_of_miss(V v) {
     case V_NAT: case V_STR: case V_BYTES: r = infer_lit(v); break;
     case V_APP: r = type_of_app(v); break;
     case V_PROJ: r = proj_type(type_of(at(v).b), at(v).a, field(v), [&] { return at(v).b; }); break;
-    case V_LAM: r = intern((w & ~15u) | V_PILAM, load64(&at(v).a), &at(v).a + 2, words(v), v); break;
+    case V_LAM: {   // the same row and values
+      const u32 k = words(v);
+      V newest = 0;
+      for (u32 i = 0; i < 2 * k - 1; i++) newest = rest(v)[i] > newest ? rest(v)[i] : newest;
+      r = intern((w & ~15u) | V_PILAM, load64(&at(v).a), &at(v).a + 2, k, newest);
+      break;
+    }
     case V_PI: {
       V* const save = fsp;
       u64 cx;
@@ -700,10 +706,16 @@ bool FK::def_eq(V a, V b) {
 }
 
 bool FK::known_eq(V a, V b) {
-  GenMap& m = eq_yes[((a | b) & OPEN) != 0];
-  return m.count && m.has(pair_key(a, b));
+  const u64 k = pair_key(a, b);
+  if (eq_last[spot(k, drop.equal)] == k) return true;
+  if (LIKELY(steps < EQ_ALL)) return false;
+  return eq_yes[((a | b) & OPEN) != 0].has(k);
 }
-void FK::put_eq(V a, V b) { eq_yes[((a | b) & OPEN) != 0].put(pair_key(a, b), 1); }
+void FK::put_eq(V a, V b) {
+  const u64 k = pair_key(a, b);
+  eq_last[spot(k, drop.equal)] = k;
+  if (UNLIKELY(steps >= EQ_ALL)) eq_yes[((a | b) & OPEN) != 0].put(k, 1);
+}
 
 // Does the row find the same in both frames?
 bool FK::same_reads(u32 ra, const V* ta, u64 ca, u32 rb, const V* tb, u64 cb) {

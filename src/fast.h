@@ -153,10 +153,25 @@ struct ProbeOut {};
 
 // One of the two stores of values. A slot of the table is an id with some more
 // bits of its hash above ID_BITS; 0 is free.
+// Where values are found. A value is mostly looked for soon after the newest
+// of the values that it is made of was made or found. So every LINE_UNITS of
+// the store have a line of places, for the first values whose newest part lies
+// there: it is in the cache when that part is. All others, and those that are
+// made of no values, are in the tier's table.
+struct alignas(64) NearLine {
+  static const u32 PLACES = 12;
+  u8 tag[PLACES];      // bits of the hash
+  u32 n;
+  u32 id[PLACES];      // the value, and five more bits of the hash
+};
+static_assert(sizeof(NearLine) == 64);
+static const u32 LINE_SHIFT = 5;
+
 struct Tier {
   u32* tab = nullptr;
   u32 shift = 0, mask = 0, base_bits = 0;
-  u32 count = 0, grow_at = 0;
+  u32 count = 0, grow_at = 0;   // of the table
+  u32 made = 0;                 // values in all
   u32 first = 0, n = 0;   // units in use: first..n
   u32 lim = 0, end = 0;   // the memory is there up to lim, and may grow to end
   u32 used() const { return n - first; }
@@ -197,6 +212,7 @@ struct FK {
 
   // ---- values, in reserved address space: a record never moves
   char* mem = nullptr;
+  NearLine* near_lines = nullptr;   // by id >> LINE_SHIFT
   Tier tier[2];               // closed, open
   V* fsp = nullptr;           // the stack of frames grows down: the lowest cell in use
   V* fbase = nullptr;
@@ -212,40 +228,40 @@ struct FK {
   Vec<Sub> subs;              // subs[0]: no parameters
   HTab subt;
   Vec<Lv> canon;              // the parameters every declaration's own are renamed to
+  // The caches have one place for each key, and what comes last stays. This is
+  // how many places they have, as powers of two: small ones find nearly as much
+  // as large ones, and more of what is in use stays in the processor's caches.
+  struct Places { u32 shut, loose, level, list, constant, equal; };
+  Places full{13, 12, 12, 11, 12, 13};
+  Places drop{};                           // how many of the hash's 64 bits are not used
+  static FORCE_INLINE u64 spot(u64 key, u32 drop) { return (key * 0x9E3779B97F4A7C15ull) >> drop; }
   struct LvSlot { u32 gid, sub, lv, used; };
   LvSlot* lvc = nullptr;      // (export level, substitution) -> level
-  u32 lvc_mask = 0;
   // A constant's row: its list of levels under a substitution, and then its
   // value. The reader keeps equal lists once, so that the address tells which.
   struct ListSlot { const u32* gl; u32 sub, list; };
   struct ConstSlot { u32 name, list, val, pad; };
   ListSlot* llc = nullptr;
   ConstSlot* cvc = nullptr;
-  static const u32 LLC_BITS = 13, CVC_BITS = 14;
-  u32 llc_bits = 0, cvc_bits = 0;
   FORCE_INLINE ListSlot& list_place(const u32* gl, u32 sub) const {
-    return llc[(((u64)(uintptr_t)gl ^ (u64)sub << 40) * 0x9E3779B97F4A7C15ull) >> (64 - llc_bits)];
+    return llc[spot((u64)(uintptr_t)gl ^ (u64)sub << 40, drop.list)];
   }
   FORCE_INLINE ConstSlot& const_place(u32 name, u32 list) const {
-    return cvc[(((u64)name << 32 | list) * 0x9E3779B97F4A7C15ull) >> (64 - cvc_bits)];
+    return cvc[spot((u64)name << 32 | list, drop.constant)];
   }
   // ---- literals
   Vec<const BN*> bigs;
   Vec<const Str*> strs;
   HTab bigt, strt;
   // ---- caches: a row and the values that it reads -> its value and its type,
-  // each 0 if not known. One place for each key, the last one stays. With the
-  // type goes UNCHECKED if the row has only been typed, with the value PART if
-  // it does not show all of the row (see left_out).
+  // each 0 if not known. With the type goes UNCHECKED if the row has only been
+  // typed, with the value PART if it does not show all of the row (see left_out).
   static const u32 UNCHECKED = 1u << 31, PART = 1u << 31;
   struct Shut { u32 row, sub, val, typ; };                 // rows without loose variables
   struct alignas(64) Loose { u32 key[14], val, typ; };     // up to twelve values, first copy, substitution;
   static const u32 KEY_VALUES = 12;                        // rows that read more: V_RUN
   Shut* shut = nullptr;
   Loose* loose = nullptr;
-  u32 loose_shift = 18;                                    // 32 - loose_bits
-  u32 shut_bits = 15, loose_bits = 14;                     // the sizes in use, and the full ones
-  u32 shut_full = 15, loose_full = 14;
   // ---- which variables a row reads, where its own word does not say
   struct RdSlot { u64 m; u32 row, far; };
   RdSlot* rds = nullptr;
@@ -254,7 +270,12 @@ struct FK {
   GenMap wide_seen;           // delay storing a wide frame until its row recurs
   GenMap widths;              // exact loose variable ranges past the reader's mask
   // ---- conversion
-  GenMap eq_yes[2];           // pairs found equal: of closed values, with an open one
+  // Pairs found equal. The last ones, in a small table; and for a declaration
+  // that takes very many steps all of them, those of closed values apart: terms
+  // that share much would be compared again and again.
+  u64* eq_last = nullptr;
+  static const u64 EQ_ALL = 1u << 17;   // steps
+  GenMap eq_yes[2];
   GenMap eq_no;               // same-head pairs whose arguments differ: per declaration
   GenMap eq_out;              // ... whose comparison ran out, and the budget it had: likewise
   GenMap unit_like[2];
@@ -281,13 +302,14 @@ struct FK {
   void init();
   void reset_open();
   void reset_session();
+  void set_places(u32 most);
   void full_caches();
   void clear_open_caches();
   void clear_closed_caches();
   FastStats totals() const {
     FastStats t = st;
-    t.values += tier[0].count + tier[1].count;
-    t.opens += tier[1].count;
+    t.values += tier[0].made + tier[1].made;
+    t.opens += tier[1].made;
     t.units += tier[0].used() + tier[1].used();
     return t;
   }
@@ -324,11 +346,20 @@ struct FK {
 
   // The value with the first word w whose record goes on with k words of 8
   // bytes: `first`, then those at p, behind which SPARE cells can be read.
-  // `open` has the bit OPEN, in either half, if a part is open.
-  V intern(u32 w, u64 first, const u32* p, u32 k, u64 open);
+  // `newest` is the greatest id among the values that it is made of, or 0:
+  // open values have greater ids than closed ones.
+  V intern(u32 w, u64 first, const u32* p, u32 k, V newest);
+  V intern_far(Tier& T, u32 h, u32 w, u64 first, const u32* p, u32 k);
   static FORCE_INLINE u64 two(u32 a, u32 b) { return (u64)b << 32 | a; }
-  V intern1(u32 w, u32 a, u32 b, u32 open) { return intern(w, two(a, b), nullptr, 1, open); }
-  V add_value(Tier& T, u32 slot, u32 hbits, u32 w, u64 first, const u32* p, u32 k);
+  V intern1(u32 w, u32 a, u32 b, V newest) { return intern(w, two(a, b), nullptr, 1, newest); }
+  V add_value(Tier& T, u32 w, u64 first, const u32* p, u32 k);
+  FORCE_INLINE bool is_value(V id, u32 w, u64 first, const u32* p, u32 k) const {
+    const char* r = mem + (size_t)id * 8;
+    if (load32(r) != w || load64(r + 24) != first) return false;
+    u32 j = 1;
+    while (j < k && load64(r + 24 + 8 * (size_t)j) == load64(p + 2 * j - 2)) j++;
+    return j == k;
+  }
   u32 words(V v);
   void more_room(Tier& T, u32 units);
   void grow_tab(Tier& T);
@@ -376,7 +407,7 @@ struct FK {
   enum Op : u32 { OP_NONE = 0, OP_ADD, OP_SUB, OP_MUL, OP_POW, OP_GCD, OP_MOD, OP_DIV, OP_BEQ, OP_BLE,
                   OP_LAND, OP_LOR, OP_XOR, OP_SHL, OP_SHR, OP_SUCC, OP_SIZE, OP_GET };
   u32 field(V v) const { return at(v).w >> VSUB_SHIFT; }
-  V mk_local(u32 k, V ty) { return intern1(V_LOCAL, k, ty, OPEN); }
+  V mk_local(u32 k, V ty) { return intern1(V_LOCAL, k, ty, ty > OPEN ? ty : OPEN); }   // open in any case
   V mk_nat(u64 v) { return intern1(V_NAT, (u32)v, (u32)(v >> 32), 0); }
   V mk_nat_bn(const BN* b);                // b must outlive the session
   V mk_lit(u32 t, const Str* s);
@@ -463,7 +494,7 @@ struct FK {
     return eval_open(row, top, cx);
   }
   FORCE_INLINE Shut& shut_place(u32 row, u32 sub) const {
-    return shut[(u32)((((u64)row << 32 | sub) * 0x9E3779B97F4A7C15ull) >> (64 - shut_bits))];
+    return shut[spot((u64)row << 32 | sub, drop.shut)];
   }
   // The place, made this key's own.
   FORCE_INLINE Shut& shut_take(u32 row, u32 sub) const {
@@ -694,7 +725,7 @@ template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx) {
   // At least one bit is set, unless the row reads further than its word shows.
   if (UNLIKELY(vec::count(m) > KEY_VALUES || (m & SUP_OVF) || !vec::near(m))) return cached_far<K>(row, top, cx);
   const vec::Key key = vec::near_key(m, top, n.w & F_COPY ? n.rep : row, n.w & F_LPARAM ? (u32)cx : 0);
-  Loose* const e = &loose[vec::hash(key) >> loose_shift];
+  Loose* const e = &loose[(u64)vec::hash(key) << 32 >> drop.loose];
   if (LIKELY(vec::is_key(e->key, key))) {
     const u32 had = K == VALUE ? e->val : e->typ;
     if (LIKELY(had != 0) && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
@@ -725,7 +756,7 @@ template <FK::Kind K> NOINLINE V FK::cached_far(u32 row, const V* top, u64 cx) {
   const u64 m = reads(row);
   if (UNLIKELY(vec::count(m) - 1 >= KEY_VALUES || m >> 63)) return cached_run<K>(row, top, cx);
   const vec::Key key = vec::far_key(m, top, n.w & F_COPY ? n.rep : row, n.w & F_LPARAM ? (u32)cx : 0);
-  Loose* const e = &loose[vec::hash(key) >> loose_shift];
+  Loose* const e = &loose[(u64)vec::hash(key) << 32 >> drop.loose];
   if (vec::is_key(e->key, key)) {
     const u32 had = K == VALUE ? e->val : e->typ;
     if (LIKELY(had != 0) && (K != TYPE_CHECKED || !(had & UNCHECKED))) {
