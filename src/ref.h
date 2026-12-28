@@ -75,6 +75,10 @@ struct RStore {
   u32 abs_n = 0;
   u32 has_idx = 0;
 
+  // Called when a record turns out to need many terms.
+  static const u32 MANY = 1u << 13;
+  void (*when_long)() = nullptr;
+
   void init();
   // Forget everything: a new task starts.
   void reset(bool keep_names_apart);

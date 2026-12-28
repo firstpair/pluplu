@@ -16,9 +16,13 @@ ways to evaluate a closed decision too, and only one of them remembers results.
 At last files with a wrong record, after which there is nothing but records that
 no kernel is ever done with. Who goes through such a file in order rejects it at
 once. So one of our threads has to get to what is wrong too, however the records
-are shared out among them. (Lean takes the constants in the order of a table of
-its own, and may never get there. It is asked about the rest of the file.)
+are shared out among them. And the other way round, one record without end and
+then the wrong one: with two threads or more this has to be found. In a small
+file the first one has to call the others for it, whichever kernel it is in.
+(Lean takes the constants in the order of a table of its own, and may never get
+there. It is asked about the rest of the file.)
 """
+import itertools
 import json
 import os
 from pathlib import Path
@@ -26,6 +30,10 @@ import re
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from left_out import app, c, lam, pi, v
+from markers import PROP, TYPE, File
 
 
 SOURCE = Path(".data/arena/good/perf/short-circuit-and.ndjson")
@@ -37,7 +45,7 @@ MOST = 2            # million steps, while no case needs half of that
 STUCK = 12          # records without end, more than there are threads
 
 
-def export(lhs, rhs, wrong_at=None, stuck=STUCK):
+def export(lhs, rhs, wrong_at=None, stuck=STUCK, first=None):
     rows, names, count, needed = [], [""], 0, set(NEEDED)
     for line in SOURCE.open():
         r = json.loads(line)
@@ -162,6 +170,33 @@ def export(lhs, rhs, wrong_at=None, stuck=STUCK):
             return call(which[0], t)
         return project(t, int(which[0])) if which else t
 
+    if first == "theorem":
+        ways = [call(f"tree{1 + j}", lit(60), lit(7)) for j in range(2)]
+        declare("first", call("Eq", nat, *ways, us=[one]), call("Eq.refl", nat, ways[1], us=[one]))
+    if first == "block":
+        # inductive T | mk (a : B n), where n is such a sum and B is Nat for all
+        # numbers, but by recursion. Is T in there? The reference kernel looks.
+        two = 1 + max(r["il"] for r in rows if "il" in r)
+        rows.append(dict(il=two, succ=one))
+        u, u_name = next((r["il"], r["param"]) for r in rows if "param" in r)
+        T = len(names)
+        names.extend(["T", "T.mk", "T.rec"])
+        rows.extend([{"in": T, "str": dict(pre=0, str="T")}, {"in": T + 1, "str": dict(pre=T, str="mk")},
+                     {"in": T + 2, "str": dict(pre=T, str="rec")}])
+        ty = expr(sort=one)
+        declare("B", pi(nat, ty), lam(nat, call(
+            "Nat.rec", lam(nat, ty), nat, lam(nat, lam(ty, nat)), var(0), us=[two])))
+        arg = call("B", call("tree1", lit(60), lit(0)))
+        motive = pi(call("T"), expr(sort=u))
+        minor = pi(arg, apply(var(1), call("T.mk", var(0))))
+        base = dict(isUnsafe=False, levelParams=[], numParams=0)
+        rows.append(dict(inductive=dict(
+            types=[dict(base, all=[T], ctors=[T + 1], name=T, type=ty, numIndices=0, numNested=0, isRec=False, isK=False,
+                        isImpredicative=False, hasLargeElim=True, hasProjections=True, hasEta=True)],
+            ctors=[dict(base, cidx=0, induct=T, name=T + 1, numFields=1, type=pi(arg, call("T")))],
+            recs=[dict(base, all=[T], k=False, levelParams=[u_name], name=T + 2, numIndices=0, numMinors=1, numMotives=1,
+                       rules=[dict(ctor=T + 1, nfields=1, rhs=lam(motive, lam(minor, lam(arg, apply(var(1), var(0))))))],
+                       type=pi(motive, pi(minor, pi(call("T"), apply(var(2), var(0))))))])))
     if wrong_at is not None:
         # Records that are right, of the same size, but for one of them.
         for i in range(STUCK):
@@ -180,6 +215,42 @@ def export(lhs, rhs, wrong_at=None, stuck=STUCK):
     lhs, rhs = side(lhs), side(rhs)
     declare("probe", call("Eq", ty, lhs, rhs, us=[one]), call("Eq.refl", ty, rhs, us=[one]))
     return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
+
+
+def small(first):
+    """One record without end and then a wrong one, in so small a file that a single
+    thread begins with it. What has no end is to go through all 2^60 leaves of a tree,
+    each by its own path: for the fast kernel in a theorem or in the types of a
+    block, or for the reference kernel, which looks what the types of a block
+    are, and gets the theorems with more universes than the fast kernel takes."""
+    f = File("3.2.0")
+    B, N, P, Is, T, b, n, p = c("B"), c("N"), c("P"), c("Is"), c("T"), v("b"), v("n"), v("p")
+    f.block("B", TYPE, [("tt", B), ("ff", B)])
+    f.block("N", TYPE, [("zero", N), ("succ", pi("n", N, N))], rec=True)
+    f.block("P", TYPE, [("nil", P), ("l", pi("p", P, P)), ("r", pi("p", P, P))], rec=True)
+    f.block("Is", pi("b", B, PROP), [("Is.tt", app(Is, c("tt")))], indices=1, k=True)
+    f.define("both", pi("a", B, pi("b", B, B)), lam("a", B, lam("b", B, app(
+        ("cl", "B.rec", [1]), lam("x", B, B), b, c("ff"), v("a")))))
+    walk = pi("p", P, B)
+    f.define("all", pi("n", N, walk), app(
+        ("cl", "N.rec", [1]), lam("n", N, walk), lam("p", P, c("tt")),
+        lam("n", N, lam("h", walk, lam("p", P, app(c("both"), app(v("h"), app(c("l"), p)), app(v("h"), app(c("r"), p))))))))
+    depth = c("zero")
+    for _ in range(60):
+        depth = app(c("succ"), depth)
+    never = app(c("all"), depth, c("nil"))
+    many = [f"u{i}" for i in range(65)] if first == "theorem for the reference kernel" else []
+    if first.startswith("theorem"):
+        f.define("first", app(Is, never), c("Is.tt"), lps=many, kind="thm")
+    elif first == "block":
+        f.define("R", pi("h", app(Is, c("tt")), TYPE), lam("h", app(Is, c("tt")), B))
+        f.block("T", TYPE, [("T.mk", pi("h", app(Is, never), pi("x", app(c("R"), v("h")), T)))], one=True)
+    else:
+        f.rows.append({"il": 3, "succ": 1})
+        f.define("G", pi("b", B, TYPE), lam("b", B, app(("cl", "B.rec", [3]), lam("b", B, TYPE), B, N, b)))
+        f.block("T", TYPE, [("T.mk", pi("x", app(c("G"), never), T))], one=True)
+    f.define("wrong", N, c("tt"))
+    return f.text()
 
 
 CASES = [
@@ -254,7 +325,25 @@ def main():
                 if p.returncode != 1:
                     raise SystemExit(f"record {wrong_at} is wrong: {cmd} {more} got {p.returncode}\n{p.stdout}\n{p.stderr}")
             files += 1
-    print(len(CASES), "comparisons and", files, "files with something wrong before what never ends: all right")
+        # Without PLU_PARTS, whatever its value, one thread begins alone with a small file.
+        ways = list(itertools.product((2, 3, 8), ({}, {"PLU_PARTS": "0"}, {"PLU_PARTS": "1"}),
+                                      ({}, {"PLU_LARGE": "1"}, {"PLU_LARGE": "0"}, {"PLU_COLD": "1"})))
+        for make, firsts in (
+            (lambda first: export("", "", STUCK - 1, 0, first), ("theorem", "block")),
+            (small, ("theorem", "theorem for the reference kernel", "block", "block for the reference kernel")),
+        ):
+            for first in firsts:
+                path.write_text(make(first))
+                for j, parts, more in ways:
+                    try:
+                        p = subprocess.run([binary, "-j", str(j), path], env=dict(env, **parts, **more), text=True,
+                                           capture_output=True, timeout=30)
+                    except subprocess.TimeoutExpired:
+                        raise SystemExit(f"after a {first} without end: {j} threads {parts} {more} do not get to what is wrong")
+                    if p.returncode != 1:
+                        raise SystemExit(f"after a {first} without end: {j} threads {parts} {more} got {p.returncode}\n{p.stdout}\n{p.stderr}")
+                files += 1
+    print(len(CASES), "comparisons and", files, "files with something wrong before or after what never ends: all right")
 
 
 if __name__ == "__main__":

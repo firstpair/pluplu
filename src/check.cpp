@@ -97,11 +97,6 @@ static bool for_fast_kernel(u32 t) {
 }
 static bool fast_may_check(const WorkerState& W, u32 t) { return W.F && for_fast_kernel(t); }
 
-// How much of an inductive block the fast kernel finds well typed.
-static u32 fast_typed(WorkerState& W, u32 t) {
-  return W.F && g_ordered && G.tasks[t].kind == TK_INDUCT ? W.F->check_block(t) : 0;
-}
-
 enum : u8 { R_NONE = 0, R_ACCEPT, R_GAVE_UP, R_REJECT, R_DECLINE, R_SKIP };
 static u8 ref_answer(RK& K, u32 t, const char** msg, u32 typed = 0);
 
@@ -123,7 +118,8 @@ static bool block_in_doubt(RK& K) {
 
 // A small file is mostly done before another thread has begun. So the first
 // worker starts the others only when it has been busy for a while, or when a
-// record turns out to be long.
+// record turns out to be long, for either kernel: it may never be done with it,
+// and a later one may be wrong.
 static bool g_alone = false;
 static double g_alone_until = 0;
 static const u32 ALONE_ROWS = 1u << 13;
@@ -131,16 +127,26 @@ static const double ALONE_SECONDS = 0.002;
 static const u64 ALONE_STEPS = 1u << 13;   // in one record
 static void fetch_help();
 
+// What f finds with the fast kernel. All is well if it is `good`.
+template <class T, class F> static T fast_try(FK& K, T good, F&& f) {
+  if (LIKELY(!g_alone)) return f();
+  K.first_try = ALONE_STEPS;
+  const T r = f();
+  const bool more = K.steps > ALONE_STEPS;
+  K.first_try = ~0ull;
+  if (r == good || !more) return r;
+  fetch_help();
+  return f();
+}
+
 // The fast kernel's answer to a record that is for it to try.
 static bool fast_accepts(WorkerState& W, u32 t) {
-  const Decl* const d = &G.decls[G.tasks[t].first];
-  if (LIKELY(!g_alone)) return W.F->check_decl(d);
-  W.F->first_try = ALONE_STEPS;
-  const bool done = W.F->check_decl(d), more = W.F->steps > ALONE_STEPS;
-  W.F->first_try = ~0ull;
-  if (done || !more) return done;
-  fetch_help();
-  return W.F->check_decl(d);
+  return fast_try(*W.F, true, [&] { return W.F->check_decl(&G.decls[G.tasks[t].first]); });
+}
+// How much of an inductive block the fast kernel finds well typed.
+static u32 fast_typed(WorkerState& W, u32 t) {
+  if (!W.F || !g_ordered || G.tasks[t].kind != TK_INDUCT) return 0;
+  return fast_try(*W.F, 3u, [&] { return W.F->check_block(t); });
 }
 
 static void check_by_kernels(WorkerState& W, u32 t) {
@@ -197,6 +203,7 @@ static void check_by_kernels(WorkerState& W, u32 t) {
 static void run_task(WorkerState& W, u32 t) {
   RK& K = *W.K;
   K.failed_decl = nullptr;
+  K.S.when_long = g_alone ? fetch_help : nullptr;
   if (LIKELY(!attempt(g_escape, [&] { check_by_kernels(W, t); }))) return;
   if (g_verbose) {
     char* n = K.failed_decl ? name_to_string(K.failed_decl->name) : nullptr;
