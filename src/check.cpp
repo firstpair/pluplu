@@ -345,23 +345,36 @@ static int report_both(const pthread_attr_t* attr) {
 
 // Who checks what.
 //
-// Records that stand together in the file have much in common. So a worker
-// takes a run of them and goes through it in order. All workers are to be done
-// at the same time, but how long a record takes shows only when it is checked:
-// how many rows the file defines for it is no more than a fair guess. Hence
+// Records that stand together in the file have much in common, and what a worker
+// has found out about them is gone when it goes on elsewhere. So it goes through
+// a long run of them in order: with runs of 32 records eight workers take 4 to
+// 10% more instructions than one does alone, with runs of 4096 about 1%. All are
+// to be done at the same time, but how long a record takes shows only when it is
+// checked: how many rows the file defines for it is no more than a fair guess.
+// Hence
 //
-//  - runs are measured in rows, and are shorter towards the end;
-//  - who finds no run any more takes half of what another worker has left;
+//  - every worker begins with a run of its own, all with the same number of rows;
+//  - who is done with that takes the run of a worker that has not begun with it,
+//    and when there is none, half of what another worker has left;
 //  - the largest records go first, since of a single one there is no half.
 //
-// But one worker keeps to the order of the file. In a bad file what comes
-// later may keep a kernel busy for ever, until somebody gets to what is wrong.
+// In a small file the first worker may be done before another has begun, so there
+// all take short runs from the front. So they do with the records that were there
+// while the file was read: most of these have been accepted.
+//
+// But one worker, the first, keeps to the order of the file. In a bad file what
+// comes later may keep a kernel busy for ever, until somebody gets to what is
+// wrong. Who has begun with a run gets as far as the first wrong record, if that
+// is in it: nothing before that record goes on for ever, and only the back of a
+// run is ever taken away. And if nobody has begun with that run the first worker
+// will: before that it takes no other than those further to the front.
 
 static FORCE_INLINE u32 rows_before(u32 t) { return t ? G.tasks[t - 1].rows_end : 0; }
 static FORCE_INLINE u32 rows_of(u32 t) { return G.tasks[t].rows_end - rows_before(t); }
 
-static std::atomic<u32> g_next{0};         // records from here on are in no run yet
-static u32 g_shares = 1;                   // a run has this part of the rows that are left
+static std::atomic<u32> g_next{0};         // the first record that is in no run yet,
+static u32 g_front = 0;                    // of those before this one; all others are in one from the start
+static u32 g_shares = 1;                   // a run from the front has this part of the rows that are left there
 static Vec<u32> g_large;                   // the largest records, larger ones first
 static std::atomic<u32> g_next_large{0};
 static bool g_backwards = false;           // testing: all records are there, last one first
@@ -370,15 +383,37 @@ static bool g_backwards = false;           // testing: all records are there, la
 struct alignas(64) Run {
   std::atomic<u64> left{0};
 };
-static Run* g_runs = nullptr;
-static u32 g_nruns = 0;
+static Run* g_runs = nullptr;              // the runs in progress, then those that the workers begin with
+static u32 g_workers = 0;
+static u64 run_of(u32 lo, u32 hi) { return (u64)hi << 32 | lo; }
 
 static const u32 LARGE_ROWS = 1u << 14;   // so many rows make a record large
+static const u32 SMALL_FILE = 1u << 16;   // a file with fewer is small
 
-static void share_out(u32 threads) {
+// Where records from lo on have as many rows as this; after hi at the latest.
+static u32 with_rows(u32 lo, u32 hi, u64 rows) {
+  const u64 to = rows_before(lo) + rows;
+  u32 a = lo + 1;
+  while (a < hi) {
+    const u32 mid = a + (hi - a) / 2;
+    if (rows_before(mid) >= to) hi = mid;
+    else a = mid + 1;
+  }
+  return a;
+}
+
+// seen: how many records somebody has looked at while the file was read.
+static void share_out(u32 threads, u32 seen) {
   g_shares = 8 * threads;
-  g_runs = new Run[threads];
-  g_nruns = threads;
+  g_workers = threads;
+  g_runs = new Run[2 * threads];
+  const char* const parts = getenv("PLU_PARTS");   // testing: 1 has a small file shared out like a large one
+  g_front = G.nnodes >= SMALL_FILE || (parts && parts[0] == '1') ? seen : G.ntasks;
+  for (u32 i = 0, lo = g_front; i < threads && lo < G.ntasks; i++) {
+    const u32 hi = i + 1 == threads ? G.ntasks : with_rows(lo, G.ntasks, (rows_before(G.ntasks) - rows_before(lo)) / (threads - i));
+    g_runs[threads + i].left.store(run_of(lo, hi));
+    lo = hi;
+  }
   // Testing: PLU_LARGE=1 has all but one worker check the records by size, and
   // PLU_LARGE=0 every worker from the last one to the first.
   const char* s = getenv("PLU_LARGE");
@@ -399,34 +434,37 @@ static void share_out(u32 threads) {
 // A large record is on the list and in a run: it is for who gets there first.
 static bool begin_large(u32 t) { return !__atomic_exchange_n(&G.tasks[t].begun, (u8)1, __ATOMIC_RELAXED); }
 
-// Where records from lo on have as many rows as this; after hi at the latest.
-static u32 with_rows(u32 lo, u32 hi, u64 rows) {
-  const u64 to = rows_before(lo) + rows;
-  u32 a = lo + 1;
-  while (a < hi) {
-    const u32 mid = a + (hi - a) / 2;
-    if (rows_before(mid) >= to) hi = mid;
-    else a = mid + 1;
-  }
-  return a;
-}
-
 static bool take_run(Run& mine) {
   u32 lo = g_next.load(std::memory_order_relaxed), hi;
   do {
-    if (lo >= G.ntasks) return false;
-    const u32 most = G.ntasks - lo < 4096 ? G.ntasks : lo + 4096;
-    hi = with_rows(lo, most, (rows_before(G.ntasks) - rows_before(lo)) / g_shares);
+    if (lo >= g_front) return false;
+    const u32 most = g_front - lo < 4096 ? g_front : lo + 4096;
+    hi = with_rows(lo, most, (rows_before(g_front) - rows_before(lo)) / g_shares);
   } while (!g_next.compare_exchange_weak(lo, hi));
-  mine.left.store((u64)hi << 32 | lo);
+  mine.left.store(run_of(lo, hi));
   return true;
+}
+
+// A run that a worker was to begin with and has not yet: this worker's own, or
+// else the first one in the file.
+static bool take_whole(Run& mine) {
+  Run* const first = g_runs + g_workers;
+  Run* from = &mine + g_workers;
+  for (u32 i = 0;; from = first + i++) {
+    const u64 r = from->left.load(std::memory_order_relaxed) ? from->left.exchange(0) : 0;
+    if (r) {
+      mine.left.store(r);
+      return true;
+    }
+    if (i == g_workers) return false;
+  }
 }
 
 static bool take_half(Run& mine) {
   for (;;) {
     Run* from = nullptr;
     u64 r = 0, most = 0;
-    for (u32 i = 0; i < g_nruns; i++) {
+    for (u32 i = 0; i < g_workers; i++) {
       const u64 x = g_runs[i].left.load(std::memory_order_relaxed);
       const u32 lo = (u32)x, hi = (u32)(x >> 32);
       if (lo >= hi) continue;
@@ -440,8 +478,8 @@ static bool take_half(Run& mine) {
     if (!from) return false;
     const u32 lo = (u32)r, hi = (u32)(r >> 32);
     const u32 mid = hi - lo == 1 ? lo : with_rows(lo, hi - 1, most / 2);
-    if (from->left.compare_exchange_strong(r, (u64)mid << 32 | lo)) {
-      mine.left.store((u64)hi << 32 | mid);
+    if (from->left.compare_exchange_strong(r, run_of(lo, mid))) {
+      mine.left.store(run_of(mid, hi));
       return true;
     }
   }
@@ -452,7 +490,7 @@ static u32 next_record(Run& mine) {
     u64 r = mine.left.load(std::memory_order_relaxed);
     while ((u32)r < (u32)(r >> 32))
       if (mine.left.compare_exchange_weak(r, r + 1)) return (u32)r;
-  } while (take_run(mine) || take_half(mine));
+  } while (take_run(mine) || take_whole(mine) || take_half(mine));
   return NONE;
 }
 
@@ -793,7 +831,7 @@ static void first_thread(void* p) {
   }
 
   if (g_both) g_rows = new BothRow[G.ntasks ? G.ntasks : 1];
-  share_out((u32)F.threads);
+  share_out((u32)F.threads, g_early_next.load());
   pthread_mutex_lock(&g_mutex);
   F.ready = true;
   pthread_cond_signal(&g_change);
@@ -858,7 +896,7 @@ int check_export(const CheckOptions& opt) {
   }
   // With a small file the first one may be done before another has begun.
   const u64 WAIT_NS = 300000;
-  if (G.nnodes >= (1u << 16) || !all_done(WAIT_NS))
+  if (G.nnodes >= SMALL_FILE || !all_done(WAIT_NS))
     for (int i = 1; i < threads; i++)
       if (!start_thread(&attr, worker, &ws[i])) break;
   all_done();

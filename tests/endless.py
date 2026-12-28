@@ -12,6 +12,12 @@ accept by itself.
 
 And decisions that come back to the same computation 2^64 times. There are two
 ways to evaluate a closed decision too, and only one of them remembers results.
+
+At last files with a wrong record, after which there is nothing but records that
+no kernel is ever done with. Who goes through such a file in order rejects it at
+once. So one of our threads has to get to what is wrong too, however the records
+are shared out among them. (Lean takes the constants in the order of a table of
+its own, and may never get there. It is asked about the rest of the file.)
 """
 import json
 import os
@@ -28,9 +34,10 @@ HUGE = 10**9
 DEPTH = 13          # the numbers a, b and c are sums over 2^13 leaves,
 LESS = 10           # and d, e and f over 2^10
 MOST = 2            # million steps, while no case needs half of that
+STUCK = 12          # records without end, more than there are threads
 
 
-def export(lhs, rhs):
+def export(lhs, rhs, wrong_at=None, stuck=STUCK):
     rows, names, count, needed = [], [""], 0, set(NEEDED)
     for line in SOURCE.open():
         r = json.loads(line)
@@ -155,6 +162,20 @@ def export(lhs, rhs):
             return call(which[0], t)
         return project(t, int(which[0])) if which else t
 
+    if wrong_at is not None:
+        # Records that are right, of the same size, but for one of them.
+        for i in range(STUCK):
+            for k in range(200):
+                lit(1000 * i + k)
+            declare(f"right{i}", nat, call("Nat") if i == wrong_at else lit(i))
+        # The sums of 2^60 numbers, in records that are larger.
+        for i in range(stuck):
+            for k in range(300):
+                lit(10**6 + 1000 * i + k)
+            ways = [call(f"tree{1 + j}", lit(60), lit(i)) for j in range(2)]
+            declare(f"stuck{i}", call("Eq", nat, *ways, us=[one]), call("Eq.refl", nat, ways[1], us=[one]))
+        return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
+
     ty = call("Bool") if rhs.startswith("Bool.") else nat
     lhs, rhs = side(lhs), side(rhs)
     declare("probe", call("Eq", ty, lhs, rhs, us=[one]), call("Eq.refl", ty, rhs, us=[one]))
@@ -214,7 +235,26 @@ def main():
                     raise SystemExit(f"{lhs} = {rhs}: {cmd} {more} got {p.returncode}\n{p.stdout}\n{p.stderr}")
                 if "given up" in said and float(re.search(r"([\d.]+)M steps", p.stderr)[1]) > MOST:
                     raise SystemExit(f"{lhs} = {rhs}: took too many steps\n{p.stderr}")
-    print(len(CASES), "comparisons right")
+        files = 0
+        for wrong_at in (0, 1, 4, 7, STUCK - 1):
+            path.write_text(export("", "", wrong_at))
+            rest = Path(tmp) / "rest.ndjson"
+            rest.write_text(export("", "", wrong_at, 0))
+            runs = [([o, "--silent", "--from-export", rest], {}) for o in oracles]
+            for j in (1, 2, 3, 8):
+                for parts in "01":
+                    # 250: the endless ones are large, and are begun first by all threads but one
+                    for more in ({}, {"PLU_LARGE": "1"}, {"PLU_LARGE": "250"}, {"PLU_LARGE": "250", "PLU_COLD": "1"}):
+                        runs.append(([binary, "-j", str(j), path], {"PLU_PARTS": parts, **more}))
+            for cmd, more in runs:
+                try:
+                    p = subprocess.run(cmd, env=dict(env, **more), text=True, capture_output=True, timeout=60)
+                except subprocess.TimeoutExpired:
+                    raise SystemExit(f"record {wrong_at} is wrong: {cmd} {more} does not get to it")
+                if p.returncode != 1:
+                    raise SystemExit(f"record {wrong_at} is wrong: {cmd} {more} got {p.returncode}\n{p.stdout}\n{p.stderr}")
+            files += 1
+    print(len(CASES), "comparisons and", files, "files with something wrong before what never ends: all right")
 
 
 if __name__ == "__main__":
