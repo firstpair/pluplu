@@ -1700,27 +1700,34 @@ bool FK::check_decl(const Decl* d) {
         if (d->lps[i] == d->lps[j]) fast_fail("duplicate universe level parameter");
     need_closed(d->type);
     u64 cx = mk_sub(d->lps, d->nlp, mk_levels(canon.d, d->nlp));
-    V s = ensure_sort(typed<true>(d->type, fsp, cx));
-    if (d->kind == DK_THM && !L.normalizes_to_zero(at(s).a)) fast_fail("theorem type is not a proposition");
-    if (d->kind != DK_AXIOM && d->kind <= DK_OPAQUE) {
-      need_closed(d->value);
-      // The value's binders go with the type's. Where both are the same row
-      // it has just been checked, and one frame serves both.
-      u32 v = d->value, t = d->type;
-      while (row_tag(v) == T_LAM && row_tag(t) == T_PI) {
-        const Row& b = G.nodes[v];
-        const Row& e = G.nodes[t];
-        V A = value(e.a, fsp, cx);
-        if (b.a != e.a) A = check_dom(b.a, fsp, cx, A);
-        const V x = reads0(b.b) || reads0(e.b) ? open_local(A) : PH;
-        need_cells(1);
-        *--fsp = x;
-        cx += CELL;
-        v = b.b;
-        t = e.b;
-      }
-      check_row(v, fsp, cx, value(t, fsp, cx));
+    if (d->kind == DK_AXIOM || d->kind > DK_OPAQUE) {
+      ensure_sort(typed<true>(d->type, fsp, cx));
+      return;
     }
+    need_closed(d->value);
+    // Both sides start in the same frame with the same universe substitution.
+    // Extend it once while the domains are identical rows. Even an unused
+    // domain must be a type. Leave other domains to check_fun.
+    u32 v = d->value, t = d->type;
+    while (row_tag(v) == T_LAM && row_tag(t) == T_PI) {
+      const Row& b = G.nodes[v];
+      const Row& e = G.nodes[t];
+      if (b.a != e.a) break;
+      V x = PH;
+      if (reads0(b.b) || reads0(e.b)) x = open_local(check_type(e.a, fsp, cx));
+      else ensure_sort(typed<true>(e.a, fsp, cx));
+      need_cells(1);
+      *--fsp = x;
+      cx += CELL;
+      v = b.b;
+      t = e.b;
+    }
+    // imax u v normalizes to zero exactly when v does, so the residual
+    // sort suffices for the theorem check. Keep the value for the body.
+    V sort;
+    const V expected = check_type(t, fsp, cx, &sort);
+    if (d->kind == DK_THM && !L.normalizes_to_zero(at(sort).a)) fast_fail("theorem type is not a proposition");
+    check_row(v, fsp, cx, expected);
   });
   st.steps += steps;
   if (!why) {
