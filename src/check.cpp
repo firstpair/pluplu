@@ -350,14 +350,19 @@ static u32 g_nruns = 0;
 
 static const u32 LARGE_ROWS = 1u << 14;   // so many rows make a record large
 
+// Testing: PLU_LARGE=1 has all but one worker check the records by size, and
+// PLU_LARGE=0 every worker from the last one to the first.
+static u32 large_rows() {
+  const char* const s = getenv("PLU_LARGE");
+  return s ? (u32)strtoul(s, nullptr, 10) : LARGE_ROWS;
+}
+
 static void share_out(u32 threads) {
   g_shares = 8 * threads;
   g_runs = new Run[threads];
   g_nruns = threads;
-  // Testing: PLU_LARGE=1 has all but one worker check the records by size, and
-  // PLU_LARGE=0 every worker from the last one to the first.
   const char* s = getenv("PLU_LARGE");
-  const u32 large = s ? (u32)strtoul(s, nullptr, 10) : LARGE_ROWS;
+  const u32 large = large_rows();
   g_backwards = !large;
   if (!g_backwards && (threads == 1 || (g_both && !s))) return;
   for (u32 t = 0; t < G.ntasks; t++) {
@@ -607,6 +612,18 @@ static WellKnown g_early_names;
 // A record is not to keep a thread from parsing for long, and without all native
 // operations one could take for ever.
 static const u64 EARLY_STEPS = 1u << 17;
+static u32 g_early_large = LARGE_ROWS;
+
+// Large records and those that take more steps are put off until there is
+// nothing else to do. Then at most half of the threads check them, with as many
+// steps as should be done before the rest of the file is here: when it is, all
+// threads wait for the last one.
+static const u64 STEPS_A_CHUNK = 1u << 13, LEAST_STEPS = 1u << 18;
+static const u32 MOST_PUT_OFF = 1u << 12;
+static std::atomic<u32> g_put_off[MOST_PUT_OFF];   // 1 + the record
+static std::atomic<u32> g_nput_off{0}, g_next_put_off{0};
+static std::atomic<u32> g_at_long{0};              // threads that are at one of them
+static u64 g_least_steps = LEAST_STEPS;
 
 // Is the prelude there that nearly every record stands on? If so, find out what
 // it lets the kernel compute.
@@ -628,6 +645,8 @@ static bool early_begin(u32 records) {
       return false;
     }
   }
+  g_early_large = large_rows();
+  if (how && how[0] > '1') g_least_steps = 0;   // testing
   const Task& last = G.tasks[records - 1];
   G.ndecls = last.first + (last.kind == TK_DECL ? 1 : last.ntypes + last.nctors + last.nrecs);
   find_wellknown_names();
@@ -639,7 +658,40 @@ static bool early_begin(u32 records) {
   return true;
 }
 
-static bool early_step(u32 thread, u32 records) {
+// False if the steps did not suffice.
+static bool early_check(WorkerState& W, u32 t, u64 most_steps) {
+  if (!W.F) {
+    new_fast_kernel(W);
+    W.usual_steps = W.F->step_limit;
+  }
+  Task& T = G.tasks[t];
+  W.F->step_limit = W.usual_steps < most_steps ? W.usual_steps : most_steps;
+  W.F->hidden_at = T.first;
+  W.F->hidden_n = NONE - T.first;
+  T.early = W.F->check_decl(&G.decls[T.first]);
+  return T.early || W.F->steps <= W.F->step_limit;
+}
+
+static void put_off(u32 t) {
+  const u32 i = g_nput_off.fetch_add(1);
+  if (i < MOST_PUT_OFF) g_put_off[i].store(t + 1, std::memory_order_release);
+}
+static bool early_long(WorkerState& W, u64 chunks_left) {
+  const u64 steps = chunks_left * STEPS_A_CHUNK;
+  if (steps < g_least_steps || g_at_long.load(std::memory_order_relaxed) >= (g_early_threads + 1) / 2) return false;
+  u32 i = g_next_put_off.load(std::memory_order_relaxed), next;
+  do {
+    if (i >= MOST_PUT_OFF || !(next = g_put_off[i].load(std::memory_order_acquire))) return false;
+  } while (!g_next_put_off.compare_exchange_weak(i, i + 1));
+  g_at_long.fetch_add(1);
+  early_check(W, next - 1, steps);
+  g_at_long.fetch_sub(1);
+  W.early_n += G.tasks[next - 1].early;
+  W.early_left += !G.tasks[next - 1].early;
+  return true;
+}
+
+static bool early_step(u32 thread, u32 records, u64 chunks_left) {
   const u32 state = g_early.load(std::memory_order_acquire);
   if (state != EARLY_ON) return state == EARLY_NOT_YET && early_begin(records);
   WorkerState& W = g_early_ws[thread];
@@ -648,7 +700,7 @@ static bool early_step(u32 thread, u32 records) {
     // are enough for all.
     u32 lo = g_early_next.load(std::memory_order_relaxed), hi;
     do {
-      if (lo >= records) return false;
+      if (lo >= records) return early_long(W, chunks_left);
       const u32 there = records - lo, share = there / (2 * g_early_threads);
       hi = lo + (there < 32 ? there : share < 32 ? 32 : share > 4096 ? 4096 : share);
     } while (!g_early_next.compare_exchange_weak(lo, hi));
@@ -658,18 +710,13 @@ static bool early_step(u32 thread, u32 records) {
   const u32 t = W.at++;
   fetch_rows(t + 2, W.to);
   fetch_parts(t + 1, W.to);
-  Task& T = G.tasks[t];
-  if (!for_fast_kernel(t) || rows_of(t) >= LARGE_ROWS) return true;
-  if (!W.F) {
-    new_fast_kernel(W);
-    W.usual_steps = W.F->step_limit;
-    if (W.F->step_limit > EARLY_STEPS) W.F->step_limit = EARLY_STEPS;
+  if (!for_fast_kernel(t)) return true;
+  if (rows_of(t) >= g_early_large || !early_check(W, t, EARLY_STEPS)) {
+    put_off(t);
+    return true;
   }
-  W.F->hidden_at = T.first;
-  W.F->hidden_n = NONE - T.first;
-  T.early = W.F->check_decl(&G.decls[T.first]);
-  W.early_n += T.early;
-  W.early_left += !T.early;
+  W.early_n += G.tasks[t].early;
+  W.early_left += !G.tasks[t].early;
   return true;
 }
 
@@ -695,8 +742,9 @@ static void confirm_early(WorkerState* ws, int threads) {
   for (int i = 0; i < threads; i++) n += ws[i].early_n, left += ws[i].early_left;
   g_times.early = n - dropped;
   if (g_verbose) {
-    fprintf(stderr, "while reading: %llu records accepted, %llu given up; %u have to be checked again\n",
-            (unsigned long long)n, (unsigned long long)left, dropped);
+    const u32 off = g_nput_off.load(), at = g_next_put_off.load();
+    fprintf(stderr, "while reading: %llu records accepted, %llu given up; %u put off, %u of them not begun; %u have to be checked again\n",
+            (unsigned long long)n, (unsigned long long)left, off, off - at, dropped);
   }
 }
 

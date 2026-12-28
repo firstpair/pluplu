@@ -197,7 +197,7 @@ def shuffled(path, seed):
 def run(binary, path, threads, env):
     r = subprocess.run([binary, "-v", "-j", str(threads), "--stack-mb", "60", path], capture_output=True, text=True,
                        env={**os.environ, **env})
-    m = re.search(r"while reading: (\d+) records accepted, \d+ given up; (\d+) have to be checked again", r.stderr)
+    m = re.search(r"while reading: (\d+) records accepted, .*; (\d+) have to be checked again", r.stderr)
     return r.returncode, (int(m[1]), int(m[2])) if m else (0, 0), r.stderr
 
 
@@ -214,6 +214,8 @@ def main():
             ways = [(1, {"PLU_COLD": "0"}), (4, {"PLU_COLD": "0"})]
             ways += [(t, {"PLU_COLD": "2", "PLU_CHUNK": str(k)}) for t in (1, 4) for k in (64, 500, 1500, 4096)]
             ways += [(4, {"PLU_COLD": "1", "PLU_CHUNK": "1000"})]
+            # Every record is large here, and put off until there is nothing else to do.
+            ways += [(t, {"PLU_COLD": "2", "PLU_CHUNK": k, "PLU_LARGE": "1"}) for t in (1, 4) for k in ("100", "500")]
             ways += [(4, {"PLU_COLD": "2", "PLU_CHUNK": k, "PLU_STALL": s}) for k in ("200", "1000")
                      for s in ("3,1000,500", "3,1000,500,1")]
             for threads, env in ways:

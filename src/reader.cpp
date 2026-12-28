@@ -3404,7 +3404,8 @@ struct Reader {
   }
   bool check_some(u32 t) {
     const u32 n = ready.load(std::memory_order_acquire);
-    return n && meanwhile->step(t, n);
+    const u64 taken = feed.next_take.load(std::memory_order_relaxed);
+    return n && meanwhile->step(t, n, taken < nchunks ? nchunks - taken : 0);
   }
 
   // To change from checking to parsing and back costs a thread what its caches
