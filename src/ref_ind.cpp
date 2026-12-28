@@ -93,27 +93,30 @@ struct Ind {
     return replace_rec(e, 0, f);
   }
 
+  // Lean's elaborator has four marks for the type of a binder, outParam and its
+  // like. Each is defined to be its first argument, and a recursor is made without
+  // them: Lean's kernel takes off whatever has the name. But a file can give the
+  // name to anything, even to the very type that it declares, and without the mark
+  // that type's recursor takes any element of the parameter for one of the type,
+  // which proves False. So a mark is taken off only where that changes nothing:
+  // what is left has to be equal by definition.
   E consume_type_annotations(E e) {
     for (;;) {
       if (S.tag(e) != T_APP) return e;
-      E f = S.app_fn(e);
+      const E f = S.app_fn(e);
+      E left;
       if (S.tag(f) == T_CONST) {
-        u32 c = S.const_name(f);
-        if (c == WK.outParam || c == WK.semiOutParam) {
-          e = S.app_arg(e);
-          continue;
-        }
-        return e;
+        const u32 c = S.const_name(f);
+        if (c != WK.outParam && c != WK.semiOutParam) return e;
+        left = S.app_arg(e);
+      } else {
+        if (S.tag(f) != T_APP || S.tag(S.app_fn(f)) != T_CONST) return e;
+        const u32 c = S.const_name(S.app_fn(f));
+        if (c != WK.optParam && c != WK.autoParam) return e;
+        left = S.app_arg(f);
       }
-      if (S.tag(f) == T_APP && S.tag(S.app_fn(f)) == T_CONST) {
-        u32 c = S.const_name(S.app_fn(f));
-        if (c == WK.optParam || c == WK.autoParam) {
-          e = S.app_arg(f);
-          continue;
-        }
-        return e;
-      }
-      return e;
+      if (!is_def_eq(e, left)) return e;
+      e = left;
     }
   }
 
