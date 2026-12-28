@@ -1616,8 +1616,9 @@ bool FK::def_eq_core(V t, V s) {
   if ((is_const0(s, WK.Bool_true) || is_const0(s, WK.Bool_false)) && decide(t, at(s).a)) return true;
 
   // Proofs by reflection: a closed t against Bool.true is evaluated outright.
-  if ((!is_open(t) || eager_reduce) && is_const(s, WK.Bool_true)) {
-    if (is_const(whnf(t), WK.Bool_true)) return true;
+  // A file may have its own Bool.true, a type at that; so the levels count.
+  if ((!is_open(t) || eager_reduce) && is_const0(s, WK.Bool_true)) {
+    if (is_const0(whnf(t), WK.Bool_true)) return true;
   }
 
   r = proof_irrel(t, s);

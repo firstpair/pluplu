@@ -1761,8 +1761,10 @@ bool RK::is_def_eq_core(E t, E s) {
   if (r != L_UNDEF) return r == L_TRUE;
 
   // Proofs by reflection: a closed t against Bool.true is evaluated outright.
-  if ((!S.has_fvar(t) || eager_reduce) && S.is_const(s, WK.Bool_true)) {
-    if (S.is_const(whnf(t), WK.Bool_true)) return true;
+  // Lean goes by the name alone. But a file may have its own Bool.true, a type
+  // at that, and then Bool.true.{0} and Bool.true.{1} say different things.
+  if ((!S.has_fvar(t) || eager_reduce) && S.is_const0(s, WK.Bool_true)) {
+    if (S.is_const0(whnf(t), WK.Bool_true)) return true;
   }
 
   r = is_def_eq_proof_irrel(t, s);

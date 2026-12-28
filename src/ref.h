@@ -94,6 +94,7 @@ struct RStore {
   FORCE_INLINE const u32* const_lvls(E e) const { return lpool.d + n[e].b; }   // [n, l1..ln]
   FORCE_INLINE Lv sort_level(E e) const { return n[e].a; }
   FORCE_INLINE bool is_const(E e, u32 name) const { return tag(e) == T_CONST && n[e].a == name; }
+  FORCE_INLINE bool is_const0(E e, u32 name) const { return is_const(e, name) && const_lvls(e)[0] == 0; }   // without universe levels
   E get_app_fn(E e) const {
     while (tag(e) == T_APP) e = n[e].a;
     return e;
