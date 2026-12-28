@@ -40,8 +40,11 @@ class File(Export):
         self.version = version
         self.rows[0]["meta"]["format"]["version"] = version
         self.rows.append({"il": 2, "param": self.name("u")})
-        self.block("False", PROP, [])
-        self.block("True", PROP, [("True.intro", T)], k=True)
+        M, seen = v("M"), pi("t", T, SORT)
+        self.block("False", PROP, [], stated=(pi("M", pi("t", F, SORT), pi("t", F, app(M, v("t")))), []))
+        self.block("True", PROP, [("True.intro", T)], k=True,
+                   stated=(pi("M", seen, pi("m", app(M, TT), pi("t", T, app(M, v("t"))))),
+                           [("True.intro", 0, lam("M", seen, lam("m", app(M, TT), v("m"))))]))
 
     def term(self, t, scope=()):
         if t[0] == "cl":
@@ -113,10 +116,17 @@ def declare(f, name, meaning):
     rest = (lambda t: t) if name in ONE else (lambda t: pi("x", T, t))
     if meaning == "a type":
         # with one constructor, which takes an element of the argument
-        ty = pi("A", PROP, rest(TYPE))
-        args = [v("A")] if name in ONE else [v("A"), v("x")]
-        make = pi("A", PROP, rest(pi("y", v("A"), app(c(name), *args))))
-        f.block(name, ty, [(name + ".mk", make)], params=len(args), one=True)
+        binders = [("A", PROP)] if name in ONE else [("A", PROP), ("x", T)]
+        args = [v(x) for x, _ in binders]
+        itself, M = app(c(name), *args), v("M")
+        make = pi("y", v("A"), itself)
+        motive, minor = pi("t", itself, SORT), pi("y", v("A"), app(M, app(c(name + ".mk"), *args, v("y"))))
+        rec = pi("M", motive, pi("m", minor, pi("t", itself, app(M, v("t")))))
+        rule = lam("M", motive, lam("m", minor, lam("y", v("A"), app(v("m"), v("y")))))
+        for x, t in reversed(binders):
+            make, rec, rule = pi(x, t, make), pi(x, t, rec), lam(x, t, rule)
+        f.block(name, pi("A", PROP, rest(TYPE)), [(name + ".mk", make)], params=len(args), one=True,
+                stated=(rec, [(name + ".mk", 1, rule)]))
         return lambda t: app(c(name), t) if name in ONE else app(c(name), t, TT)
     body = {"Lean's": v("A"), "Lean's in two steps": app(c("same"), v("A")), "another": pi("x", v("A"), v("A"))}[meaning]
     if meaning == "Lean's in two steps":
