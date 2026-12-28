@@ -3090,6 +3090,14 @@ struct Feed {
       if (next_take.compare_exchange_weak(chunk, chunk + 1)) return chunk;
     }
   }
+  // Are so many chunks here that nobody has taken, or all that are left? It is
+  // enough to look at the last of them: they come in about in order.
+  bool many_here(u64 many) {
+    u64 chunk = next_take.load(std::memory_order_relaxed);
+    if (chunk >= nchunks) return false;
+    chunk = chunk + many - 1 < nchunks ? chunk + many - 1 : nchunks - 1;
+    return slot(chunk).holds.load(std::memory_order_acquire) == chunk;
+  }
   void give_back(u64 chunk) {
     Slot& s = slot(chunk);
     pthread_mutex_lock(&mutex);
@@ -3391,15 +3399,32 @@ struct Reader {
     return n && meanwhile->step(t, n);
   }
 
+  // To change from checking to parsing and back costs a thread what its caches
+  // hold. So who parses goes on as long as there is something to parse, and who
+  // checks goes on until more has piled up than those who parse will soon have
+  // done.
+  std::atomic<u32> nparsing{0};       // threads that parse
+  bool may_go_on_checking() {
+    if (nplaced.load(std::memory_order_relaxed) == nchunks) return false;   // it all goes faster from now on
+    const u64 many = 4 * ((u64)nparsing.load(std::memory_order_relaxed) + 1), most = (feed.nslots + 1) / 2;
+    return !feed.many_here(many < most ? many : most);
+  }
+
   void work_cold(u32 t) {
     Worker& w = *workers[t];
     while (tables.make_one()) {}
     Vec<u32> stack;
+    bool parsing = true;
+    nparsing.fetch_add(1);
     while (!failed.load(std::memory_order_relaxed)) {
       settle(stack);
       place();
-      if (look_first && check_some(t)) continue;
+      if ((look_first || (!parsing && may_go_on_checking())) && check_some(t)) continue;
       const u64 ci = feed.take();
+      if (parsing != (ci < nchunks)) {
+        parsing = !parsing;
+        nparsing.fetch_add(parsing ? 1 : ~0u);
+      }
       if (ci < nchunks) {
         // The rows of this chunk and of the next few.
         while ((u64)rows.next.load(std::memory_order_relaxed) * Pieces::STEP <
