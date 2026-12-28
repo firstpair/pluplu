@@ -9,7 +9,12 @@ of where that changes.
 
 Every case states P of a term and proves it with p of a term. The two are the
 same, or the second mentions other variables or the same ones in another order.
-The same shapes come before, with other variables.
+The same shapes come before, with other variables. In half of the cases the
+proof has the term as the body of a function that is applied: what the function
+keeps of its variables is then unpacked again.
+
+The fast kernel must not give up a right one. It would if it took a term for a
+copy that is none, and the exit code would not show that.
 
 Run with python3 tests/copies.py ./pluplu [path/to/leanchecker].
 """
@@ -17,6 +22,7 @@ import itertools
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,8 +58,8 @@ def statement(n, term):
     return ty
 
 
-def proof(n, term):
-    t = p(term)
+def proof(n, term, applied):
+    t = p(app(lam("a", A, term), v("x0")) if applied else term)
     for i in range(n):
         t = lam(f"x{i}", A, t)
     return t
@@ -76,19 +82,22 @@ def start(rnd, shape):
     for k, order in enumerate(warm):
         some = sorted(rnd.sample(EDGES, 3))
         t = shape(*(v(f"x{some[i]}") for i in order))
-        e.define(f"warm{k}", statement(some[2] + 1, t), proof(some[2] + 1, t))
+        e.define(f"warm{k}", statement(some[2] + 1, t), proof(some[2] + 1, t, k % 2))
     return e
 
 
 def cases():
     rnd = random.Random(1)
-    for label, shape in SHAPES.items():
+    for label, shape, applied in [(q, f, on) for q, f in SHAPES.items() for on in (False, True)]:
+        count = COUNT.get(label, (0, 1, 2))
+        if applied:
+            label += ", applied"
         good = start(rnd, shape)
         for k, triple in enumerate(rnd.sample(list(itertools.product(EDGES, repeat=3)), 400)):
             t, n = shape(*(v(f"x{i}") for i in triple)), max(triple) + 1
-            good.define(f"good{k}", statement(n, t), proof(n, t))
+            good.define(f"good{k}", statement(n, t), proof(n, t, applied))
         yield label + ", many of them", good.text(), True
-        for _ in range(40):
+        for _ in range(25):
             right = [rnd.choice(EDGES) for _ in range(3)]
             n = max(right) + 1
             while True:
@@ -101,12 +110,12 @@ def cases():
                     wrong[x] = wrong[y]
                 else:            # one is its neighbour, or any other
                     wrong[x] = rnd.choice([wrong[x] - 1, wrong[x] + 1, rnd.randrange(n)])
-                if 0 <= wrong[x] < n and any(wrong[q] != right[q] for q in COUNT.get(label, (0, 1, 2))):
+                if 0 <= wrong[x] < n and any(wrong[q] != right[q] for q in count):
                     break
                 if n == 1:
                     n = 2
             bad = start(rnd, shape)
-            bad.define("test", statement(n, shape(*(v(f"x{q}") for q in right))), proof(n, shape(*(v(f"x{q}") for q in wrong))))
+            bad.define("test", statement(n, shape(*(v(f"x{q}") for q in right))), proof(n, shape(*(v(f"x{q}") for q in wrong)), applied))
             yield f"{label}, {right} against {wrong}", bad.text(), False
 
 
@@ -118,14 +127,15 @@ def main():
         path = Path(tmp) / "case.ndjson"
         for label, text, good in cases():
             path.write_text(text)
-            runs = [([binary, "-j", "1", path], {}), ([binary, "-j", "4", path], {"PLU_BOTH": "1"}),
-                    ([binary, "-j", "4", path], {"PLU_COLD": "2", "PLU_CHUNK": "3000"})]
+            runs = [([binary, "-v", "-j", "1", path], {}), ([binary, "-j", "4", path], {"PLU_BOTH": "1"}),
+                    ([binary, "-v", "-j", "4", path], {"PLU_COLD": "2", "PLU_CHUNK": "3000"})]
             if oracle:
                 runs.append(([oracle, "--silent", "--from-export", path], {}))
             for cmd, extra in runs:
                 q = subprocess.run(cmd, capture_output=True, text=True, env=dict(env, **extra), timeout=120)
                 n += 1
-                if q.returncode != int(not good):
+                left = re.search(r"^fast kernel: \d+ accepted, (\d+) given up", q.stderr, re.M)
+                if q.returncode != int(not good) or (good and "-v" in cmd and (not left or left[1] != "0")):
                     bad += 1
                     print(f"WRONG {label}: {Path(cmd[0]).name} {extra} returned {q.returncode}\n{(q.stdout + q.stderr)[-400:]}")
     print(f"{n} runs, {bad} wrong")
