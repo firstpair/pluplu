@@ -930,11 +930,15 @@ struct Ind {
     return a;
   }
 
-  // Appends (ctor, nfields, rhs) for each constructor of type d_idx.
-  void mk_rec_rules(u32 d_idx, const Vec<E>& Cs, const Vec<E>& minors, u32& minor_idx, Vec<u32>& rules) {
+  // Appends (ctor, nfields, rhs) for each constructor of type d_idx. All
+  // recursors and rules begin with the same binders: parameters, motives and
+  // minor premises.
+  void mk_rec_rules(u32 d_idx, RStore::Binders& first, const Vec<E>& minors, u32& minor_idx, Vec<u32>& rules) {
     if (!classic && !large_elim) return;
     Vec<Lv> rl;
     rec_levels(rl);
+    Vec<E> rec_first;     // the recursors of all types with these as arguments
+    rec_first.resize_zero(D.types.n);
     IT& it = D.types[d_idx];
     for (u32 j = 0; j < it.nc; j++) {
       Vec<E> b_u, u;
@@ -963,14 +967,13 @@ struct Ind {
         }
         Vec<E> it_indices;
         u32 it_idx = get_I_indices(u_i_ty, it_indices);
-        u32 rec_name = mk_rec_name(D.types[it_idx].name);
-        E rec_app = S.mk_const(rec_name, rl.d, rl.n);
-        rec_app = mk_app(mk_app(mk_app(mk_app(rec_app, params), Cs), minors), it_indices);
-        rec_app = S.mk_app(rec_app, mk_app(u_i, xs));
+        E& rec_pre = rec_first[it_idx];
+        if (!rec_pre) rec_pre = mk_app(S.mk_const(mk_rec_name(D.types[it_idx].name), rl.d, rl.n), first.fv);
+        E rec_app = S.mk_app(mk_app(rec_pre, it_indices), mk_app(u_i, xs));
         v.push(mk_lambda(xs, rec_app));
       }
       E e_app = mk_app(mk_app(minors[minor_idx], b_u), v);
-      E comp_rhs = mk_lambda(params, mk_lambda(Cs, mk_lambda(minors, mk_lambda(b_u, e_app))));
+      E comp_rhs = S.mk_binding(true, first, b_u.d, b_u.n, e_app);
       rules.push(D.cname[it.c0 + j]);
       rules.push(b_u.n);
       rules.push(comp_rhs);
@@ -988,17 +991,21 @@ struct Ind {
     collect(Cs, minors);
     u32 nminors = minors.n, nmotives = Cs.n;
     u32 minor_idx = 0;
+    RStore::Binders first;
+    first.fv.append(params.d, params.n);
+    first.fv.append(Cs.d, Cs.n);
+    first.fv.append(minors.d, minors.n);
+    S.share_binders(first);
     for (u32 d_idx = 0; d_idx < D.types.n; d_idx++) {
       RecInfo info = rec_infos[d_idx];
       E C_app = S.mk_app(S.mk_app_n(info.C, idx_flat.d + info.i0, info.ni), info.major);
-      E rec_ty = mk_pi(&info.major, 1, C_app);
-      rec_ty = mk_pi(idx_flat.d + info.i0, info.ni, rec_ty);
-      rec_ty = mk_pi(minors, rec_ty);
-      rec_ty = mk_pi(Cs, rec_ty);
-      rec_ty = mk_pi(params, rec_ty);
+      Vec<E> last;
+      last.append(idx_flat.d + info.i0, info.ni);
+      last.push(info.major);
+      E rec_ty = S.mk_binding(false, first, last.d, last.n, C_app);
       // infer_implicit changes binder annotations only, which no comparison reads.
       Vec<u32> rules;
-      mk_rec_rules(d_idx, Cs, minors, minor_idx, rules);
+      mk_rec_rules(d_idx, first, minors, minor_idx, rules);
       u32 rec_name = mk_rec_name(D.types[d_idx].name);
       K.check_name(rec_name);
       Decl* d = new_decl();

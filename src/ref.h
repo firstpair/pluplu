@@ -16,6 +16,8 @@ struct FVarDecl {
   E type;
   E value;        // NONE unless the variable stands for a let
   u32 name_info;  // binder name | binder info << 30
+  u32 run = 0;    // the last time that it became a bound variable (RStore::mark_bound),
+  u32 at = 0;     // and at which place then
 };
 
 struct Lit {
@@ -69,7 +71,7 @@ struct RStore {
   u32 sub_n = 0, sub_start = 0;
   bool sub_rev = false;
   u32 shift_start = 0, shift_d = 0;
-  const E* abs_fvars = nullptr;
+  u32 abs_run = 0;
   u32 abs_n = 0;
   u32 has_idx = 0;
 
@@ -152,6 +154,11 @@ struct RStore {
   E abstract(E e, const E* fv, u32 k);
   // local_ctx::mk_pi / mk_lambda
   E mk_binding(bool is_lambda, const E* fv, u32 k, E body, bool remove_dead_let = false);
+  // Many terms that begin with the same binders: what the types of those are,
+  // each under the ones before it, is worked out once.
+  struct Binders { Vec<E> fv, types; };
+  void share_binders(Binders& b);           // from b.fv, which are no lets
+  E mk_binding(bool is_lambda, Binders& b, const E* fv, u32 k, E body);   // b's, then these
   E instantiate_lparams(E e, const u32* ps, const Lv* ls, u32 k);
   // e with these children instead of its own; e itself when they are the same.
   E update(E e, u32 a, u32 b, u32 c) {
@@ -175,6 +182,8 @@ struct RStore {
   E lift_rec(E e, u32 offset);
   E lower_rec(E e, u32 offset);
   E abs_rec(E e, u32 offset);
+  void mark_bound(const E* fv, u32 k);
+  E under_binders(E e, u32 k);
   E lp_rec(E e);
   bool has_rec(E e, u32 offset);
   E rebuild(E e, const Node& x, u32 a, u32 b, u32 c);

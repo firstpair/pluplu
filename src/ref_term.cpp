@@ -551,12 +551,8 @@ E RStore::abs_rec(E e, u32 offset) {
   Node x = n[e];
   u32 t = x.w & 15u;
   if (t == T_FVAR) {
-    u32 i = abs_n;
-    while (i > 0) {
-      --i;
-      if (abs_fvars[i] == e) return mk_bvar(offset + abs_n - i - 1);
-    }
-    return e;
+    const FVarDecl& d = fvars[x.a];
+    return d.run == abs_run && d.at < abs_n ? mk_bvar(offset + abs_n - d.at - 1) : e;
   }
   if (u32* m = memo_abs.find(MEMO_KEY(e, offset))) return *m;
   E r;
@@ -588,33 +584,81 @@ E RStore::abs_rec(E e, u32 offset) {
   return r;
 }
 
-E RStore::abstract(E e, const E* fv, u32 k) {
+// These become bound variables, as the binders of a term from the outside in.
+void RStore::mark_bound(const E* fv, u32 k) {
+  if (UNLIKELY(++abs_run == 0)) {
+    for (FVarDecl& d : fvars) d.run = 0;
+    abs_run = 1;
+  }
+  for (u32 i = 0; i < k; i++) {
+    DCHECK(tag(fv[i]) == T_FVAR);
+    FVarDecl& d = fvars[n[fv[i]].a];
+    d.run = abs_run;
+    d.at = i;
+  }
+}
+
+// e under the first k of them.
+E RStore::under_binders(E e, u32 k) {
   if (!has_fvar(e) || k == 0) return e;
-  abs_fvars = fv;
   abs_n = k;
   memo_abs.clear();
   return abs_rec(e, 0);
 }
 
+E RStore::abstract(E e, const E* fv, u32 k) {
+  if (!has_fvar(e) || k == 0) return e;
+  mark_bound(fv, k);
+  return under_binders(e, k);
+}
+
 E RStore::mk_binding(bool is_lambda, const E* fv, u32 k, E body, bool remove_dead_let) {
-  E r = abstract(body, fv, k);
+  mark_bound(fv, k);
+  E r = under_binders(body, k);
   u32 i = k;
   while (i > 0) {
     --i;
     FVarDecl d = local(fv[i]);
     if (d.value != NONE) {
       if (!remove_dead_let || has_loose_bvar(r, 0)) {
-        E type = abstract(d.type, fv, i);
-        E value = abstract(d.value, fv, i);
+        E type = under_binders(d.type, i);
+        E value = under_binders(d.value, i);
         r = mk_let(d.name_info & 0x3FFFFFFFu, type, value, r, false);
       } else {
         r = lower_loose_bvars(r, 1, 1);
       }
     } else {
-      E type = abstract(d.type, fv, i);
+      E type = under_binders(d.type, i);
       r = mk_binder(is_lambda ? T_LAM : T_PI, d.name_info, type, r);
     }
   }
+  return r;
+}
+
+void RStore::share_binders(Binders& b) {
+  mark_bound(b.fv.d, b.fv.n);
+  b.types.clear();
+  for (u32 i = 0; i < b.fv.n; i++) {
+    const FVarDecl d = local(b.fv[i]);
+    DCHECK(d.value == NONE);
+    b.types.push(under_binders(d.type, i));
+  }
+}
+
+E RStore::mk_binding(bool is_lambda, Binders& b, const E* fv, u32 k, E body) {
+  const u32 m = b.types.n, tag = is_lambda ? T_LAM : T_PI;
+  b.fv.append(fv, k);
+  mark_bound(b.fv.d, m + k);
+  E r = under_binders(body, m + k);
+  for (u32 i = m + k; i-- > 0;) {
+    const FVarDecl d = local(b.fv[i]);
+    DCHECK(d.value == NONE);
+    r = mk_binder(tag, d.name_info, i < m ? b.types[i] : under_binders(d.type, i), r);
+  }
+#ifdef PLU_DEBUG
+  if (r != mk_binding(is_lambda, b.fv.d, m + k, body)) decline("shared binders gave another term");
+#endif
+  b.fv.n = m;
   return r;
 }
 
