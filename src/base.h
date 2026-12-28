@@ -86,6 +86,14 @@ FORCE_INLINE bool stack_below(const char* limit) {
   return (uintptr_t)&here < (uintptr_t)limit;
 #endif
 }
+// Guard against running off the thread's stack: decline instead.
+extern thread_local char* g_stack_limit;
+[[noreturn]] NOINLINE void stack_exhausted();
+#define CHECK_STACK() \
+  do { if (UNLIKELY(stack_below(g_stack_limit))) stack_exhausted(); } while (0)
+// Call once in each thread that runs a kernel; size is the thread's stack size.
+void set_stack_limit(size_t stack_size);
+
 // An internal invariant failed: a bug. Aborts.
 [[noreturn]] void bug(const char* file, int line, const char* what);
 #define CHECK(c) do { if (UNLIKELY(!(c))) bug(__FILE__, __LINE__, #c); } while (0)

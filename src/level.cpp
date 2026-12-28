@@ -62,11 +62,11 @@ u32 Names::add(u32 pre, u32 len_kind, const u8* s, u64 v, u64 h) {
 }
 
 u32 Names::str(u32 pre, const u8* s, size_t n) {
+  if (n > 0x3FFFFFFFu) decline("name too long");   // with what append_after puts to it
   if (pre < G.nnames) {
     u32 g = find_name_str(pre, s, n);
     if (g != NONE) return g;
   }
-  if (n > 0x3FFFFFFFu) decline("name too long");   // with what append_after puts to it
   u32 lk = (u32)n | (NK_STR << 30);
   return add(pre, lk, s, 0, name_hash(pre, lk, s, 0));
 }
@@ -124,6 +124,7 @@ u32 Names::append_index_after(u32 n, u64 idx) {
 u32 Names::concat(u32 a, u32 b) {
   if (b == 0) return a;
   if (a == 0) return b;
+  CHECK_STACK();
   u32 pre = ent(b).pre == 0 ? a : concat(a, ent(b).pre);
   return with_prefix(pre, b);
 }
@@ -131,6 +132,7 @@ u32 Names::concat(u32 a, u32 b) {
 u32 Names::replace_prefix(u32 n, u32 prefix, u32 new_prefix) {
   if (n == prefix) return new_prefix;
   if (n == 0) return n;
+  CHECK_STACK();
   u32 p = replace_prefix(ent(n).pre, prefix, new_prefix);
   return with_prefix(p, n);
 }
@@ -154,6 +156,7 @@ int Names::cmp(u32 a, u32 b) const {
   if (xp || yp) return xp && yp ? (a < b ? -1 : 1) : xp ? -1 : 1;
   bool xnum = name_kind(x) != NK_STR, ynum = name_kind(y) != NK_STR;
   if (xnum != ynum) return xnum ? -1 : 1;
+  CHECK_STACK();
   int c = cmp(x.pre, y.pre);
   if (c) return c;
   if (!xnum) {
@@ -254,9 +257,12 @@ Lv Levels::mk(u32 kind, u32 a, u32 b) {
   return v.n - 1;
 }
 
+// A level can be some 16 million deep, which a few thousand lines suffice for. So
+// whatever goes down one by calling itself looks at the stack.
 Lv Levels::import(u32 gid) {
   u32 m = imp[gid];
   if (m) return m - 1;
+  CHECK_STACK();
   const LevelEnt& g = G.levels[gid];
   Lv r;
   switch (g.kind) {
@@ -281,7 +287,7 @@ bool Levels::is_not_zero(Lv l) const {
   const LEnt& e = v[l];
   switch (e.kind) {
     case L_SUCC: return true;
-    case L_MAX: return is_not_zero(e.a) || is_not_zero(e.b);
+    case L_MAX: CHECK_STACK(); return is_not_zero(e.a) || is_not_zero(e.b);
     case L_IMAX: return is_not_zero(e.b);
     default: return false;
   }
@@ -291,7 +297,7 @@ bool Levels::normalizes_to_zero(Lv l) const {
   const LEnt& e = v[l];
   switch (e.kind) {
     case L_ZERO: return true;
-    case L_MAX: return normalizes_to_zero(e.a) && normalizes_to_zero(e.b);
+    case L_MAX: CHECK_STACK(); return normalizes_to_zero(e.a) && normalizes_to_zero(e.b);
     case L_IMAX: return normalizes_to_zero(e.b);
     default: return false;
   }
@@ -334,6 +340,7 @@ void Levels::begin_subst(const u32* names_, const Lv* vals, u32 n) {
 Lv Levels::subst(Lv l) {
   if (!has_param(l)) return l;
   if (l < sub_gen.n && sub_gen[l] == gen) return sub_val[l];
+  CHECK_STACK();
   LEnt e = v[l];
   Lv r;
   switch (e.kind) {
@@ -369,14 +376,15 @@ Lv Levels::subst(Lv l) {
 }
 
 u32 Levels::undef_param(Lv l, const u32* ps, u32 n) const {
+  if (!has_param(l)) return NONE;
+  while (v[l].kind == L_SUCC) l = v[l].a;
   const LEnt& e = v[l];
-  if (!(e.info & 1)) return NONE;
   switch (e.kind) {
     case L_PARAM:
       for (u32 i = 0; i < n; i++) if (ps[i] == e.a) return NONE;
       return e.a;
-    case L_SUCC: return undef_param(e.a, ps, n);
     default: {
+      CHECK_STACK();
       u32 r = undef_param(e.a, ps, n);
       return r != NONE ? r : undef_param(e.b, ps, n);
     }
@@ -420,6 +428,7 @@ bool Levels::norm_lt(Lv l1, u64 k1, Lv l2, u64 k2) const {
 }
 
 void Levels::max_args(Lv l, bool normalized, Vec<Lv>& out) {
+  CHECK_STACK();
   if (v[l].kind == L_MAX) {
     Lv a = v[l].a, b = v[l].b;
     max_args(a, normalized, out);
@@ -433,6 +442,7 @@ void Levels::max_args(Lv l, bool normalized, Vec<Lv>& out) {
 
 Lv Levels::normalize(Lv l) {
   if (l < norm.n && norm[l]) return norm[l] - 1;
+  CHECK_STACK();
   Lv r = normalize_core(l);
   if (l >= norm.n) norm.resize_zero(v.n > l + 1 ? v.n : l + 1);
   norm[l] = r + 1;
@@ -618,6 +628,7 @@ struct Canon {
     for (size_t i = from; i < end; i++) aux(lefts[i], path, k);
   }
   void aux_imax(size_t from, Lv r, const std::vector<u32>& path, u64 k) {
+    CHECK_STACK();
     const LEnt& e = L.v[r];
     switch (e.kind) {
       case L_ZERO: add_const(k, path); break;
@@ -650,10 +661,11 @@ struct Canon {
     }
   }
   void aux(Lv l, const std::vector<u32>& path, u64 k) {
+    CHECK_STACK();
+    for (; L.v[l].kind == L_SUCC; l = L.v[l].a) k++;
     const LEnt& e = L.v[l];
     switch (e.kind) {
       case L_ZERO: add_const(k, path); break;
-      case L_SUCC: aux(e.a, path, k + 1); break;
       case L_MAX: {
         Lv x = e.a, y = e.b;
         aux(x, path, k);
@@ -790,7 +802,9 @@ bool Levels::is_equiv(Lv a, Lv b) {
 }
 
 bool Levels::geq_go(Lv u, Lv w) {
+  while (u != w && v[u].kind == L_SUCC && v[w].kind == L_SUCC) u = v[u].a, w = v[w].a;
   if (u == w) return true;
+  CHECK_STACK();
   LEnt eu = v[u], ew = v[w];
   auto k = [&]() -> bool {
     if (ew.kind == L_IMAX) return geq_go(u, ew.a) && geq_go(u, ew.b);
@@ -801,7 +815,6 @@ bool Levels::geq_go(Lv u, Lv w) {
   if (ew.kind == L_MAX) return geq_go(u, ew.a) && geq_go(u, ew.b);
   if (eu.kind == L_MAX) return geq_go(eu.a, w) || geq_go(eu.b, w) || k();
   if (eu.kind == L_IMAX) return geq_go(eu.b, w);
-  if (eu.kind == L_SUCC && ew.kind == L_SUCC) return geq_go(eu.a, ew.a);
   return k();
 }
 

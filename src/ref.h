@@ -34,14 +34,6 @@ struct NeedNames {};
 struct OutOfFuel {};
 [[noreturn]] NOINLINE void out_of_fuel();
 
-// Guard against running off the thread's stack: decline instead.
-extern thread_local char* g_stack_limit;
-[[noreturn]] NOINLINE void stack_exhausted();
-#define CHECK_STACK() \
-  do { if (UNLIKELY(stack_below(g_stack_limit))) stack_exhausted(); } while (0)
-// Call once in each thread that runs a kernel; size is the thread's stack size.
-void set_stack_limit(size_t stack_size);
-
 // Before the prelude and the order checks, while the store has one owner.
 void supply_recursors(bool quot_init, bool verbose);
 

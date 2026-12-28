@@ -1,17 +1,6 @@
 // The reference kernel's terms. See ref.h.
 #include "ref.h"
 
-thread_local char* g_stack_limit = nullptr;
-
-void stack_exhausted() { decline("recursion too deep"); }
-
-void set_stack_limit(size_t stack_size) {
-  char* here = (char*)__builtin_frame_address(0);
-  size_t reserve = 256 * 1024;
-  if (stack_size <= 2 * reserve) { g_stack_limit = nullptr; return; }
-  g_stack_limit = here - (stack_size - reserve);
-}
-
 // Lean keeps the loose bound variable range in 20 bits and panics beyond it.
 static const u32 MAX_LBR = (1u << 20) - 1;
 

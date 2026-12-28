@@ -37,6 +37,17 @@ void decline(const char* fmt, ...) noexcept {
   abort();
 }
 
+thread_local char* g_stack_limit = nullptr;
+
+void stack_exhausted() { decline("recursion too deep"); }
+
+void set_stack_limit(size_t stack_size) {
+  char* here = (char*)__builtin_frame_address(0);
+  size_t reserve = 256 * 1024;
+  if (stack_size <= 2 * reserve) { g_stack_limit = nullptr; return; }
+  g_stack_limit = here - (stack_size - reserve);
+}
+
 void* xmalloc(size_t n) {
   void* p = malloc(n ? n : 1);
   if (!p) decline("out of memory");
