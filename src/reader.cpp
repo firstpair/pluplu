@@ -2929,7 +2929,9 @@ u32 find_name_path(const char* dotted) {
   while (*s) {
     const char* dot = strchr(s, '.');
     size_t n = dot ? (size_t)(dot - s) : strlen(s);
-    cur = find_name_str(cur, (const u8*)s, n);
+    const u32 pre = cur;
+    cur = find_name_str(pre, (const u8*)s, n);
+    if (cur == NONE && n && strspn(s, "0123456789") == n) cur = find_name_num(pre, strtoull(s, nullptr, 10));
     if (cur == NONE) return NONE;
     s += n;
     if (*s == '.') s++;
