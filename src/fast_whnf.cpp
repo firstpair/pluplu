@@ -553,9 +553,9 @@ bool FK::reduce_nat_op(V v, V* out) {
     V arg2 = whnf(arg(v, 1));
     if (!is_nat_lit_ext(arg2)) return false;
     const Str* ba = lit(arg1);
-    u64 x = 0;
-    if (tag(arg2) == V_NAT && nat_small(arg2) && nat_u64(arg2) < ba->len) x = ba->s[nat_u64(arg2)];
-    *out = mk_nat(x);
+    // The index can be the constant Nat.zero as well as a numeral.
+    const u64 i = tag(arg2) != V_NAT ? 0 : nat_small(arg2) ? nat_u64(arg2) : ~0ull;
+    *out = mk_nat(i < ba->len ? ba->s[i] : 0);
     return true;
   }
   if (!is_nat_lit_ext(arg1)) return false;

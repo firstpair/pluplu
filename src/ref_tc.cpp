@@ -1038,9 +1038,9 @@ bool RK::reduce_nat(E e, E* out) {
     E arg2 = whnf(S.app_arg(e));
     if (!is_nat_lit_ext(arg2)) return false;
     const Str* ba = S.str_value(arg1);
-    u64 v = 0;
-    if (S.tag(arg2) == T_NAT && S.nat_is_small(arg2) && S.nat_small(arg2) < ba->len) v = ba->s[S.nat_small(arg2)];
-    *out = S.mk_nat_u64(v);
+    // The index can be the constant Nat.zero as well as a numeral.
+    const u64 i = S.tag(arg2) != T_NAT ? 0 : S.nat_is_small(arg2) ? S.nat_small(arg2) : ~0ull;
+    *out = S.mk_nat_u64(i < ba->len ? ba->s[i] : 0);
     return true;
   }
   if (!is_nat_lit_ext(arg1)) return false;
