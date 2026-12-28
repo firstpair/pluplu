@@ -1283,25 +1283,27 @@ bool FK::is_nat_succ(V v, V* pred) {
   return false;
 }
 
-// Compare (x + m) + n with x + k without evaluating x. For concrete
-// offsets with m + n = k, the two checked equations for Nat.add give
-// the same string of successors on x.
+// Compare (x + m) + n, or more such sums within each other, with x + k, but do
+// not evaluate x. For concrete offsets with m + n = k, the two checked equations
+// for Nat.add give the same string of successors on x.
 bool FK::same_sum(V nested, V flat) {
   const V add = head(flat);
-  V inner = rest(nested)[1];
   const V x = rest(flat)[1];
+  V inner = rest(nested)[1], sum = rest(nested)[0];
   // Expose an inner addition through instance projections such as HAdd.
-  for (u32 i = 0; i < 8 && !spent(); i++) {
+  for (u32 i = 0; i < 24 && !spent(); i++) {
     if (inner == x || nargs(inner) < 2) return false;
-    if (head(inner) == add && nargs(inner) == 2) {
-      if (rest(inner)[1] != x) return false;
-      V sum;
-      if (!reduce_nat(mk_app2(add, rest(inner)[0], rest(nested)[0]), &sum)) return false;
+    if (head(inner) != add || nargs(inner) != 2) {
+      if (!can_step(inner)) return false;
+      inner = step(inner);
+      continue;
+    }
+    if (!reduce_nat(mk_app2(add, rest(inner)[0], sum), &sum)) return false;
+    inner = rest(inner)[1];
+    if (inner == x) {
       V total = whnf(rest(flat)[0]);
       return sum == total || (is_nat_zero(sum) && is_nat_zero(total));
     }
-    if (!can_step(inner)) return false;
-    inner = step(inner);
   }
   return false;
 }
