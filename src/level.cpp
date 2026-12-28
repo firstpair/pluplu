@@ -245,7 +245,8 @@ Lv Levels::mk(u32 kind, u32 a, u32 b) {
   }
   if (d > MAX_DEPTH) decline("universe level too deep");
   e.info = p | (d << 8);
-  if (v.n >= 0x7FFFFFF0u) decline("too many universe levels");
+  // The table has twice as many places at least, and counts them in 32 bits.
+  if (v.n >= 0x3FFFFFF0u) decline("too many universe levels");
   v.push(e);
   tab[j] = v.n;
   if ((u64)v.n * 2 > tab.n) grow();
