@@ -6,6 +6,22 @@
 #include <sys/resource.h>
 #include <thread>
 
+// What the processor calls itself, if it does.
+static const char* processor() {
+  alignas(u32) static char name[49];
+#ifdef __x86_64__
+  const auto ask = [](u32 leaf, u32* to) {
+    asm volatile("cpuid" : "=a"(to[0]), "=b"(to[1]), "=c"(to[2]), "=d"(to[3]) : "a"(leaf), "c"(0));
+  };
+  u32 last[4];
+  ask(0x80000000u, last);
+  for (u32 i = 0; i < 3 && last[0] >= 0x80000004u; i++) ask(0x80000002u + i, (u32*)name + 4 * i);
+#endif
+  size_t n = strlen(name);
+  while (n && name[n - 1] == ' ') name[--n] = 0;
+  return name + strspn(name, " ");
+}
+
 // Where the time went, for files large enough that it matters. Results from a
 // machine that one cannot log in to then tell what held the threads up.
 static void tell_times(double begun, int threads) {
@@ -14,7 +30,9 @@ static void tell_times(double begun, int threads) {
   const double end = now_seconds();
   struct rusage u;
   getrusage(RUSAGE_SELF, &u);
-  fprintf(stderr, "pluplu: %.0f MB from %s, %d threads; ", (double)T.bytes * 1e-6, T.from_disk ? "the disk" : "memory", threads);
+  const char* const name = processor();
+  fprintf(stderr, "pluplu: %.0f MB from %s, %d threads%s%s; ", (double)T.bytes * 1e-6, T.from_disk ? "the disk" : "memory", threads,
+          *name ? " on " : "", name);
   if (T.from_disk) fprintf(stderr, "last chunk after %.3f s, ", T.last_chunk - begun);
   fprintf(stderr, "read after %.3f s, ", T.read - begun);
   if (T.from_disk) fprintf(stderr, "%llu of %u records checked by then, ", (unsigned long long)T.early, G.ntasks);
