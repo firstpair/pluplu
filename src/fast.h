@@ -178,6 +178,14 @@ struct Tier {
   u32 used() const { return n - first; }
 };
 
+// What only `-v` shows and what would be counted all the time is counted in
+// builds with PLU_COUNT.
+#ifdef PLU_COUNT
+#define COUNT(what) ((void)(what)++)
+#else
+#define COUNT(what) ((void)0)
+#endif
+
 struct FastStats {
   u64 decls = 0, accepted = 0, fallbacks = 0, resets = 0, open_resets = 0;
   u64 values = 0, opens = 0, units = 0, evals = 0, types = 0, checks = 0, hits = 0, steps = 0;
@@ -604,11 +612,7 @@ struct FK {
   template <Kind K> NOINLINE V cached_miss(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
   template <Kind K> NOINLINE V cached_far(u32 row, const V* top, u64 cx);
   template <Kind K> NOINLINE V cached_run(u32 row, const V* top, u64 cx);
-  FORCE_INLINE void count_hit() {
-#ifdef PLU_COUNT
-    st.hits++;
-#endif
-  }
+  FORCE_INLINE void count_hit() { COUNT(st.hits); }
   template <Kind K> V miss(u32 row, const V* top, u64 cx);
   // What a cache has to say about a result, given left_out from before.
   template <Kind K> FORCE_INLINE u32 mark(u64 before) const {

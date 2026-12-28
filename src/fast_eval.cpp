@@ -12,12 +12,12 @@ void FK::out_of_steps() noexcept {
 
 void FastStats::print() const {
   auto M = [](u64 x) { return (double)x * 1e-6; };
-  fprintf(stderr,
-          "  %llu sessions, %llu of open values; %.2fM values (%.2fM open, %.0f bytes each); %.2fM steps\n",
-          (unsigned long long)resets, (unsigned long long)open_resets, M(values), M(opens),
-          values ? (double)units * 8 / (double)values : 0.0, M(steps));
-  fprintf(stderr, "  %.2fM evaluated, %.2fM typed, %.2fM checked, %.2fM found again\n", M(evals), M(types), M(checks),
-          M(hits));
+  fprintf(stderr, "  %llu sessions, %llu of open values; %.0f MB of values; %.2fM steps\n", (unsigned long long)resets,
+          (unsigned long long)open_resets, M(units * 8), M(steps));
+#ifdef PLU_COUNT
+  fprintf(stderr, "  %.2fM values (%.2fM open, %.0f bytes each); %.2fM evaluated, %.2fM typed, %.2fM checked, %.2fM found again\n",
+          M(values), M(opens), values ? (double)units * 8 / (double)values : 0.0, M(evals), M(types), M(checks), M(hits));
+#endif
   fprintf(stderr, "  %.2fM guesses at equal arguments, %.2fM ran out after %.2fM steps; %llu thrown, %llu steps put off\n",
           M(probes), M(probes_out), M(probe_lost), (unsigned long long)thrown, (unsigned long long)waited);
 }
@@ -183,7 +183,7 @@ FORCE_INLINE V FK::add_value(Tier& T, u32 w, const u64* q, u32 k) {
   r[2] = 0;
   vec::copy_words(r + 3, q);
   for (u32 i = vec::AT_ONCE; UNLIKELY(i < k); i++) r[3 + i] = q[i];
-  T.made++;
+  COUNT(T.made);
   return id;
 }
 
@@ -797,7 +797,7 @@ static FORCE_INLINE u32 row_tag(u32 row) { return G.nodes[row].w & 15u; }
 
 V FK::eval_miss(u32 row, const V* top, u64 cx) {
   FK_CHECK_STACK();
-  st.evals++;
+  COUNT(st.evals);
   steps++;
   const Row& n = G.nodes[row];
   switch (n.w & 15u) {
@@ -869,7 +869,7 @@ NOINLINE V FK::value_miss(u32 row, const V* top, u64 cx, Loose* e) {
   V v;
   if (LIKELY(row_tag(row) == T_APP)) {
     FK_CHECK_STACK();
-    st.evals++;
+    COUNT(st.evals);
     steps++;
     v = eval_app(row, top, cx);
   } else {

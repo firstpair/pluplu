@@ -338,8 +338,8 @@ template <bool CHK> NOINLINE V FK::typed(u32 row, const V* top, u64 cx) {
 template <bool CHK> V FK::type_miss(u32 row, const V* top, u64 cx) {
   FK_CHECK_STACK();
   tick();
-  if (CHK) st.checks++;
-  else st.types++;
+  if (CHK) COUNT(st.checks);
+  else COUNT(st.types);
   const Row& n = G.nodes[row];
   switch (n.w & 15u) {
     case T_APP: return type_app_call<CHK>(row, top, cx);
@@ -578,7 +578,7 @@ template <> NOINLINE V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, 
   if (LIKELY(row_tag(row) == T_APP)) {
     FK_CHECK_STACK();
     tick();
-    st.checks++;
+    COUNT(st.checks);
     v = type_app_call<true>(row, top, cx);
   } else {
     v = type_miss<true>(row, top, cx);
