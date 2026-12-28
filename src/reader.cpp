@@ -31,6 +31,7 @@
 
 Store G;
 WellKnown WK;
+Times g_times;
 
 namespace {
 
@@ -2997,7 +2998,9 @@ struct Feed {
   pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
   pthread_cond_t news = PTHREAD_COND_INITIALIZER;
   u32 waiting = 0;
-  double waited = 0;   // seconds, all threads together
+  double waited = 0, no_room = 0;   // seconds, all threads together
+  std::atomic<u64> nhere{0};
+  double last_at = 0;               // when the last of them came
   bool stopped = false;
   std::vector<pthread_t> threads;
 
@@ -3071,11 +3074,16 @@ struct Feed {
       if (chunk >= nchunks) return;
       Slot& s = slot(chunk);
       pthread_mutex_lock(&mutex);
-      while (s.next != chunk && !stopped) pthread_cond_wait(&s.vacant, &mutex);
+      if (s.next != chunk && !stopped) {
+        const double t0 = now_seconds();
+        while (s.next != chunk && !stopped) pthread_cond_wait(&s.vacant, &mutex);
+        no_room += now_seconds() - t0;
+      }
       const bool stop = stopped;
       pthread_mutex_unlock(&mutex);
       if (stop) return;
       read(chunk, s);
+      if (nhere.fetch_add(1) + 1 == nchunks) last_at = now_seconds();
       s.holds.store(chunk, std::memory_order_release);
       wake();
     }
@@ -3679,8 +3687,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
     // PLU_COLD: 0 never read as from a disk, 1 always; testing: 2 and 3 check
     // all records that are there before more is parsed.
     const char* const how = getenv("PLU_COLD");
-    const u64 LEAST = (u64)32 << 20;
-    R.cold = how ? how[0] != '0' : R.size >= LEAST && R.on_disk();
+    R.cold = how ? how[0] != '0' : R.size >= LARGE_FILE && R.on_disk();
     R.look_first = how && how[0] > '1';
   }
   if (R.cold) R.open_cold(path);
@@ -3698,6 +3705,12 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   g_lists.close();
   g_params.close();
   double t1 = now_seconds();
+  g_times.bytes = R.size;
+  g_times.from_disk = R.cold;
+  g_times.last_chunk = R.feed.last_at;
+  g_times.read = t1;
+  g_times.disk = R.feed.waited;
+  g_times.room = R.feed.no_room;
 
   if (R.misfit || R.failed.load()) {
     if (verbose) fprintf(stderr, "rejected: %s\n", R.misfit ? R.misfit : "malformed export");

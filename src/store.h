@@ -237,6 +237,18 @@ struct Meanwhile {
   // Do a little of it. So many records are there. False: there is nothing to do.
   bool (*step)(u32 thread, u32 records) = nullptr;
 };
+// Where the time went with a large file: main tells it in one line. The times
+// are now_seconds(); waiting is added up over all threads.
+const u64 LARGE_FILE = (u64)32 << 20;
+struct Times {
+  u64 bytes = 0;
+  bool from_disk = false;
+  double last_chunk = 0, read = 0;      // the last chunk was in memory, all rows were there
+  double disk = 0, room = 0;            // waited for the disk to deliver, for a place to read to
+  u64 early = 0;                        // records accepted while the file was read
+};
+extern Times g_times;
+
 // Look for the well-known names among those that are there. One that the file
 // has not given yet, or never does, gets an id that is no name of the file's.
 void find_wellknown_names();

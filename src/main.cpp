@@ -3,9 +3,30 @@
 #include "prelude.h"
 #include "ref.h"
 #include "store.h"
+#include <sys/resource.h>
 #include <thread>
 
+// Where the time went, for files large enough that it matters. Results from a
+// machine that one cannot log in to then tell what held the threads up.
+static void tell_times(double begun, int threads) {
+  const Times& T = g_times;
+  if (T.bytes < LARGE_FILE) return;
+  const double end = now_seconds();
+  struct rusage u;
+  getrusage(RUSAGE_SELF, &u);
+  fprintf(stderr, "pluplu: %.0f MB from %s, %d threads; ", (double)T.bytes * 1e-6, T.from_disk ? "the disk" : "memory", threads);
+  if (T.from_disk) fprintf(stderr, "last chunk after %.3f s, ", T.last_chunk - begun);
+  fprintf(stderr, "read after %.3f s, ", T.read - begun);
+  if (T.from_disk) fprintf(stderr, "%llu of %u records checked by then, ", (unsigned long long)T.early, G.ntasks);
+  fprintf(stderr, "all done after %.3f s; ", end - begun);
+  if (T.from_disk) fprintf(stderr, "waited %.3f s for the disk and %.3f s for room, all threads together; ", T.disk, T.room);
+  fprintf(stderr, "CPU %.2f s and %.2f s in the system, %ld page faults, %ld waits, %ld preemptions\n",
+          (double)u.ru_utime.tv_sec + (double)u.ru_utime.tv_usec * 1e-6,
+          (double)u.ru_stime.tv_sec + (double)u.ru_stime.tv_usec * 1e-6, u.ru_minflt + u.ru_majflt, u.ru_nvcsw, u.ru_nivcsw);
+}
+
 int main(int argc, char** argv) {
+  const double begun = now_seconds();
   const char* path = nullptr;
   int threads = (int)std::thread::hardware_concurrency();
   bool verbose = false;
@@ -75,5 +96,6 @@ int main(int argc, char** argv) {
   double t0 = now_seconds();
   rc = check_export(opt);
   if (verbose) fprintf(stderr, "check %.3fs: %s\n", now_seconds() - t0, rc == 0 ? "accepted" : rc == 1 ? "rejected" : "declined");
+  tell_times(begun, threads);
   return rc;
 }

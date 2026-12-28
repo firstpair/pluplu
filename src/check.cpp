@@ -691,9 +691,10 @@ static void confirm_early(WorkerState* ws, int threads) {
   } else {
     forget_const_infos();
   }
+  u64 n = 0, left = 0;
+  for (int i = 0; i < threads; i++) n += ws[i].early_n, left += ws[i].early_left;
+  g_times.early = n - dropped;
   if (g_verbose) {
-    u64 n = 0, left = 0;
-    for (int i = 0; i < threads; i++) n += ws[i].early_n, left += ws[i].early_left;
     fprintf(stderr, "while reading: %llu records accepted, %llu given up; %u have to be checked again\n",
             (unsigned long long)n, (unsigned long long)left, dropped);
   }
