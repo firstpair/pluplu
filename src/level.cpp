@@ -66,6 +66,7 @@ u32 Names::str(u32 pre, const u8* s, size_t n) {
     u32 g = find_name_str(pre, s, n);
     if (g != NONE) return g;
   }
+  if (n > 0x3FFFFFFFu) decline("name too long");   // with what append_after puts to it
   u32 lk = (u32)n | (NK_STR << 30);
   return add(pre, lk, s, 0, name_hash(pre, lk, s, 0));
 }
