@@ -146,7 +146,8 @@ def show(t):
 def verdicts(binary, text, folder, seconds=5):
     """The answers of both kernels; "time" if one takes too long."""
     path = "%s/%d.ndjson" % (folder, os.getpid())
-    with open(path, "w") as f:
+    # half a surrogate pair can only be written as the escape that it was
+    with open(path, "w", encoding="utf-8", errors="backslashreplace") as f:
         f.write(text)
     r = []
     for env in RUNS:
@@ -183,9 +184,10 @@ def main():
                 f = File(path)
                 same = f.write({})
             except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-                odd += 1               # not even well-formed; or its names are what is wrong with it
+                odd += 1               # not even well-formed
                 continue
-            if any(v != 1 for v in verdicts(binary, same, folder)):
+            halves = any("\ud800" <= ch <= "\udfff" for t in f.text.values() for _, x in t for ch in str(x))
+            if halves or any(v != 1 for v in verdicts(binary, same, folder)):
                 odd += 1
                 continue
             # neutral names for all that it declares by a built-in one

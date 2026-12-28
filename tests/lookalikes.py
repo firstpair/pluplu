@@ -11,8 +11,9 @@ closed terms of one type after the other, with the claim that they are equal by
 definition. With neutral names the answer is plain. Then one of the constants
 gets a built-in name, or a type and its constructors those of a built-in type,
 and nothing may change: no claim that was wrong becomes right, and none that was
-right becomes wrong. (But Lean refuses inductive types that name something below
-_nested, whatever that is.)
+right becomes wrong. But Lean refuses inductive types that name something below
+_nested, whatever that is. And in format 3.1 it refuses files in which anything
+else is called Quot.mk, Quot.lift or Quot.ind. So does PluPlu.
 
 STEP: take only every so many-th file.
 """
@@ -198,6 +199,11 @@ def show(t):
     return "(%s)" % " ".join(show(x) if isinstance(x, tuple) and x else str(x) for x in t)
 
 
+def refusable(version, called):
+    names = {File(version, called).real(x) for x in CONSTANTS}
+    return any(x.startswith("_nested") for x in names) or (version < "3.2" and bool(names & {"Quot.mk", "Quot.lift", "Quot.ind"}))
+
+
 def answer(job):
     binary, folder, version, called, i, (ty, l, x, y) = job
     f = File(version, called)
@@ -238,7 +244,7 @@ def main():
                     print("WRONG with neutral names, %s: %s and %s: %s" % (version, x, y, r))
                 continue
             for a, b in zip(r, plain[version, i]):
-                if a == b or a == 2 or (a == 1 and any(s.startswith("_nested") for s in called.values())):
+                if a == b or a == 2 or (a == 1 and refusable(version, called)):
                     continue
                 if a == 1:
                     refused += 1
