@@ -506,6 +506,7 @@ bool FK::unfold(V v, V* out) {
   } else {
     const u32 n = nargs(v);
     u32 used = 0;
+    fetch_decl(d->value);
     r = eval_call(d->value, sub_of(at(v).a), rest(v), n, &used);
     r = mk_app(r, rest(v), n - used);
   }

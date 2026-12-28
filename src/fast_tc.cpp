@@ -527,6 +527,7 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
       V* t = open_frame(T, i, &tcx);
       do {
         const Row& b = G.nodes[row_t];
+        __builtin_prefetch(&G.nodes[b.a]);
         const V x = check_arg(ar[i - 1], top, cx, b.a, t, tcx, reads0(b.b), vals ? vals[i - 1] : 0);
         *--t = x;
         tcx += CELL;

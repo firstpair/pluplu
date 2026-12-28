@@ -828,6 +828,7 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
   V newest = 0;
   const Row* x = &G.nodes[row];
   for (;;) {
+    __builtin_prefetch(&G.nodes[x->a]);
     const V a = eval(x->b, top, cx);
     q[n >> 1] = half | (u64)a << 32;
     newest = a > newest ? a : newest;
@@ -835,6 +836,7 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
     fn = x->a;
     x = &G.nodes[fn];
     if ((x->w & 15u) != T_APP) break;
+    __builtin_prefetch(&G.nodes[x->a]);
     const V b = eval(x->b, top, cx);
     half = b;
     newest = b > newest ? b : newest;

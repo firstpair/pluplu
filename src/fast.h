@@ -593,8 +593,18 @@ struct FK {
   V eval_app(u32 row, const V* top, u64 cx);
   NOINLINE V eval_app_long(u32 row, const V* top, u64 cx);
   NOINLINE V eval_let(u32 row, const V* top, u64 cx);
+  // The rows of a declaration lie before its last one, and nobody has read them
+  // for a while.
+  static FORCE_INLINE void fetch_decl(u32 row) {
+    const char* const p = (const char*)&G.nodes[row];
+    __builtin_prefetch(p);
+    __builtin_prefetch(p - 64);
+    __builtin_prefetch(p - 128);
+    __builtin_prefetch(p - 192);
+  }
   // The type, value or rule of a declaration.
   V eval_decl(u32 row, u32 sub) {
+    fetch_decl(row);
     need_closed(row);
     return value(row, nullptr, sub);
   }
