@@ -110,6 +110,9 @@ void FK::grow_tab(Tier& T) {
   tab_init(T, bits + 1);
   T.count = count;
   for (u64 j = 0; j <= cap; j++) {
+    // The values lie anywhere, and so do the rows that some of them name.
+    if (j + 24 <= cap) __builtin_prefetch(&at(old[j + 24] & ID_MASK));
+    if (j + 12 <= cap) __builtin_prefetch(&G.nodes[at(old[j + 12] & ID_MASK).a]);
     if (!old[j]) continue;
     u32 i = hash_of(old[j] & ID_MASK) >> T.shift;
     while (T.tab[i]) i = (i + 1) & T.mask;
@@ -311,7 +314,10 @@ u32 FK::hash_of(V v) {
   memcpy(q, &n.a, 8 * (size_t)k);
   return vec::hash_words(n.w, q, k);
 }
+// Three of eight that come here are new, and what they need of their declaration
+// is then in no cache. It is fetched side by side.
 V FK::mk_const_miss(u32 name, u32 list) {
+  if (LIKELY(name < G.nnames)) __builtin_prefetch(&G.decl_of_name[name]);
   Tier& T = tier[0];
   const u64 first = two(name, list);
   const u32 h = const_hash(first), hbits = h << ID_BITS;
@@ -325,6 +331,13 @@ V FK::mk_const_miss(u32 name, u32 list) {
       return id;
     }
     i = (i + 1) & T.mask;
+  }
+  if (LIKELY(name < G.nnames)) {
+    const u32 di = G.decl_at(name);
+    if (LIKELY(di != NONE)) {
+      __builtin_prefetch(&G.decls[di]);
+      fetch_const_info(di);
+    }
   }
   const Decl* d = find(name);
   u32 f = 0;
@@ -639,12 +652,24 @@ u32 FK::frame_width(u32 row) {
   return width;
 }
 
-const FK::RdSlot* FK::wide_reads(u32 row) {
-  u32 i = (row * 0x9E3779B1u) >> 7 & rd_mask;
-  while (rds[i].row != NONE) {
+// Sixteen rows that follow each other are asked for together, and have their
+// places side by side.
+static FORCE_INLINE u32 wide_place(u32 row, u32 mask) {
+  const u32 r = row / row_at(1);
+  return (((r >> 4) * 0x9E3779B1u >> 7 << 4) | (r & 15u)) & mask;
+}
+FORCE_INLINE const FK::RdSlot* FK::find_wide(u32 row) const {
+  for (u32 i = wide_place(row, rd_mask); rds[i].row != NONE; i = (i + 1) & rd_mask)
     if (rds[i].row == row) return &rds[i];
-    i = (i + 1) & rd_mask;
-  }
+  return nullptr;
+}
+u64 FK::reads_far(u32 row) {
+  if (const RdSlot* const s = find_wide(row)) return s->m;
+  if (!frame_width(row)) return 0;
+  return wide_reads(row)->m;
+}
+const FK::RdSlot* FK::wide_reads(u32 row) {
+  if (const RdSlot* const s = find_wide(row)) return s;
   FK_CHECK_STACK();
   // The variables that a part reads, seen from outside `under` binders (0 or 1).
   // This row's far ones are on far_stk from `base` on.
@@ -711,13 +736,13 @@ const FK::RdSlot* FK::wide_reads(u32 row) {
     memset((void*)rds, 0xFF, (size_t)cap * 2 * sizeof(RdSlot));
     for (u32 j = 0; j < cap; j++) {
       if (old[j].row == NONE) continue;
-      u32 k = (old[j].row * 0x9E3779B1u) >> 7 & rd_mask;
+      u32 k = wide_place(old[j].row, rd_mask);
       while (rds[k].row != NONE) k = (k + 1) & rd_mask;
       rds[k] = old[j];
     }
     free(old);
   }
-  i = (row * 0x9E3779B1u) >> 7 & rd_mask;
+  u32 i = wide_place(row, rd_mask);
   while (rds[i].row != NONE) i = (i + 1) & rd_mask;
   rds[i] = s;
   rd_count++;

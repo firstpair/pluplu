@@ -122,6 +122,7 @@ static const u64 CI_TYPE = 1ull << 59;                // applications that are t
 static const u64 CI_NATIVE = 1ull << 60;              // without universe levels it may be a native function
 static const u64 CI_KNOWN = 1ull << 63;
 u64 const_info(const Decl* d);
+void fetch_const_info(u32 decl);   // it will be asked for
 void forget_const_info(const Decl* d);   // since what the kernel knows by name has changed
 void forget_const_infos();               // since the declarations are others
 // The same of a type as the file wrote it: 1 if it is a proposition, 0 if not, 2 if that does not show.
@@ -509,9 +510,9 @@ struct FK {
     const u32 m = node_sup(n.w);
     if (LIKELY(!(m & SUP_OVF))) return m;
     if (LIKELY(!(n.hi & HI_MORE))) return (m & (SUP_OVF - 1)) | (u64)n.hi << SUP_BITS;
-    if (!frame_width(row)) return 0;
-    return wide_reads(row)->m;
+    return reads_far(row);
   }
+  NOINLINE u64 reads_far(u32 row);
   NOINLINE u32 frame_width(u32 row);
   bool seen_wide(u32 row, bool value) {
     bool seen;
@@ -524,6 +525,7 @@ struct FK {
     if (UNLIKELY(!closed_row(row)) && reads(row) != 0) fast_fail("loose bound variable");
   }
   NOINLINE const RdSlot* wide_reads(u32 row);
+  const RdSlot* find_wide(u32 row) const;
   const u32* far_reads(u32 row) {
     const u32 at = wide_reads(row)->far;
     return fars.d + at;

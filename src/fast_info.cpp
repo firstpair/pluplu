@@ -198,6 +198,7 @@ static u64* info_table() {
 }
 void forget_const_info(const Decl* d) { info_table()[d - G.decls] = 0; }
 void forget_const_infos() { renew_pages(info_table(), (size_t)G.decl_cap * 8); }
+void fetch_const_info(u32 decl) { __builtin_prefetch(&info_table()[decl]); }
 u64 const_info(const Decl* d) {
   static u64* const table = info_table();
   u64* p = &table[d - G.decls];
