@@ -16,20 +16,17 @@ _nested, whatever that is.)
 
 STEP: take only every so many-th file.
 """
-from concurrent.futures import ThreadPoolExecutor
-import os
+from multiprocessing import Pool
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from left_out import Export, app, c, lam, pi, proj, v
-from renamed import SPECIAL
+from renamed import SPECIAL, verdicts
 
 PROP, TYPE, KIND, SORTU, TYPEU = ("sort", 0), ("sort", 1), ("sort", 2), ("sort", 3), ("sort", 4)
 LEVEL0, LEVEL1, LEVEL2, U = 0, 1, 2, 3
-RUNS = ({}, {"PLU_FAST": "0"})
 
 
 def cl(name, *levels):
@@ -201,6 +198,14 @@ def show(t):
     return "(%s)" % " ".join(show(x) if isinstance(x, tuple) and x else str(x) for x in t)
 
 
+def answer(job):
+    binary, folder, version, called, i, (ty, l, x, y) = job
+    f = File(version, called)
+    everything(f)
+    f.define("claim", app(cl("Same", l), ty, x, y), app(cl("Same.refl", l), ty, x), kind="thm")
+    return version, called, i, verdicts(binary, f.text(), folder, 20)
+
+
 def main():
     binary = sys.argv[1]
     jobs = int(sys.argv[2]) if len(sys.argv) > 2 else 2
@@ -208,47 +213,21 @@ def main():
     claims = [(ty, l, x, y) for ty, l, ts in GROUPS for x in ts for y in ts if x is not y]
     said = [mentions(ty) | mentions(x) | mentions(y) | {"Same"} for ty, _, x, y in claims]
     plain, wrong, refused, runs, seen = {}, 0, 0, 0, {}
-    with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(jobs) as pool:
-        def verdicts(job):
-            version, called, (ty, l, x, y) = job
-            f = File(version, called)
-            everything(f)
-            f.define("claim", app(cl("Same", l), ty, x, y), app(cl("Same.refl", l), ty, x), kind="thm")
-            fd, path = tempfile.mkstemp(suffix=".ndjson", dir=folder)
-            with os.fdopen(fd, "w") as out:
-                out.write(f.text())
-            r = []
-            for env in RUNS:
-                try:
-                    r.append(subprocess.run([binary, "-j", "1", path], env=dict(os.environ, **env), stdout=subprocess.DEVNULL,
-                                            stderr=subprocess.DEVNULL, timeout=20).returncode)
-                except subprocess.TimeoutExpired:
-                    r.append("time")
-            os.unlink(path)
-            return r
 
-        def work():
-            at = 0
-            for version in ("3.2.0", "3.1.0"):
-                for called in namings():
-                    about = [i for i in range(len(claims)) if not called or any(below(k, said[i]) for k in called)]
-                    # nearly all of them mention a number: of those not every one
-                    for i in about[at % (len(about) // 60 + 1)::len(about) // 60 + 1] if called else about:
-                        at += 1
-                        if not called or at % step == 0:
-                            yield (version, i, called), (version, called, claims[i])
-        waiting = []
-        todo = work()
-        while True:
-            while len(waiting) < 4 * jobs:
-                item = next(todo, None)
-                if item is None:
-                    break
-                waiting.append((item[0], item[1], pool.submit(verdicts, item[1])))
-            if not waiting:
-                break
-            (version, i, called), job, answer = waiting.pop(0)
-            r = answer.result()
+    def work():
+        at = 0
+        for version in ("3.2.0", "3.1.0"):
+            for called in namings():
+                about = [i for i in range(len(claims)) if not called or any(below(k, said[i]) for k in called)]
+                # nearly all of them mention a number: of those not every one
+                for i in about[at % (len(about) // 60 + 1)::len(about) // 60 + 1] if called else about:
+                    at += 1
+                    if not called or at % step == 0:
+                        yield binary, folder, version, called, i, claims[i]
+
+    with tempfile.TemporaryDirectory() as folder, Pool(jobs) as pool:
+        for version, called, i, r in pool.imap(answer, work(), 32):
+            x, y = map(show, claims[i][2:])
             runs += len(r)
             for a in r:
                 seen[a] = seen.get(a, 0) + 1
@@ -256,7 +235,7 @@ def main():
                 plain[version, i] = r
                 if r[0] != r[1] or r[0] not in (0, 1):
                     wrong += 1
-                    print("WRONG with neutral names, %s: %s and %s: %s" % (version, show(job[2][2]), show(job[2][3]), r))
+                    print("WRONG with neutral names, %s: %s and %s: %s" % (version, x, y, r))
                 continue
             for a, b in zip(r, plain[version, i]):
                 if a == b or a == 2 or (a == 1 and any(s.startswith("_nested") for s in called.values())):
@@ -268,7 +247,7 @@ def main():
                     wrong += 1
                     kind = "WRONG"
                 print("%s, %s, %s: %s and %s: %s, with neutral names %s"
-                      % (kind, version, " ".join("%s=%s" % p for p in called.items()), show(job[2][2]), show(job[2][3]), r,
+                      % (kind, version, " ".join("%s=%s" % p for p in called.items()), x, y, r,
                          plain[version, i]), flush=True)
                 break
     right = sum(r[0] == 0 for r in plain.values())

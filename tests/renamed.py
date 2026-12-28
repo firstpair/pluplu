@@ -23,12 +23,12 @@ nothing here. One more is known by its own name, below.
 Without its Nat.add a file may have to count to a large number, which never
 ends. That is no verdict, so not a wrong one.
 """
-from concurrent.futures import ThreadPoolExecutor
 import json
+from multiprocessing import Pool
 import os
 from pathlib import Path
 import random
-import subprocess
+import signal
 import sys
 import tempfile
 
@@ -143,19 +143,29 @@ def show(t):
     return ".".join(str(x) for _, x in t)
 
 
-def verdicts(binary, text, folder):
-    fd, path = tempfile.mkstemp(suffix=".ndjson", dir=folder)
-    with os.fdopen(fd, "w") as f:
+def verdicts(binary, text, folder, seconds=5):
+    """The answers of both kernels; "time" if one takes too long."""
+    path = "%s/%d.ndjson" % (folder, os.getpid())
+    with open(path, "w") as f:
         f.write(text)
     r = []
     for env in RUNS:
-        try:
-            r.append(subprocess.run([binary, "-j", "1", path], env=dict(os.environ, **env), stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=5).returncode)
-        except subprocess.TimeoutExpired:
-            r.append("time")
-    os.unlink(path)
+        # Many thousand short runs: this is what starts a program at the least cost.
+        pid = os.posix_spawn("/bin/sh", ["sh", "-c", 'ulimit -t %d; exec "$0" -j 1 "$1"' % seconds, binary, path], dict(os.environ, **env),
+                             file_actions=[(os.POSIX_SPAWN_OPEN, fd, os.devnull, os.O_RDWR, 0) for fd in (0, 1, 2)])
+        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        r.append("time" if code in (-signal.SIGXCPU, -signal.SIGKILL) else code)
     return r
+
+
+loaded = [None, None]
+
+
+def answer(job):
+    binary, folder, path, change = job
+    if loaded[0] != path:
+        loaded[:] = path, File(path)
+    return verdicts(binary, loaded[1].write(change), folder)
 
 
 def main():
@@ -165,7 +175,7 @@ def main():
     rng = random.Random(1)
     seen = {}
     wrong = odd = named = files = 0
-    with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(jobs) as pool:
+    with tempfile.TemporaryDirectory() as folder, Pool(jobs) as pool:
         for path in sorted(Path(directory).rglob("*.ndjson")):
             if path.stat().st_size > 200000:
                 continue
@@ -185,8 +195,7 @@ def main():
             by_name = 0 in verdicts(binary, f.write(neutral), folder)
             files += 1
             work = list(variants(f, most, rng))
-            texts = ((w, f.write(c)) for w, c in work)
-            for (what, _), r in zip(work, pool.map(lambda t: verdicts(binary, t[1], folder), texts)):
+            for (what, _), r in zip(work, pool.imap(answer, [(binary, folder, path, c) for _, c in work], 16)):
                 for v in r:
                     seen[v] = seen.get(v, 0) + 1
                 bad = 0 in r or any(v not in (0, 1, 2, "time") for v in r)
