@@ -241,6 +241,16 @@ struct Meanwhile {
 // are now_seconds(); waiting and parsing are added up over all threads.
 const u64 LARGE_FILE = (u64)32 << 20;
 const u64 HUGE_FILE = 1000000000;   // here a millisecond doesn't matter
+// What Linux has counted for the whole machine, and this program's CPU time.
+struct MemoryCounts {
+  u64 given = 0, refused = 0;   // large pages
+  u64 searches = 0;             // a thread had to put one together, or tried
+  u64 reclaims = 0;             // a thread had to make room first
+  double user = 0, system = 0;
+};
+MemoryCounts memory_counts();
+u64 memory_free();              // in bytes
+
 struct Times {
   u64 bytes = 0;
   bool from_disk = false;
@@ -249,6 +259,10 @@ struct Times {
   double parse = 0;                     // parsed
   double lone = 0, clock = 0;           // lone_read and clock_rate while all threads were at work
   u64 early = 0;                        // records accepted while the file was read
+  MemoryCounts at_first, when_read;
+  u64 free_at_first = 0;
+  long ready_at_first = -1;             // large_pages_ready
+  u32 there = 0, looks = 0;             // so many of the places looked at in the file were in memory
 };
 extern Times g_times;
 

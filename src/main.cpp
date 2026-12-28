@@ -52,6 +52,7 @@ static void tell_times(double begun, int threads) {
   const Times& T = g_times;
   if (T.bytes < LARGE_FILE) return;
   const double end = now_seconds();
+  const MemoryCounts now = memory_counts();
   struct rusage u;
   getrusage(RUSAGE_SELF, &u);
   const char* const name = processor();
@@ -67,6 +68,18 @@ static void tell_times(double begun, int threads) {
   fprintf(stderr, "CPU %.2f s and %.2f s in the system, %ld page faults, %ld waits, %ld preemptions",
           (double)u.ru_utime.tv_sec + (double)u.ru_utime.tv_usec * 1e-6,
           (double)u.ru_stime.tv_sec + (double)u.ru_stime.tv_usec * 1e-6, u.ru_minflt + u.ru_majflt, u.ru_nvcsw, u.ru_nivcsw);
+  // How memory was, and what it took to get more.
+  const bool counted = T.free_at_first != 0;   // other systems do not say
+  if (counted) fprintf(stderr, "; at first %.0f MB of memory were free and %ld large pages ready", (double)T.free_at_first * 1e-6, T.ready_at_first);
+  if (T.looks) fprintf(stderr, ", and %u of %u places in the file in memory", T.there, T.looks);
+  const auto tell = [=](const char* when, const MemoryCounts& a, const MemoryCounts& b) {
+    fprintf(stderr, "; %s: CPU %.2f s and %.2f s in the system", when, b.user - a.user, b.system - a.system);
+    if (counted) fprintf(stderr, ", %llu large pages given and %llu refused after %llu searches, %llu reclaims",
+                       (unsigned long long)(b.given - a.given), (unsigned long long)(b.refused - a.refused),
+                       (unsigned long long)(b.searches - a.searches), (unsigned long long)(b.reclaims - a.reclaims));
+  };
+  tell("reading", T.at_first, T.when_read);
+  tell("afterwards", T.when_read, now);
   // A lone read within 2 MB, and among all rows, which are on many more pages.
   const u64 lines = (u64)G.nnodes * sizeof(Row) / 64, some = 1u << 15;
   if (T.bytes >= HUGE_FILE && lines > 2 * some && !(lines >> 32)) {

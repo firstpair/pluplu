@@ -3075,6 +3075,7 @@ struct Feed {
   };
 
   int fd = -1, direct = -1;
+  char* map = nullptr;              // only to ask what of the file is in the system's memory
   u64 size = 0, nchunks = 0;
   u32 nthreads = 16, nslots = 48;
   Slot* slots = nullptr;
@@ -3125,11 +3126,48 @@ struct Feed {
     if (threads.empty()) decline("cannot start a thread");
   }
 
+#ifdef __linux__
+  // Some of the file is in the system's memory.
+  void partly_there(int file, u64 bytes) {
+    if (sysconf(_SC_PAGESIZE) != (long)EDGE) return;
+    void* const m = mmap(nullptr, (size_t)bytes, PROT_READ, MAP_SHARED, file, 0);
+    if (m != MAP_FAILED) map = (char*)m;
+  }
+  // How much is, from here on?
+  size_t in_memory(u64 from, size_t want) const {
+    unsigned char in[256];
+    size_t n = 0;
+    while (n < want) {
+      const size_t step = want - n < EDGE * sizeof in ? want - n : EDGE * sizeof in, pages = (step + EDGE - 1) / EDGE;
+      if (mincore(map + from + n, step, in) != 0) break;
+      size_t k = 0;
+      while (k < pages && (in[k] & 1)) k++;
+      n += k * EDGE;
+      if (k < pages) break;
+    }
+    return n < want ? n : want;
+  }
+#endif
+
   void read(u64 chunk, Slot& s) {
     const u64 lo = chunk * CHUNK, from = lo > EDGE ? lo - EDGE : 0;
     const u64 to = lo + CHUNK + EDGE < size ? lo + CHUNK + EDGE : size;
     const size_t want = (size_t)(to - from);
     size_t got = 0;
+#ifdef __linux__
+    if (map && direct >= 0) {
+      // What is in memory comes from there, and makes room for what follows. The
+      // chunks before and after it need its ends too.
+      const size_t there = in_memory(from, want);
+      while (got < there) {
+        const ssize_t r = pread(fd, s.text + got, there - got, (off_t)(from + got));
+        if (r <= 0) break;
+        got += (size_t)r;
+      }
+      if (got < want) got &= ~(EDGE - 1);
+      if (got > 4 * EDGE) posix_fadvise(fd, (off_t)(from + 2 * EDGE), (off_t)(got - 4 * EDGE), POSIX_FADV_DONTNEED);
+    }
+#endif
     while (got < want) {
       ssize_t r = -1;
       if (direct >= 0 && got % EDGE == 0)
@@ -3332,8 +3370,14 @@ struct Reader {
   struct Pieces : Vec<Piece> {
     std::atomic<u32> next{0};
     static const size_t STEP = (size_t)16 << 20;
+    // They end where a large page would.
     void add(void* p, size_t bytes) {
-      for (size_t at = 0; at < bytes; at += STEP) push(Piece{(u8*)p + at, bytes - at < STEP ? bytes - at : STEP});
+      const uintptr_t end = (uintptr_t)p + bytes;
+      for (uintptr_t at = (uintptr_t)p, to; at < end; at = to) {
+        to = (at / STEP + 1) * STEP;
+        if (to > end) to = end;
+        push(Piece{(u8*)at, (size_t)(to - at)});
+      }
     }
     // The pages of one more; false if all are made or being made.
     bool make_one() {
@@ -3378,7 +3422,7 @@ struct Reader {
 #if defined(__APPLE__) && defined(__FTLC__)
   bool on_disk() const { return false; }   // FTLC has no mincore there
 #else
-  bool on_disk() const {
+  bool on_disk() {
     const u32 LOOKS = 64;
     auto place = [&](u32 i) { return size / LOOKS * i & ~(u64)65535; };
     void* const m = mmap(nullptr, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
@@ -3394,6 +3438,7 @@ struct Reader {
     }
     munmap(m, (size_t)size);
 #ifdef __linux__
+    some_there = there && there < LOOKS;
     // Linux says "all of it" to who may not write to the file. Then ask for a
     // byte, but only if it can be had without waiting. (Not all file systems
     // know that question.)
@@ -3411,11 +3456,14 @@ struct Reader {
       }
     }
 #endif
-    return there * 2 < LOOKS;
+    g_times.there = there;
+    g_times.looks = LOOKS;
+    return there * 8 < LOOKS * 7;
   }
 #endif
 
   bool cold = false;
+  bool some_there = false;            // but some of it is in the system's memory
   bool look_first = false;            // testing: check all that is there, and then parse
   Feed feed;
   const Meanwhile* meanwhile = nullptr;
@@ -3432,6 +3480,9 @@ struct Reader {
     G.decl_cap = (u32)most;
     G.decls = (Decl*)reserve_pages((size_t)most * sizeof(Decl));
     G.tasks = (Task*)reserve_pages((size_t)most * sizeof(Task));
+#ifdef __linux__
+    if (some_there) feed.partly_there(fd, size);
+#endif
     feed.open(path, fd, size);
   }
   // What is checked meanwhile needs to know which names there are.
@@ -3722,6 +3773,11 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   R.size = (u64)st.st_size;
   G.file_size = R.size;
   if (threads < 1) threads = 1;
+  if (R.size >= LARGE_FILE) {
+    g_times.at_first = memory_counts();
+    g_times.free_at_first = memory_free();
+    g_times.ready_at_first = large_pages_ready();
+  }
 
   // Capacities follow from the shortest possible row of each kind.
   u64 ncap = R.size / 30 + 160, lcap = R.size / 18 + 16, ecap = R.size / 17 + 16;
@@ -3786,6 +3842,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
     const char* const how = getenv("PLU_COLD");
     R.cold = how ? how[0] != '0' : R.size >= LARGE_FILE && R.on_disk();
     R.look_first = how && how[0] > '1';
+    if (how) R.some_there = true;
   }
   if (R.cold) R.open_cold(path);
   if (R.nchunks > 1) R.plan_memory(*R.workers[0]);
@@ -3806,6 +3863,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   g_times.from_disk = R.cold;
   g_times.last_chunk = R.feed.last_at;
   g_times.read = t1;
+  if (R.size >= LARGE_FILE) g_times.when_read = memory_counts();
   g_times.disk = R.feed.waited;
   g_times.room = R.feed.no_room;
   for (const Worker* w : R.workers) g_times.parse += w->parsed_for;

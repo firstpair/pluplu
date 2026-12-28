@@ -1,5 +1,8 @@
+#include <fcntl.h>
 #include "base.h"
+#include "store.h"
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -44,6 +47,76 @@ void* xrealloc(void* p, size_t n) {
   void* q = realloc(p, n ? n : 1);
   if (!q) decline("out of memory");
   return q;
+}
+
+// How many large pages Linux has ready; -1 if it does not say.
+long large_pages_ready() {
+#ifdef __linux__
+  const int fd = open("/proc/buddyinfo", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  char text[8192];
+  const ssize_t n = read(fd, text, sizeof text - 1);
+  close(fd);
+  if (n <= 0) return -1;
+  text[n] = 0;
+  // Node 0, zone   Normal   12   7   0 ...: free blocks of 1, 2, 4, ... pages
+  const int LARGE = 9;
+  long sum = 0;
+  for (const char* p = text; (p = strstr(p, "zone")) != nullptr;) {
+    p += 4;
+    while (*p == ' ') p++;
+    while (*p > ' ') p++;
+    for (int order = 0;; order++) {
+      while (*p == ' ') p++;
+      if (*p < '0' || *p > '9') break;
+      long k = 0;
+      while (*p >= '0' && *p <= '9') k = k * 10 + (*p++ - '0');
+      if (order >= LARGE) sum += k << (order - LARGE);
+    }
+  }
+  return sum;
+#else
+  return -1;
+#endif
+}
+
+// The number after this word at the start of a line.
+static u64 number_after(const char* text, const char* key) {
+  const size_t n = strlen(key);
+  for (const char* p = text; p; p = strchr(p, '\n')) {
+    if (*p == '\n') p++;
+    if (strncmp(p, key, n) != 0) continue;
+    for (p += n; *p == ' ' || *p == ':'; p++) {}
+    return strtoull(p, nullptr, 10);
+  }
+  return 0;
+}
+static bool small_file(const char* path, char* text, size_t room) {
+  const int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  size_t n = 0;
+  for (ssize_t r; n + 1 < room && (r = read(fd, text + n, room - 1 - n)) > 0;) n += (size_t)r;
+  close(fd);
+  text[n] = 0;
+  return n != 0;
+}
+MemoryCounts memory_counts() {
+  MemoryCounts c;
+  struct rusage u;
+  getrusage(RUSAGE_SELF, &u);
+  c.user = (double)u.ru_utime.tv_sec + (double)u.ru_utime.tv_usec * 1e-6;
+  c.system = (double)u.ru_stime.tv_sec + (double)u.ru_stime.tv_usec * 1e-6;
+  static char text[1 << 15];   // for one thread
+  if (!small_file("/proc/vmstat", text, sizeof text)) return c;
+  c.given = number_after(text, "thp_fault_alloc ");
+  c.refused = number_after(text, "thp_fault_fallback ");
+  c.searches = number_after(text, "compact_stall ");
+  c.reclaims = number_after(text, "allocstall_normal ") + number_after(text, "allocstall_movable ");
+  return c;
+}
+u64 memory_free() {
+  char text[4096];
+  return small_file("/proc/meminfo", text, sizeof text) ? number_after(text, "MemFree") << 10 : 0;
 }
 
 // All large arrays are filled from one end and read all over.

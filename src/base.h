@@ -92,6 +92,7 @@ void* xmalloc(size_t n);
 void* xrealloc(void* p, size_t n);
 // Reserve zeroed address space; pages are committed on first touch. Large pages
 // are asked for if there is reason to think that they will be filled.
+long large_pages_ready();
 void* reserve_pages(size_t bytes, bool large = true);
 void want_large_pages(void* p, size_t bytes);
 void release_pages(void* p, size_t bytes);
