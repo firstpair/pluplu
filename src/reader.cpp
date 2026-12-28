@@ -350,6 +350,36 @@ template <u32 TAG> FORCE_INLINE bool same_row(u32 q, const Parts& p) {
   return same_order(p, o);
 }
 
+// A row has room for a link to one that is made of it, in `rep`, if it is no copy
+// itself; and an application for a second one, in `c`. A link says how far away
+// the other row is, and in its lowest bits something about what that is made of.
+// It is the same for a row and its copies. So nearly all rows that are not what
+// is looked for need not be looked at; and they may be anywhere, in no cache.
+const u32 MARK_BITS = 6;
+const u32 MIDDLE = 1u << (31 - MARK_BITS);   // the other row may be before this one, if a copy was made of a later row
+template <class Mask> FORCE_INLINE u32 parts_mark(u32 tag, u32 ca, u32 cb, u32 cc, u32 inner, Mask x, Mask y) {
+#if defined(__BMI2__)
+  // The variables numbered without gaps: all there is to know about their order.
+  const Mask u = x | y;
+  if constexpr (sizeof(Mask) == 4) {
+    ca += _pext_u32(x, u);
+    cb += _pext_u32(y, u);
+  } else {
+    ca += (u32)_pext_u64(x, u);
+    cb += (u32)_pext_u64(y, u);
+  }
+#else
+  ca += (x & y) != 0;
+  cb += x > y;
+#endif
+  return (ca * 0x9E3779B1u + cb * 0x85EBCA77u + cc * 0xC2B2AE3Du + tag * 0x27D4EB2Fu + (inner << 31)) >> (32 - MARK_BITS);
+}
+FORCE_INLINE u32 make_link(u32 hang, u32 id, u32 mark) { return (id - hang + MIDDLE) << MARK_BITS | mark; }
+// Can there be a link from hang to id? They may be too far from each other.
+FORCE_INLINE bool in_reach(u32 hang, u32 id) { return id - hang + MIDDLE - 1 < 2 * MIDDLE - 1; }
+FORCE_INLINE u32 linked_row(u32 hang, u32 link) { return hang - MIDDLE + (link >> MARK_BITS); }
+FORCE_INLINE bool same_mark(u32 x, u32 y) { return !((x ^ y) & ((1u << MARK_BITS) - 1)); }
+
 template <u32 TAG> NOINLINE u32 copy_in_table(u32 id, u32 hang, const Parts& p) {
   u64 h = ((u64)p.ca << 32 | p.cb) * 0x9E3779B97F4A7C15ull;
   // Of the variables only what is the same for every copy, and cheap.
@@ -369,18 +399,16 @@ template <u32 TAG> NOINLINE u32 copy_in_table(u32 id, u32 hang, const Parts& p) 
 // the newest class among those of its parts, which are ready.
 template <u32 TAG> FORCE_INLINE u32 copy_of(u32 id, u32 hang, const Parts& p) {
   if (LIKELY(hang != VARIABLE)) {
-    u32* link = &G.nodes[hang].rep;
-    u32 q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
-    if (!q && __atomic_compare_exchange_n(link, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-    if (q == id + 1) return id;
-    if (same_row<TAG>(q - 1, p)) return complete(q - 1);
-    if (node_tag(get_field(G.nodes[hang].w)) == T_APP) {
-      // An application has room for a second link.
-      link = &G.nodes[hang].c;
-      q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
-      if (!q && __atomic_compare_exchange_n(link, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-      if (q == id + 1) return id;
-      if (same_row<TAG>(q - 1, p)) return complete(q - 1);
+    const u32 mine = make_link(hang, id, parts_mark(TAG, p.ca, p.cb, p.cc, p.inner, p.x, p.y));
+    for (u32* link = &G.nodes[hang].rep;; link = &G.nodes[hang].c) {
+      u32 q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
+      if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(link, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
+      if (q && same_mark(q, mine)) {
+        const u32 r = linked_row(hang, q);
+        if (r == id) return id;
+        if (same_row<TAG>(r, p)) return complete(r);
+      }
+      if (link == &G.nodes[hang].c || node_tag(get_field(G.nodes[hang].w)) != T_APP) break;
     }
   }
   return copy_in_table<TAG>(id, hang, p);
@@ -579,17 +607,23 @@ template <u32 TAG> FORCE_INLINE bool same_in(const Rows nodes, u32 q, u32 ca, u3
 template <u32 TAG> FORCE_INLINE u32 copy_in(const Rows nodes, u32 id, u32 ca, u32 cb, u32 x, u32 y) {
   const u32 hang = newest(ca, cb);
   if (LIKELY(hang != VARIABLE)) {
+    const u32 mine = make_link(hang, id, TAG == T_APP ? parts_mark(TAG, ca, cb, 0, 0, x, y) : parts_mark(TAG, ca, cb, 0, y & 1, x, y >> 1));
     Row& h = nodes[hang];
     u32 q = __atomic_load_n(&h.rep, __ATOMIC_ACQUIRE);
-    if (!q && __atomic_compare_exchange_n(&h.rep, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-    if (q == id + 1) return id;
-    if (same_in<TAG>(nodes, q - 1, ca, cb, x, y)) return complete(q - 1);
+    if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(&h.rep, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
+    if (same_mark(q, mine) && q) {
+      const u32 r = linked_row(hang, q);
+      if (r == id) return id;
+      if (LIKELY(same_in<TAG>(nodes, r, ca, cb, x, y))) return complete(r);
+    }
     if (node_tag(get_field(h.w)) == T_APP) {
-      // An application has room for a second link.
       q = __atomic_load_n(&h.c, __ATOMIC_ACQUIRE);
-      if (!q && __atomic_compare_exchange_n(&h.c, &q, id + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-      if (q == id + 1) return id;
-      if (same_in<TAG>(nodes, q - 1, ca, cb, x, y)) return complete(q - 1);
+      if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(&h.c, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
+      if (same_mark(q, mine) && q) {
+        const u32 r = linked_row(hang, q);
+        if (r == id) return id;
+        if (LIKELY(same_in<TAG>(nodes, r, ca, cb, x, y))) return complete(r);
+      }
     }
   }
   return in_table<TAG>(id, hang, ca, cb, x, y);
