@@ -646,7 +646,7 @@ static bool early_begin(u32 records) {
     }
   }
   g_early_large = large_rows();
-  if (how && how[0] > '1') g_least_steps = 0;   // testing
+  if (how && how[0] > '1') g_least_steps = 0;   // testing: up to the end of the file
   const Task& last = G.tasks[records - 1];
   G.ndecls = last.first + (last.kind == TK_DECL ? 1 : last.ntypes + last.nctors + last.nrecs);
   find_wellknown_names();
@@ -684,7 +684,7 @@ static bool early_long(WorkerState& W, u64 chunks_left) {
     if (i >= MOST_PUT_OFF || !(next = g_put_off[i].load(std::memory_order_acquire))) return false;
   } while (!g_next_put_off.compare_exchange_weak(i, i + 1));
   g_at_long.fetch_add(1);
-  early_check(W, next - 1, steps);
+  early_check(W, next - 1, steps > EARLY_STEPS ? steps : EARLY_STEPS);
   g_at_long.fetch_sub(1);
   W.early_n += G.tasks[next - 1].early;
   W.early_left += !G.tasks[next - 1].early;
