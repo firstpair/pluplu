@@ -3287,6 +3287,12 @@ struct Reader {
   // of one that waits has to wait as well.
   enum : u8 { PARSED = 1, SETTLED = 2 };
   std::atomic<u8>* parsed = nullptr;
+  // Has the chunk that is next by this count got that far? Others may raise the
+  // count at any time, so it is read once.
+  bool is_next(const std::atomic<u64>& count, u8 state) const {
+    const u64 i = count.load();
+    return i < nchunks && parsed[i].load() >= state;
+  }
   std::atomic<u64> nfit{0};           // chunks fitted
   std::atomic<u64> next_settle{0};    // the next chunk whose late rows nobody has taken
   std::atomic_flag fitting = ATOMIC_FLAG_INIT;
@@ -3297,9 +3303,9 @@ struct Reader {
   std::atomic<u32> starts{0};         // how many chunks have claimed their first rows
 
   void fit() {
-    while (nfit.load() < nchunks && parsed[nfit.load()].load()) {
+    while (is_next(nfit, PARSED)) {
       if (fitting.test_and_set(std::memory_order_acquire)) return;   // whoever is at it looks again
-      while (nfit.load() < nchunks && parsed[nfit.load()].load() && !misfit) {
+      while (is_next(nfit, PARSED) && !misfit) {
         Chunk& ck = chunks[nfit.load()];
         ck.row_base = run[2];
         for (int k = 0; k < 3; k++) {
@@ -3529,9 +3535,9 @@ struct Reader {
   // Put what the chunks declare in its place, in order, as soon as all rows
   // before are finished.
   void place() {
-    while (nplaced.load() < nchunks && parsed[nplaced.load()].load() == SETTLED) {
+    while (is_next(nplaced, SETTLED)) {
       if (placing.test_and_set(std::memory_order_acquire)) return;   // whoever is at it looks again
-      while (nplaced.load() < nchunks && parsed[nplaced.load()].load() == SETTLED) {
+      while (is_next(nplaced, SETTLED)) {
         place(chunks[nplaced.load()]);
         nplaced.fetch_add(1);
       }
