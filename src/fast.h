@@ -319,8 +319,10 @@ struct FK {
   u32 tasks_seen = 0;         // the last record that this session has looked at, plus one
   u64 steps = 0;              // work done on this declaration
   u64 step_limit = 0;         // give up beyond this
+  u64 first_try = ~0ull;      // and beyond this, which changes nothing before
+  u64 steps_in_all() const { return step_limit < first_try ? step_limit : first_try; }
   u64 step_stop = 0;          // where the comparison in progress stops, as far as it is a guess
-  u64 step_hard = 0;          // where a reduction is broken off: step_limit unless on a budget
+  u64 step_hard = 0;          // where a reduction is broken off: steps_in_all() unless on a budget
   bool probing = false;
   // Where a reduction goes that has gone on far beyond its budget. A comparison
   // whose budget is used up just answers "not equal", and whoever set the

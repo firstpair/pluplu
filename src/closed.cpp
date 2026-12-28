@@ -582,7 +582,7 @@ struct Machine {
 // 1 if v is `expected`, 0 if this evaluator cannot say so, and -1 if it might
 // with more steps than these. See FK::decide.
 int FK::closed_bool(V v, u32 expected, u64 budget) noexcept {
-  if (tag(v) != V_APP || is_open(v) || probing || step_hard != step_limit || at(v).whnf) return 0;
+  if (tag(v) != V_APP || is_open(v) || probing || step_hard != steps_in_all() || at(v).whnf) return 0;
   // A decision procedure can enumerate a large finite domain. For other
   // Bool computations the ordinary kernel typically shares more work.
   // This name only chooses the strategy. We still reduce its actual body.

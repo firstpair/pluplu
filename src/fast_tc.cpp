@@ -1681,7 +1681,7 @@ bool FK::check_decl(const Decl* d) {
   if (d->task >= tasks_seen) tasks_seen = d->task + 1;
   steps = 0;
   step_stop = ~0ull;
-  step_hard = step_limit;
+  step_hard = steps_in_all();
   probing = false;
   probe.begin(0);
   eq_no.clear();

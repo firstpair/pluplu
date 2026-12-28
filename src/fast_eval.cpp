@@ -6,7 +6,7 @@
 void fast_fail(const char* why) noexcept { leave(g_escape, why); }
 
 void FK::out_of_steps() noexcept {
-  if (steps > step_limit) fast_fail("step budget");
+  if (steps > steps_in_all()) fast_fail("step budget");
   leave(run_out, "budget");
 }
 

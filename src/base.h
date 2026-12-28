@@ -71,6 +71,13 @@ extern thread_local char g_decline_msg[160];
 #define STACK_BY_FRAME 1
 #endif
 #endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define PLU_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define PLU_SANITIZED 1
+#endif
+#endif
 FORCE_INLINE bool stack_below(const char* limit) {
 #ifdef STACK_BY_FRAME
   return (uintptr_t)__builtin_frame_address(0) < (uintptr_t)limit;

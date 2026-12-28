@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <pthread.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -119,18 +121,40 @@ static bool block_in_doubt(RK& K) {
   return doubt;
 }
 
+// A small file is mostly done before another thread has begun. So the first
+// worker starts the others only when it has been busy for a while, or when a
+// record turns out to be long.
+static bool g_alone = false;
+static double g_alone_until = 0;
+static const u32 ALONE_ROWS = 1u << 13;
+static const double ALONE_SECONDS = 0.002;
+static const u64 ALONE_STEPS = 1u << 13;   // in one record
+static void fetch_help();
+
+// The fast kernel's answer to a record that is for it to try.
+static bool fast_accepts(WorkerState& W, u32 t) {
+  const Decl* const d = &G.decls[G.tasks[t].first];
+  if (LIKELY(!g_alone)) return W.F->check_decl(d);
+  W.F->first_try = ALONE_STEPS;
+  const bool done = W.F->check_decl(d), more = W.F->steps > ALONE_STEPS;
+  W.F->first_try = ~0ull;
+  if (done || !more) return done;
+  fetch_help();
+  return W.F->check_decl(d);
+}
+
 static void check_by_kernels(WorkerState& W, u32 t) {
   RK& K = *W.K;
   try {
     bool fast = fast_may_check(W, t);
     if (LIKELY(!g_verbose)) {
-      if (fast && W.F->check_decl(&G.decls[G.tasks[t].first])) return;
+      if (fast && fast_accepts(W, t)) return;
       K.check_task(t, fast_typed(W, t));
       return;
     }
     const Task& T = G.tasks[t];
     u64 t0 = cpu_ns();
-    bool done = fast && W.F->check_decl(&G.decls[T.first]);
+    bool done = fast && fast_accepts(W, t);
     const u32 typed = fast_typed(W, t);
     u64 t1 = cpu_ns();
     if (fast && !done) {
@@ -524,11 +548,18 @@ static void fetch_parts(u32 t, u32 ntasks) {
   }
 }
 
+// Is there anything for others than the first worker?
+static bool work_left() {
+  const u64 r = g_runs[0].left.load();
+  return g_next.load() < g_front || (u32)r < (u32)(r >> 32);
+}
+
 static void worker(void* arg) {
   WorkerState& W = *(WorkerState*)arg;
   auto run = [&](u32 t) {
     W.records++;
     W.record_sum += t;
+    if (UNLIKELY(g_alone) && now_seconds() > g_alone_until) fetch_help();
     if (G.tasks[t].early && !g_both) return;
     if (UNLIKELY(!W.K)) new_kernels(W);
     if (g_both) run_both(W, t);
@@ -628,24 +659,56 @@ static bool start_thread(const pthread_attr_t* attr, void (*run)(void*), void* a
   pthread_mutex_unlock(&g_mutex);
   return false;
 }
-// Wait until all are done, but at most this long. Are they?
-static bool all_done(u64 at_most_ns = ~0ull) {
-  struct timespec to;
-  if (at_most_ns != ~0ull) {
-    clock_gettime(CLOCK_REALTIME, &to);
-    const u64 ns = (u64)to.tv_nsec + at_most_ns;
-    to.tv_sec += (time_t)(ns / 1000000000u);
-    to.tv_nsec = (long)(ns % 1000000000u);
-  }
+static void all_done() {
   pthread_mutex_lock(&g_mutex);
-  int late = 0;
-  while (g_running && !late) {
-    if (at_most_ns == ~0ull) pthread_cond_wait(&g_change, &g_mutex);
-    else late = pthread_cond_timedwait(&g_change, &g_mutex, &to);
-  }
-  const bool done = !g_running;
+  while (g_running) pthread_cond_wait(&g_change, &g_mutex);
   pthread_mutex_unlock(&g_mutex);
-  return done;
+}
+
+// The other workers.
+struct Others { const pthread_attr_t* attr; WorkerState* ws; int threads; };
+static Others g_others;
+static void start_others() {
+  for (int i = 1; i < g_others.threads; i++)
+    if (!start_thread(g_others.attr, worker, &g_others.ws[i])) break;
+}
+static void fetch_help() {
+  g_alone = false;
+  if (work_left()) start_others();
+}
+
+// May this thread go as deep as a worker? It is the main thread, whose stack
+// Linux lets grow up to a limit that the program may raise, as long as there is
+// nothing below. Another thread would do too, and does elsewhere. But then
+// threads have to be woken four times before the program ends, and on a machine
+// that is shared with others this takes longer than to check a small file.
+static bool deepen_stack() {
+#if defined(__linux__) && !defined(PLU_SANITIZED)
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000   // since Linux 4.17
+#endif
+  // What it may take anyway, which is free or in use already; and more for what
+  // is on it now and for the gap that Linux leaves.
+  const size_t USUAL = (size_t)8 << 20, MORE = (size_t)4 << 20, depth = g_stack_bytes + MORE;
+  struct rlimit lim;
+  if (getrlimit(RLIMIT_STACK, &lim) != 0 || lim.rlim_cur < USUAL || depth < 2 * USUAL) return false;
+  if (lim.rlim_max != RLIM_INFINITY && lim.rlim_max < depth) return false;
+  const uintptr_t here = (uintptr_t)__builtin_frame_address(0), page = 65536;
+  if (here < 2 * depth) return false;
+  char* const low = (char*)((here - depth) & ~(page - 1));
+  const size_t room = (depth - USUAL) & ~(page - 1);
+  void* const p = mmap(low, room, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  if (p == MAP_FAILED) return false;
+  munmap(p, room);
+  if (p != low) return false;
+  if (lim.rlim_cur != RLIM_INFINITY && lim.rlim_cur < depth) {
+    lim.rlim_cur = depth;
+    if (setrlimit(RLIMIT_STACK, &lim) != 0) return false;
+  }
+  return true;
+#else
+  return false;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -886,19 +949,24 @@ int check_export(const CheckOptions& opt) {
     for (int i = 0; i < threads; i++) ws[i].index = (u32)i;
   }
   First F{threads, ws};
-  if (!start_thread(&attr, first_thread, &F)) decline("cannot start a thread");
-  pthread_mutex_lock(&g_mutex);
-  while (g_running && !F.ready) pthread_cond_wait(&g_change, &g_mutex);
-  pthread_mutex_unlock(&g_mutex);
+  g_others = Others{&attr, ws, threads};
+  const bool small = G.nnodes < ALONE_ROWS && !g_both && !getenv("PLU_PARTS");   // testing: all begin at once
+  g_alone = small && threads > 1;
+  g_alone_until = now_seconds() + ALONE_SECONDS;
+  if (small && deepen_stack()) {
+    set_stack_limit(g_stack_bytes);
+    first_thread(&F);
+  } else {
+    if (!start_thread(&attr, first_thread, &F)) decline("cannot start a thread");
+    pthread_mutex_lock(&g_mutex);
+    while (g_running && !F.ready) pthread_cond_wait(&g_change, &g_mutex);
+    pthread_mutex_unlock(&g_mutex);
+  }
   if (F.wrong) {
     if (g_verbose) fprintf(stderr, "rejected: %s\n", F.wrong);
     return EXIT_REJECT;
   }
-  // With a small file the first one may be done before another has begun.
-  const u64 WAIT_NS = 300000;
-  if (G.nnodes >= SMALL_FILE || !all_done(WAIT_NS))
-    for (int i = 1; i < threads; i++)
-      if (!start_thread(&attr, worker, &ws[i])) break;
+  if (!small) start_others();
   all_done();
 
   // Nothing is accepted unless every record has had its turn, and only one.
