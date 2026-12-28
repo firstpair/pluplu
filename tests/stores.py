@@ -24,6 +24,8 @@ SETTINGS = [dict(PLU_VALUES=v) for v in ("1", "1,1,1", "2048,2048,2048", "8192,8
 SETTINGS += [dict(PLU_VALUE_CAP="20000"), dict(PLU_VALUE_CAP="250000"),
              dict(PLU_VALUE_CAP="20000", PLU_VALUES="8192,8192,8192"),
              dict(PLU_VALUE_CAP="100000", PLU_VALUES="2048,2048,2048")]
+# Keep even the larger examples at the smallest initial cache size.
+SETTINGS.append(dict(PLU_EVC="6"))
 
 
 def main():
