@@ -14,8 +14,8 @@ any declaration.
   tests/order.py BINARY [LEANCHECKER]
 
 Each file is checked with one and eight threads, by both kernels and by the
-reference kernel alone, and with the search for circles forced. With
-LEANCHECKER (of Lean 4.38) the expected verdicts are compared with Lean's.
+reference kernel alone, with the search for circles forced, and read as from a
+disk. With LEANCHECKER (of Lean 4.38) the expected verdicts are compared with Lean's.
 """
 import itertools
 import json
@@ -72,7 +72,17 @@ def cases():
     header = dump(META) + "\n"
     yield "header only", header, 0
     yield "header without a newline", header[:-1], 0
-    yield "header and a name", header + dump({"in": 1, "str": {"pre": 0, "str": "A"}}) + "\n", 0
+    name = [dump({"in": i, "str": {"pre": 0, "str": s}}) + "\n" for i, s in enumerate("AB", 1)]
+    yield "header and a name", header + name[0], 0
+    # An empty file has nothing wrong in it, but an empty line is no record.
+    yield "empty file", "", 0
+    yield "one empty line", "\n", 1
+    yield "empty lines", "\n\n\n", 1
+    yield "a line with a blank", " \n", 1
+    yield "empty line before the header", "\n" + header, 1
+    yield "empty line after the header", header + "\n", 1
+    yield "empty line between names", header + name[0] + "\n" + name[1], 1
+    yield "two headers", header * 2, 1
     # The alias checks against the declared type before its definition
     # turns out to be wrong. Unfolding it later need not terminate.
     f = Export()
@@ -89,7 +99,8 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     binary, oracle = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None
-    settings = [("", {}), ("reference kernel", {"PLU_FAST": "0"}), ("search", {"PLU_SEARCH": "1"})]
+    settings = [("", {}), ("reference kernel", {"PLU_FAST": "0"}), ("search", {"PLU_SEARCH": "1"}),
+                ("from a disk", {"PLU_COLD": "1", "PLU_CHUNK": "300"})]
     wrong = n = 0
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "case.ndjson")
