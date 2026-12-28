@@ -100,6 +100,25 @@ static u32 fast_typed(WorkerState& W, u32 t) {
   return W.F && g_ordered && G.tasks[t].kind == TK_INDUCT ? W.F->check_block(t) : 0;
 }
 
+enum : u8 { R_NONE = 0, R_ACCEPT, R_GAVE_UP, R_REJECT, R_DECLINE, R_SKIP };
+static u8 ref_answer(RK& K, u32 t, const char** msg, u32 typed = 0);
+
+// The kernels go by what a record says of an inductive type. In format 3.1 it
+// may say something wrong, and Lean 4.37 would not notice (see `stray` in
+// ref_decl.cpp). Nothing is rejected in a file with such a block, for that may
+// be where the fault comes from.
+static bool block_in_doubt(RK& K) {
+  if (G.format >= 32) return false;
+  static std::atomic<int> known{0};   // 1 no, 2 yes
+  if (const int x = known.load()) return x == 2;
+  const char* msg;
+  bool doubt = false;
+  for (u32 t = 0; t < G.ntasks && !doubt; t++)
+    doubt = G.tasks[t].kind == TK_INDUCT && ref_answer(K, t, &msg) == R_DECLINE;
+  known.store(doubt ? 2 : 1);
+  return doubt;
+}
+
 static void check_by_kernels(WorkerState& W, u32 t) {
   RK& K = *W.K;
   try {
@@ -142,7 +161,12 @@ static void check_by_kernels(WorkerState& W, u32 t) {
       W.slowest_task = t;
     }
   } catch (KernelError& e) {
-    reject_now(K.failed_decl, e.msg);
+    const Decl* const d = K.failed_decl;
+    if (block_in_doubt(K)) {
+      K.failed_decl = d;
+      decline("%s, going by an inductive type's record that is wrong", e.msg);
+    }
+    reject_now(d, e.msg);
   }
 }
 
@@ -167,14 +191,13 @@ static void run_task(WorkerState& W, u32 t) {
 // kernels make of declarations that are wrong proves nothing.
 
 static bool g_both = false;
-enum : u8 { R_NONE = 0, R_ACCEPT, R_GAVE_UP, R_REJECT, R_DECLINE, R_SKIP };
 struct BothRow {
   std::atomic<u8> fast{R_NONE}, ref{R_NONE};
   const char* msg = nullptr;
 };
 static BothRow* g_rows = nullptr;
 
-static u8 ref_answer(RK& K, u32 t, const char** msg, u32 typed = 0) {
+static u8 ref_answer(RK& K, u32 t, const char** msg, u32 typed) {
   K.failed_decl = nullptr;
   u8 r = R_DECLINE;
   const bool left = attempt(g_escape, [&] {
@@ -272,6 +295,7 @@ static void* fresh_thread(void* p) {
 
 static int report_both(const pthread_attr_t* attr) {
   u64 fast = 0, agreed = 0, gave_up = 0, rejected = 0, skipped = 0, undecided = 0, disagree = 0, tainted = 0;
+  bool doubt = false;   // as in block_in_doubt
   for (u32 t = 0; t < G.ntasks; t++) {
     const BothRow& R = g_rows[t];
     u8 f = R.fast.load(), r = R.ref.load();
@@ -281,6 +305,7 @@ static int report_both(const pthread_attr_t* attr) {
     rejected += r == R_REJECT;
     skipped += r == R_SKIP;
     undecided += r == R_DECLINE;
+    doubt |= r == R_DECLINE && G.format < 32 && G.tasks[t].kind == TK_INDUCT;
     if (r != R_REJECT || (!g_verbose && f != R_ACCEPT)) continue;
     char* n = name_to_string(G.decls[G.tasks[t].first].name);
     if (f == R_ACCEPT && r == R_REJECT) {
@@ -311,7 +336,7 @@ static int report_both(const pthread_attr_t* attr) {
           (unsigned long long)rejected, (unsigned long long)skipped, (unsigned long long)undecided,
           (unsigned long long)disagree, (unsigned long long)tainted);
   if (disagree) return EXIT_DISAGREE;
-  if (rejected) return EXIT_REJECT;
+  if (rejected && !doubt) return EXIT_REJECT;
   if (undecided) return EXIT_DECLINE;
   return EXIT_ACCEPT;
 }
@@ -728,10 +753,14 @@ struct First {
   WorkerState* ws;
   bool ready = false;      // for the others
   bool searched = false;   // for a circle
-  bool circle = false;
+  const char* wrong = nullptr;   // with the file as a whole
 };
 static void first_thread(void* p) {
   First& F = *(First*)p;
+  if (g_only_task == NONE && !quot_comes_out()) {
+    F.wrong = "a quotient constant would not come out of Lean's kernel as the file states it";
+    return;
+  }
   supply_recursors(g_quot_init, g_verbose);
   CHECK(!G.decl_cap || G.ndecls <= G.decl_cap);   // see const_info
   // What this export's prelude lets the kernel compute natively.
@@ -746,8 +775,7 @@ static void first_thread(void* p) {
   if (!ordered || getenv("PLU_SEARCH")) {
     F.searched = true;
     if (g_only_task == NONE && has_cycle()) {
-      if (g_verbose) fprintf(stderr, "rejected: declarations refer to each other in a circle\n");
-      F.circle = true;
+      F.wrong = "declarations refer to each other in a circle";
       return;
     }
   }
@@ -824,7 +852,10 @@ int check_export(const CheckOptions& opt) {
   pthread_mutex_lock(&g_mutex);
   while (g_running && !F.ready) pthread_cond_wait(&g_change, &g_mutex);
   pthread_mutex_unlock(&g_mutex);
-  if (F.circle) return EXIT_REJECT;
+  if (F.wrong) {
+    if (g_verbose) fprintf(stderr, "rejected: %s\n", F.wrong);
+    return EXIT_REJECT;
+  }
   // With a small file the first one may be done before another has begun.
   const u64 WAIT_NS = 300000;
   if (G.nnodes >= (1u << 16) || !all_done(WAIT_NS))

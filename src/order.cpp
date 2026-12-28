@@ -275,7 +275,48 @@ struct DepGraph {
 
 }  // namespace
 
+// Do all types of a block list the same types? If not, "the node of a block"
+// means nothing. Every type is looked at, so one step from each will do.
+static bool blocks_agree() {
+  for (u32 i = 0; i < G.ndecls; i++) {
+    const Decl* d = &G.decls[i];
+    if (d->kind != DK_INDUCT || d->safety != SAFE) continue;
+    for (u32 j = 0; j < d->ext[0]; j++) {
+      const Decl* m = stored_decl(d->ext[1 + j]);
+      if (!m || m->kind != DK_INDUCT) continue;
+      if (m->ext[0] != d->ext[0] || memcmp(m->ext, d->ext, (size_t)(1 + d->ext[0]) * 4) != 0) return false;
+    }
+  }
+  return true;
+}
+
+bool quot_comes_out() {
+  if (G.format >= 32) return true;
+  const auto said = [](u32 name) -> const Decl* {
+    const u32 di = name < G.nnames ? G.decl_of_name[name] : NONE;
+    return di == NONE ? nullptr : &G.decls[di];
+  };
+  const Decl* const all[4] = {said(WK.Quot), said(WK.Quot_mk), said(WK.Quot_lift), said(WK.Quot_ind)};
+  if (all[0] && all[0]->safety != SAFE) return false;
+  bool bare = false;
+  for (u32 i = 1; i < 4; i++) {
+    if (!all[i]) continue;
+    if (all[i]->kind != DK_QUOT) return false;
+    bare |= !all[0] || all[0]->kind != DK_QUOT;
+  }
+  if (!bare) return true;
+  // A quotient constant of any other name makes the four as well. That
+  // file is not accepted anyway: see RK::check_quot.
+  for (u32 i = 0; i < G.ndecls; i++) {
+    const Decl* d = &G.decls[i];
+    if (d->kind == DK_QUOT && d != all[1] && d != all[2] && d != all[3]) return true;
+  }
+  return false;
+}
+
 bool has_cycle() {
+  if (G.format < 32 && !blocks_agree())
+    decline("the types of a block do not list the same types; Lean 4.37 might not mind");
   DepGraph g;
   return g.cyclic();
 }

@@ -34,8 +34,19 @@ u32 rep_of(const Decl* d);
 // needs has_cycle().
 bool file_order_is_replayable(int threads);
 
-// The search itself, over every safe declaration of the file.
+// The search itself, over every safe declaration of the file. Declines a file of
+// format 3.1 in which the types of a block disagree about what is in it.
 bool has_cycle();
+
+// Lean 4.37 leaves the constants `Quot.mk`, `Quot.lift` and `Quot.ind` out of
+// what it replays, for its kernel makes them together with `Quot`. Then it looks
+// whether all four that the file states came out as it states them. So
+// the three may only be stated as quotient constants, and beside `Quot` as one;
+// and `Quot` may not be unsafe or partial, for then it is not replayed. True if
+// this is so, or if the file is of format 3.2. (Whether the constants
+// themselves are right is for RK::check_quot, and for RK::check_block should
+// `Quot` be an inductive type.)
+bool quot_comes_out();
 
 // Everything the declarations of this record mention, by representative.
 void record_deps(u32 task, Vec<u32>& reps);

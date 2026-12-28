@@ -70,12 +70,24 @@ static void check_eq_type(RK& K) {
   }
 }
 
+// Something about a record that Lean 4.38 rejects. Lean 4.37 made a block from
+// the record it came to first, which depends on the names' hashes; it took the
+// constants that this one lists whatever they were, unsafe ones as well, and
+// did not compare the types it made with their records. The two kernels here
+// go by the records, so that such a file of format 3.1 is not for them.
+[[noreturn]] static void stray(const RK& K, const char* why) {
+  if (K.format < 32) decline("%s; Lean 4.37 might not mind", why);
+  kfail(why);
+}
+// Does the file state a constant of this name, be it unsafe?
+static bool mentioned(u32 name) { return name < G.nnames && G.decl_of_name[name] != NONE; }
+
 void RK::check_quot(const Decl* d) {
   u32 qnames[4] = {WK.Quot, WK.Quot_mk, WK.Quot_lift, WK.Quot_ind};
   u32 which = 4;
   for (u32 i = 0; i < 4; i++)
     if (qnames[i] == d->name) which = i;
-  if (which == 4) kfail("not a quotient constant");
+  if (which == 4) stray(*this, "not a quotient constant");
   // `Eq` first, then the four constants at once: none may be declared otherwise.
   check_eq_type(*this);
   for (u32 i = 0; i < 4; i++) {
@@ -159,22 +171,30 @@ void RK::check_induct_record(u32 task, const Decl* T) {
   bool listed = false;
   for (u32 i = 0; i < nall; i++)
     if (all[1 + i] == T->name) listed = true;
-  if (!listed) kfail("inductive type is not listed in its own `all` field");
+  if (!listed && nall) stray(*this, "inductive type is not listed in its own `all` field");
+  if (!listed) kfail("inductive type with an empty `all` field");
   for (u32 i = 0; i < nall; i++) {
     const Decl* X = stored(all[1 + i]);
-    if (!X || X->kind != DK_INDUCT) kfail("a member of the `all` field is not a stored inductive type");
+    if (!X || X->kind != DK_INDUCT) {
+      const char* why = "a member of the `all` field is not a stored inductive type";
+      if (mentioned(all[1 + i])) stray(*this, why);
+      kfail(why);
+    }
     // The kernel gives every type of the block the same `all`, universe
     // parameters and number of parameters: the stored ones have to agree.
     if (X->ext[0] != nall || !same_list(X->ext + 1, all + 1, nall))
-      kfail("invalid inductive type: `all` fields of a block differ");
+      stray(*this, "invalid inductive type: `all` fields of a block differ");
     if (X->nlp != T->nlp || !same_list(X->lps, T->lps, T->nlp))
-      kfail("invalid inductive type: universe parameters of a block differ");
-    if (X->n1 != T->n1) kfail("invalid inductive type: numbers of parameters of a block differ");
+      stray(*this, "invalid inductive type: universe parameters of a block differ");
+    if (X->n1 != T->n1) stray(*this, "invalid inductive type: numbers of parameters of a block differ");
   }
   const u32* ctors = all + 1 + nall;
   for (u32 j = 0; j < ctors[0]; j++) {
     const Decl* C = stored(ctors[1 + j]);
-    if (!C || C->kind != DK_CTOR) kfail("a listed constructor is not a stored constructor");
+    if (C && C->kind == DK_CTOR) continue;
+    const char* why = "a listed constructor is not a stored constructor";
+    if (!C && mentioned(ctors[1 + j])) stray(*this, why);
+    kfail(why);
   }
   if (all[1] != T->name) return;   // the block's first type runs the kernel
   // The second try is not within the handler, for it may be left for good.
@@ -270,10 +290,13 @@ void RK::check_block(u32 task, const Decl* T, bool names_apart) {
     const Decl* M = stored(all[1 + i]);
     const Decl* gen = env->find(M->name);
     if (!gen || gen->kind != DK_INDUCT) kfail("invalid inductive type");
-    if (gen->n2 != M->n2) kfail("invalid inductive type: number of indices");
-    if (gen->n3 != M->n3) kfail("invalid inductive type: number of nested occurrences");
-    if ((gen->flags ^ M->flags) & IF_REC) kfail("invalid inductive type: isRec");
-    if (format < 32 && ((gen->flags ^ M->flags) & IF_REFLEXIVE)) kfail("invalid inductive type: isReflexive");
+    const char* why = nullptr;
+    if (gen->n2 != M->n2) why = "invalid inductive type: number of indices";
+    else if (gen->n3 != M->n3) why = "invalid inductive type: number of nested occurrences";
+    else if ((gen->flags ^ M->flags) & IF_REC) why = "invalid inductive type: isRec";
+    else if (format < 32 && ((gen->flags ^ M->flags) & IF_REFLEXIVE)) why = "invalid inductive type: isReflexive";
+    if (why && M->name == WK.Quot) kfail(why);   // the one that Lean 4.37 compares: see quot_comes_out
+    if (why) stray(*this, why);
     const u32* ctors = M->ext + 1 + M->ext[0];
     for (u32 j = 0; j < ctors[0]; j++) {
       const Decl* C = stored(ctors[1 + j]);
@@ -332,7 +355,7 @@ void RK::check_rec_record(const Decl* R) {
 }
 
 void RK::check_missing_recursor(u32 name) {
-  if (name < G.nnames && G.decl_of_name[name] == NONE)
+  if (!stored(name))   // a record that says unsafe or partial counts for nothing
     if (const Decl* I = type_of_recursor(name))
       if (!(cur_is_block && rep_of(I) == cur_block)) decline("a recursor is used that the file does not state");
 }
@@ -341,7 +364,7 @@ void RK::unknown_constant(u32 name) {
   // Lean makes the recursors of a block even if the file does not state them,
   // and all four quotient constants if it states one. Later declarations may
   // use them.
-  if (name < G.nnames && G.decl_of_name[name] == NONE) {
+  if (!stored(name)) {
     check_missing_recursor(name);
     if (quot_init && (name == WK.Quot || name == WK.Quot_mk || name == WK.Quot_lift || name == WK.Quot_ind))
       decline("a quotient constant is used that the file does not state");

@@ -1,0 +1,411 @@
+A A  quotient: nothing stated
+A A  quotient: all four
+R R  quotient: without Eq
+R R  quotient: Eq is unsafe
+A A  quotient: only Quot
+R A  quotient: all but Quot
+A A  quotient: Quot after the others
+A A  quotient: Quot with another kind
+R R  quotient: Quot with another kind lift
+R R  quotient: Quot with another levels
+R R  quotient: Quot with another type
+A A  quotient: Quot is a safe def
+R R  quotient: Quot is a safe def, the others are stated
+R A  quotient: Quot is a unsafe def
+R A  quotient: Quot is a unsafe def, the others are stated
+R A  quotient: Quot is a partial def
+R A  quotient: Quot is a partial def, the others are stated
+A A  quotient: Quot is a safe axiom
+R R  quotient: Quot is a safe axiom, the others are stated
+R A  quotient: Quot is a unsafe axiom
+R A  quotient: Quot is a unsafe axiom, the others are stated
+A A  quotient: Quot is a safe opaque
+R R  quotient: Quot is a safe opaque, the others are stated
+R A  quotient: Quot is a unsafe opaque
+R A  quotient: Quot is a unsafe opaque, the others are stated
+A A  quotient: Quot is a safe thm
+R R  quotient: Quot is a safe thm, the others are stated
+A A  quotient: Quot is a type
+A A  quotient: Quot is a constructor
+R A  quotient: Quot is an unsafe type
+R R  quotient: Quot is an unsafe constructor
+R A  quotient: only Quot.mk
+A A  quotient: all but Quot.mk
+A A  quotient: Quot.mk after the others
+R R  quotient: Quot.mk with another kind
+R R  quotient: Quot.mk with another kind lift
+R R  quotient: Quot.mk with another levels
+R R  quotient: Quot.mk with another type
+R A  quotient: Quot.mk is a safe def
+R R  quotient: Quot.mk is a safe def, the others are stated
+R A  quotient: Quot.mk is a unsafe def
+R A  quotient: Quot.mk is a unsafe def, the others are stated
+R A  quotient: Quot.mk is a partial def
+R A  quotient: Quot.mk is a partial def, the others are stated
+R A  quotient: Quot.mk is a safe axiom
+R R  quotient: Quot.mk is a safe axiom, the others are stated
+R A  quotient: Quot.mk is a unsafe axiom
+R A  quotient: Quot.mk is a unsafe axiom, the others are stated
+R A  quotient: Quot.mk is a safe opaque
+R R  quotient: Quot.mk is a safe opaque, the others are stated
+R A  quotient: Quot.mk is a unsafe opaque
+R A  quotient: Quot.mk is a unsafe opaque, the others are stated
+R A  quotient: Quot.mk is a safe thm
+R R  quotient: Quot.mk is a safe thm, the others are stated
+R A  quotient: Quot.mk is a type
+R A  quotient: Quot.mk is a constructor
+R A  quotient: Quot.mk is an unsafe type
+R R  quotient: Quot.mk is an unsafe constructor
+R A  quotient: only Quot.lift
+A A  quotient: all but Quot.lift
+A A  quotient: Quot.lift after the others
+R R  quotient: Quot.lift with another kind
+A A  quotient: Quot.lift with another kind lift
+R R  quotient: Quot.lift with another levels
+R R  quotient: Quot.lift with another type
+R A  quotient: Quot.lift is a safe def
+R R  quotient: Quot.lift is a safe def, the others are stated
+R A  quotient: Quot.lift is a unsafe def
+R A  quotient: Quot.lift is a unsafe def, the others are stated
+R A  quotient: Quot.lift is a partial def
+R A  quotient: Quot.lift is a partial def, the others are stated
+R A  quotient: Quot.lift is a safe axiom
+R R  quotient: Quot.lift is a safe axiom, the others are stated
+R A  quotient: Quot.lift is a unsafe axiom
+R A  quotient: Quot.lift is a unsafe axiom, the others are stated
+R A  quotient: Quot.lift is a safe opaque
+R R  quotient: Quot.lift is a safe opaque, the others are stated
+R A  quotient: Quot.lift is a unsafe opaque
+R A  quotient: Quot.lift is a unsafe opaque, the others are stated
+R A  quotient: Quot.lift is a safe thm
+R R  quotient: Quot.lift is a safe thm, the others are stated
+R A  quotient: Quot.lift is a type
+R A  quotient: Quot.lift is a constructor
+R A  quotient: Quot.lift is an unsafe type
+R R  quotient: Quot.lift is an unsafe constructor
+R A  quotient: only Quot.ind
+A A  quotient: all but Quot.ind
+A A  quotient: Quot.ind after the others
+R R  quotient: Quot.ind with another kind
+R R  quotient: Quot.ind with another kind lift
+R R  quotient: Quot.ind with another levels
+R R  quotient: Quot.ind with another type
+R A  quotient: Quot.ind is a safe def
+R R  quotient: Quot.ind is a safe def, the others are stated
+R A  quotient: Quot.ind is a unsafe def
+R A  quotient: Quot.ind is a unsafe def, the others are stated
+R A  quotient: Quot.ind is a partial def
+R A  quotient: Quot.ind is a partial def, the others are stated
+R A  quotient: Quot.ind is a safe axiom
+R R  quotient: Quot.ind is a safe axiom, the others are stated
+R A  quotient: Quot.ind is a unsafe axiom
+R A  quotient: Quot.ind is a unsafe axiom, the others are stated
+R A  quotient: Quot.ind is a safe opaque
+R R  quotient: Quot.ind is a safe opaque, the others are stated
+R A  quotient: Quot.ind is a unsafe opaque
+R A  quotient: Quot.ind is a unsafe opaque, the others are stated
+R A  quotient: Quot.ind is a safe thm
+R R  quotient: Quot.ind is a safe thm, the others are stated
+R A  quotient: Quot.ind is a type
+R A  quotient: Quot.ind is a constructor
+R A  quotient: Quot.ind is an unsafe type
+R R  quotient: Quot.ind is an unsafe constructor
+R A  quotient: a type Quot with a constructor Quot.mk
+A A  quotient: a type Quot with a constructor Quot.other
+A A  quotient: a type Quot in a block
+R R  quotient: a type Quot with a wrong numIndices
+R R  quotient: a type Quot with a wrong numNested
+R R  quotient: a type Quot with a wrong isRec
+a R  quotient: another name alone
+r R  quotient: another name without Eq
+a R  quotient: another name and all four
+a R  quotient: another name and Quot.mk
+R a  quotient: Quot.mk is an unsafe def, and used
+A A  block: a type: as it is
+A A  block: a type: as it is, used
+a R  block: a type: numIndices
+a R  block: a type: numIndices, used
+a R  block: a type: numNested
+a R  block: a type: numNested, used
+a R  block: a type: isRec
+a R  block: a type: isRec, used
+R R  block: a type: unsafe
+R R  block: a type: unsafe, used
+R R  block: a type: numParams
+R R  block: a type: numParams, used
+R R  block: a type: no `all`
+R R  block: a type: no `all`, used
+R R  block: a type: itself twice
+R R  block: a type: itself twice, used
+r R  block: a type: an axiom for itself
+r R  block: a type: an axiom for itself, used
+a R  block: a type: an axiom as well
+a R  block: a type: an axiom as well, used
+R R  block: a type: a type that is not there
+R R  block: a type: a type that is not there, used
+r R  block: a type: a constructor less
+r R  block: a type: a constructor less, used
+R R  block: a type: constructors turned round
+R R  block: a type: constructors turned round, used
+R R  block: a type: a constructor twice
+R R  block: a type: a constructor twice, used
+R R  block: a type: a constructor that is not there
+R R  block: a type: a constructor that is not there, used
+R R  block: a type: a level parameter
+R R  block: a type: a level parameter, used
+a -  block: a type: isReflexive
+a -  block: a type: isReflexive, used
+- R  block: a type: isK
+- R  block: a type: isK, used
+- R  block: a type: hasEta
+- R  block: a type: hasEta, used
+- R  block: a type: hasProjections
+- R  block: a type: hasProjections, used
+- A  block: a type: hasLargeElim
+- A  block: a type: hasLargeElim, used
+- R  block: a type: isImpredicative
+- R  block: a type: isImpredicative, used
+a R  block: constructor 0: unsafe
+a R  block: constructor 0: unsafe, used
+R R  block: constructor 0: cidx
+R R  block: constructor 0: cidx, used
+R R  block: constructor 0: numParams
+R R  block: constructor 0: numParams, used
+R R  block: constructor 0: numFields
+R R  block: constructor 0: numFields, used
+R R  block: constructor 0: of an axiom
+R R  block: constructor 0: of an axiom, used
+R R  block: constructor 0: of nothing
+R R  block: constructor 0: of nothing, used
+R R  block: constructor 0: a level parameter
+R R  block: constructor 0: a level parameter, used
+R R  block: constructor 0: another type
+R R  block: constructor 0: another type, used
+a R  block: constructor 0: unsafe, and cidx
+a R  block: constructor 0: unsafe, and numParams
+a R  block: constructor 0: unsafe, and numFields
+a R  block: constructor 0: unsafe, and induct
+R R  block: constructor 0: missing
+R R  block: constructor 0: an axiom
+a R  block: constructor 0: an unsafe axiom
+a R  block: constructor 1: unsafe
+a R  block: constructor 1: unsafe, used
+R R  block: constructor 1: cidx
+R R  block: constructor 1: cidx, used
+R R  block: constructor 1: numParams
+R R  block: constructor 1: numParams, used
+R R  block: constructor 1: numFields
+R R  block: constructor 1: numFields, used
+R R  block: constructor 1: of an axiom
+R R  block: constructor 1: of an axiom, used
+R R  block: constructor 1: of nothing
+R R  block: constructor 1: of nothing, used
+R R  block: constructor 1: a level parameter
+R R  block: constructor 1: a level parameter, used
+R R  block: constructor 1: another type
+R R  block: constructor 1: another type, used
+a R  block: constructor 1: unsafe, and cidx
+a R  block: constructor 1: unsafe, and numParams
+a R  block: constructor 1: unsafe, and numFields
+a R  block: constructor 1: unsafe, and induct
+R R  block: constructor 1: missing
+R R  block: constructor 1: an axiom
+a R  block: constructor 1: an unsafe axiom
+r R  block: type 0 of two: a level parameter
+r R  block: type 0 of two: a level parameter, used
+r R  block: type 0 of two: numParams
+r R  block: type 0 of two: numParams, used
+r R  block: type 0 of two: only the first in `all`
+r R  block: type 0 of two: only the first in `all`, used
+r R  block: type 0 of two: only the second in `all`
+r R  block: type 0 of two: only the second in `all`, used
+a R  block: type 0 of two: `all` turned round
+a R  block: type 0 of two: `all` turned round, used
+a R  block: type 0 of two: unsafe
+a R  block: type 0 of two: unsafe, used
+a R  block: type 0 of two: isRec
+a R  block: type 0 of two: isRec, used
+a R  block: type 0 of two: numNested
+a R  block: type 0 of two: numNested, used
+a R  block: type 1 of two: a level parameter
+a R  block: type 1 of two: a level parameter, used
+a R  block: type 1 of two: numParams
+a R  block: type 1 of two: numParams, used
+a R  block: type 1 of two: only the first in `all`
+a R  block: type 1 of two: only the first in `all`, used
+a R  block: type 1 of two: only the second in `all`
+a R  block: type 1 of two: only the second in `all`, used
+a R  block: type 1 of two: `all` turned round
+a R  block: type 1 of two: `all` turned round, used
+a R  block: type 1 of two: unsafe
+a R  block: type 1 of two: unsafe, used
+a R  block: type 1 of two: isRec
+a R  block: type 1 of two: isRec, used
+a R  block: type 1 of two: numNested
+a R  block: type 1 of two: numNested, used
+R R  block: a recursor: as it is
+R R  block: a recursor: as it is, used
+A A  block: a recursor: unsafe
+a a  block: a recursor: unsafe, used
+R R  block: a recursor: k
+R R  block: a recursor: k, used
+R R  block: a recursor: numMinors
+R R  block: a recursor: numMinors, used
+R R  block: a recursor: numMotives
+R R  block: a recursor: numMotives, used
+R R  block: a recursor: numParams
+R R  block: a recursor: numParams, used
+R R  block: a recursor: numIndices
+R R  block: a recursor: numIndices, used
+R R  block: a recursor: no `all`
+R R  block: a recursor: no `all`, used
+R R  block: a recursor: no level parameter
+R R  block: a recursor: no level parameter, used
+R R  block: a recursor: another level parameter
+R R  block: a recursor: another level parameter, used
+R R  block: a recursor: another type
+R R  block: a recursor: another type, used
+R R  block: a recursor: no rules
+R R  block: a recursor: no rules, used
+R R  block: a recursor: another name
+R R  block: a recursor: another name, used
+R R  block: a recursor: the name of no type
+R R  block: a recursor: the name of no type, used
+A A  block: an unsafe recursor: k
+a a  block: an unsafe recursor: k, used
+A A  block: an unsafe recursor: numMinors
+a a  block: an unsafe recursor: numMinors, used
+A A  block: an unsafe recursor: numMotives
+a a  block: an unsafe recursor: numMotives, used
+A A  block: an unsafe recursor: numParams
+a a  block: an unsafe recursor: numParams, used
+A A  block: an unsafe recursor: numIndices
+a a  block: an unsafe recursor: numIndices, used
+A A  block: an unsafe recursor: no `all`
+a a  block: an unsafe recursor: no `all`, used
+A A  block: an unsafe recursor: no level parameter
+a a  block: an unsafe recursor: no level parameter, used
+A A  block: an unsafe recursor: another level parameter
+a a  block: an unsafe recursor: another level parameter, used
+A A  block: an unsafe recursor: another type
+a a  block: an unsafe recursor: another type, used
+A A  block: an unsafe recursor: no rules
+a a  block: an unsafe recursor: no rules, used
+A A  block: an unsafe recursor: another name
+a a  block: an unsafe recursor: another name, used
+A A  block: an unsafe recursor: the name of no type
+a a  block: an unsafe recursor: the name of no type, used
+A A  block: a recursor: missing
+R R  block: a recursor: an axiom
+A A  block: a recursor: an unsafe axiom
+R R  block: an unsafe type, and its rest safe
+R R  block: an unsafe type, and its ctors
+R R  block: an unsafe type, and its recs
+A A  block: an unsafe type, and its ctors and recs
+A A  block: a recursor: missing, used
+R R  block: a recursor: an axiom, used
+a a  block: a recursor: an unsafe axiom, used
+R R  block: an unsafe type, and its rest safe, used
+R R  block: an unsafe type, and its ctors, used
+R R  block: an unsafe type, and its recs, used
+R R  block: an unsafe type, and its ctors and recs, used
+R R  row: str: an unknown key beside it
+a R  row: str: an unknown key in it
+R R  row: succ: an unknown key beside it
+R R  row: const: an unknown key beside it
+a R  row: const: an unknown key in it
+R R  row: forallE: an unknown key beside it
+a R  row: forallE: an unknown key in it
+R R  row: sort: an unknown key beside it
+R R  row: axiom: an unknown key beside it
+a R  row: axiom: an unknown key in it
+R R  row: def: an unknown key beside it
+a R  row: def: an unknown key in it
+R R  row: inductive: an unknown key beside it
+a R  row: inductive: an unknown key in it
+R R  row: bvar: an unknown key beside it
+R R  row: app: an unknown key beside it
+a R  row: app: an unknown key in it
+R R  row: lam: an unknown key beside it
+a R  row: lam: an unknown key in it
+a R  row: app: a key of another kind in it
+a R  row: def: a key of another kind in it
+x R  row: a gap in the numbers of ie
+R R  row: a number twice, ie
+x R  row: a gap in the numbers of in
+R R  row: a number twice, in
+x R  row: a gap in the numbers of il
+R R  row: a number twice, il
+R R  row: def: a key missing
+R R  row: def: a number for a truth value
+R R  row: def: a key twice
+R R  row: def: a key twice, first another value
+A A  row: def: a height
+a R  row: def: a height and more
+A A  row: def: a height beyond 32 bits
+R R  row: def: other hints
+A R  row: opaque: isUnsafe missing
+a R  row: a number with an exponent
+r R  row: a number with a fraction
+a R  row: a number with both
+R R  row: a number with a leading zero
+R R  row: a number with a plus
+A A  row: minus zero
+R R  row: a comma too many
+R R  row: a name that is a number
+R R  row: a tab in a name
+A A  row: an escaped tab in a name
+R R  row: an escape that does not exist
+a R  row: a high surrogate alone
+a R  row: a low surrogate alone
+a R  row: a high surrogate before a letter
+A A  row: a pair of surrogates
+A A  row: an escaped zero
+A A  row: spaces everywhere
+A A  row: CR LF
+R R  row: an empty line
+R R  row: an empty line at the end
+A A  row: no newline at the end
+R R  row: a row that is a list
+R R  row: a row of nothing
+R R  row: a row of another kind
+R R  row: two headers
+A A  row: a header with a key twice
+a R  row: a header with a fraction
+a R  row: a header with half a surrogate pair
+a R  row: a header with a comma too many
+a R  row: a header and something else
+R R  row: a row after a bad one
+A A  row: metadata {}
+a R  row: metadata {"a":1.5}
+a R  row: metadata {"a":1e5}
+A A  row: metadata {"a":-3}
+a R  row: metadata {"a":-0.5e-3}
+A A  row: metadata {"a":[true,null,"x"]}
+A A  row: metadata {"a":{"b":[]}}
+R R  row: metadata []
+R R  row: metadata 7
+R R  row: metadata null
+R A  row: metadata {"a":1,"a":2}
+R A  row: metadata {"a":1,"\u0061":2}
+R A  row: metadata {"a":[{"b":1,"c":2,"b":3}]}
+A A  row: metadata {"a":{"b":1},"c":{"b":1}}
+A A  row: metadata {"":""}
+A A  row: the number '10'
+A A  row: the number '010'
+A R  row: the number '1_0'
+R R  row: the number '1__0'
+R R  row: the number '_10'
+R R  row: the number '10_'
+A R  row: the number '0_1'
+A R  row: the number '0_0'
+A R  row: the number '1_000_000_000_000_000_000_000'
+R R  row: the number ''
+R R  row: the number '_'
+R R  row: the number '+1'
+R R  row: the number '-1'
+R R  row: the number ' 1'
+R R  row: the number '1 '
+R R  row: the number '0x10'
+R R  row: the number '1e3'
+R R  row: the number '١'

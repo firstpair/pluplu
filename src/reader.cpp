@@ -13,7 +13,8 @@
 // allows, strict UTF-8 and escapes; duplicate, unknown and missing keys are
 // errors, and a row may only refer to rows before it. Rows written the way
 // lean4export writes them take a fast path; any other shape takes the general
-// parser below, which decides the same way.
+// parser below, which decides the same way. (Lean 4.37 read format 3.1 with a
+// general JSON reader, which lets more pass: see odd().)
 #include "store.h"
 #include "vec.h"
 #include "wk.h"
@@ -37,6 +38,14 @@ namespace {
 
 struct ParseError {};
 [[noreturn]] NOINLINE void bad() { throw ParseError(); }
+// Wrong in format 3.2. In format 3.1 it may be fine: Lean 4.37 passes over
+// keys that it does not know, and takes numbers with an exponent and strings with
+// half a surrogate pair. No exporter writes any of that. (It takes rows
+// whose numbers have gaps as well, but the format does not allow them.)
+[[noreturn]] NOINLINE void odd() {
+  if (G.format < 32) decline("written as only the reader of Lean 4.37 would take it");
+  bad();
+}
 
 // ---------------------------------------------------------------------------
 // UTF-8, as Lean validates it.
@@ -767,6 +776,7 @@ struct Worker {
   const u8* data_end = nullptr;   // end of the bytes read; zeros follow
   bool at_file_end = false;       // data_end is the end of the file
   int depth = 0;
+  int within = 0;                 // how many objects the cursor is in, that of the row included
 
   // ---- ids ----------------------------------------------------------------
   u32 cap(int kind) const { return kind == 0 ? G.name_cap : kind == 1 ? G.level_cap : G.node_cap; }
@@ -1054,6 +1064,7 @@ struct Worker {
     while (p < e && *p >= '0' && *p <= '9') p++;
     if (p == s) bad();
     if (*s == '0' && p != s + 1) bad();
+    if (at() == '.' || at() == 'e' || at() == 'E') odd();
     *ds = s;
     *dn = (size_t)(p - s);
   }
@@ -1153,11 +1164,11 @@ struct Worker {
             push_utf8((u32)u);
             s += 6;
           } else if (u >= 0xDC00) {
-            return false;
+            odd();
           } else {
-            if (t - s < 12 || s[6] != '\\' || s[7] != 'u') return false;
+            if (t - s < 12 || s[6] != '\\' || s[7] != 'u') odd();
             int u2 = hex4(s + 8, t);
-            if (u2 < 0xDC00 || u2 >= 0xE000) return false;
+            if (u2 < 0xDC00 || u2 >= 0xE000) odd();
             push_utf8(0x10000u + (((u32)u - 0xD800u) << 10) + ((u32)u2 - 0xDC00u));
             s += 12;
           }
@@ -1221,19 +1232,24 @@ struct Worker {
     ws();
     expect(':');
     ws();
-    if (k == kUnknown) bad();
+    if (k == kUnknown) {
+      if (within > 1) odd();
+      bad();
+    }
     return k;
   }
 
   // The members of an object whose '{' has been read. f(key) reads the value.
   template <class F> void members(F&& f) {
     bool want = true, any = false;
+    within++;
     for (;;) {
       ws();
       u8 c = at();
       if (c == '}') {
         if (want && any) bad();
         p++;
+        within--;
         return;
       }
       if (c == ',') {
@@ -1288,7 +1304,16 @@ struct Worker {
     seen |= bit;
   }
 
-  // Any JSON value with integers only, checked and skipped.
+  // Any JSON value with integers only, checked and skipped. In format 3.1 no
+  // object may have a key twice, but for the header, which Lean 4.37 does not read.
+  Vec<const Str*> keys;
+  bool in_header = false;
+  void new_key(u32 first, const u8* s, size_t n) {
+    if (keys.n - first > 4000) decline("too many keys in an object");
+    for (u32 i = first; i < keys.n; i++)
+      if (keys[i]->len == n && memcmp(keys[i]->s, s, n) == 0) bad();
+    keys.push(keep_str(s, n));
+  }
   void skip_value() {
     if (++depth > 4000) decline("JSON nested too deeply");
     u8 c = at();
@@ -1316,10 +1341,12 @@ struct Worker {
       if (at() == '}') {
         p++;
       } else {
+        const u32 first = keys.n;
         for (;;) {
           const u8* s;
           size_t n;
           string(&s, &n);
+          if (G.format < 32 && !in_header) new_key(first, s, n);
           ws();
           expect(':');
           ws();
@@ -1329,6 +1356,7 @@ struct Worker {
           if (at() == '}') { p++; break; }
           bad();
         }
+        keys.n = first;
       }
     } else if (c == 'n') {
       if (e - p < 4 || memcmp(p, "null", 4)) bad();
@@ -1345,6 +1373,7 @@ struct Worker {
       while (p < e && *p >= '0' && *p <= '9') p++;
       if (p == s) bad();
       if (*s == '0' && p != s + 1) bad();
+      if (at() == '.' || at() == 'e' || at() == 'E') odd();
     }
     depth--;
   }
@@ -1386,7 +1415,7 @@ struct Worker {
     members([&](Key k) {
       if (k == kPre) { once(seen, 1); r.a = idref(0); }
       else if (k == kStr) { once(seen, 2); string(&r.s, &r.sn); hold(r); }
-      else bad();
+      else odd();
     });
     if (seen != 3) bad();
     r.pl = P_NAME;
@@ -1398,7 +1427,7 @@ struct Worker {
     members([&](Key k) {
       if (k == kPre) { once(seen, 1); r.a = idref(0); }
       else if (k == kI) { once(seen, 2); nat_digits(&r.s, &r.sn); hold(r); }
-      else bad();
+      else odd();
     });
     if (seen != 3) bad();
     r.pl = P_NAME;
@@ -1410,7 +1439,7 @@ struct Worker {
     members([&](Key k) {
       if (k == kArg) { once(seen, 1); r.b = idref(2); }
       else if (k == kFn) { once(seen, 2); r.a = idref(2); }
-      else bad();
+      else odd();
     });
     if (seen != 3) bad();
     r.pl = P_EXPR;
@@ -1424,7 +1453,7 @@ struct Worker {
       else if (k == kBody) { once(seen, 2); r.b = idref(2); }
       else if (k == kName) { once(seen, 4); name = idref(0); }
       else if (k == kType) { once(seen, 8); r.a = idref(2); }
-      else bad();
+      else odd();
     });
     if (seen != 15) bad();
     r.c = name | (bi << 30);
@@ -1440,7 +1469,7 @@ struct Worker {
       else if (k == kNondep) { once(seen, 4); r.flags = boolean() ? F_X : 0; }
       else if (k == kType) { once(seen, 8); r.a = idref(2); }
       else if (k == kValue) { once(seen, 16); r.b = idref(2); }
-      else bad();
+      else odd();
     });
     if (seen != 31) bad();
     r.pl = P_EXPR;
@@ -1453,7 +1482,7 @@ struct Worker {
     members([&](Key k) {
       if (k == kName) { once(seen, 1); r.a = idref(0); }
       else if (k == kUs) { once(seen, 2); r.list_at = list.n; r.list_n = (u32)id_list(1); }
-      else bad();
+      else odd();
     });
     if (seen != 3) bad();
     r.pl = P_EXPR;
@@ -1466,7 +1495,7 @@ struct Worker {
       if (k == kIdx) { once(seen, 1); r.b = nat32(); }
       else if (k == kStruct) { once(seen, 2); r.c = idref(2); }
       else if (k == kTypeName) { once(seen, 4); r.a = idref(0); }
-      else bad();
+      else odd();
     });
     if (seen != 7) bad();
     r.pl = P_EXPR;
@@ -1484,7 +1513,7 @@ struct Worker {
         once(seen, 2);
         r.a = idref(2);
       } else {
-        bad();
+        odd();
       }
     });
     if (seen != 3) bad();
@@ -1542,7 +1571,7 @@ struct Worker {
       const u8* t = str_close(b);
       Key k = key_of(b, (size_t)(t - b));
       if (k == kUnknown && memchr(b, '\\', (size_t)(t - b)) && unescape(b, t)) k = key_of(sbuf.d, sbuf.n);
-      if (k != kRegular) bad();
+      if (k != kRegular) odd();
       p = t + 1;
       ws();
       expect(':');
@@ -1550,6 +1579,7 @@ struct Worker {
       x.d.hint = HINT_REGULAR;
       x.d.height = nat_mod32();
       ws();
+      if (at() == ',') odd();
       expect('}');
     } else {
       bad();
@@ -1561,7 +1591,7 @@ struct Worker {
     members([&](Key k) {
       if (common(x, k)) return;
       if (k == kIsUnsafe) { once(x.seen, S_UNSAFE); x.d.safety = boolean() ? UNSAFE : SAFE; }
-      else bad();
+      else odd();
     });
     if (x.seen != (S_NAME | S_LPS | S_TYPE | S_UNSAFE)) bad();
     x.d.kind = DK_AXIOM;
@@ -1586,7 +1616,7 @@ struct Worker {
         else if (string_is(s, n, "partial")) x.d.safety = PARTIAL;
         else bad();
       } else {
-        bad();
+        odd();
       }
     });
     if (x.seen != (S_NAME | S_LPS | S_TYPE | S_VALUE | S_ALL | S_HINTS | S_SAFETY)) bad();
@@ -1602,7 +1632,7 @@ struct Worker {
       if (common(x, k)) return;
       if (k == kValue) { once(x.seen, S_VALUE); x.d.value = row_at(idref(2)); }
       else if (k == kAll) { once(x.seen, S_ALL); x.all_at = list.n; x.all_n = (u32)id_list(0); }
-      else bad();
+      else odd();
     });
     if (x.seen != (S_NAME | S_LPS | S_TYPE | S_VALUE | S_ALL)) bad();
     x.d.kind = DK_THM;
@@ -1618,8 +1648,9 @@ struct Worker {
       if (k == kValue) { once(x.seen, S_VALUE); x.d.value = row_at(idref(2)); }
       else if (k == kAll) { once(x.seen, S_ALL); x.all_at = list.n; x.all_n = (u32)id_list(0); }
       else if (k == kIsUnsafe) { once(x.seen, S_UNSAFE); x.d.safety = boolean() ? UNSAFE : SAFE; }
-      else bad();
+      else odd();
     });
+    if (G.format < 32) x.seen |= S_UNSAFE;   // early exporters left it out where it was false
     if (x.seen != (S_NAME | S_LPS | S_TYPE | S_VALUE | S_ALL | S_UNSAFE)) bad();
     x.d.kind = DK_OPAQUE;
     finish_lps(x);
@@ -1642,7 +1673,7 @@ struct Worker {
         else if (string_is(s, n, "ind")) x.d.n1 = QK_IND;
         else bad();
       } else {
-        bad();
+        odd();
       }
     });
     if (x.seen != (S_NAME | S_LPS | S_TYPE | S_KIND)) bad();
@@ -1669,31 +1700,31 @@ struct Worker {
           if (boolean()) x.d.flags |= IF_REFLEXIVE;
           break;
         case kIsImpredicative:
-          if (G.format != 32) bad();
+          if (G.format != 32) odd();
           once(x.seen, S_IMPRED);
           if (boolean()) x.d.flags |= IF_IMPREDICATIVE;
           break;
         case kIsK:
-          if (G.format != 32) bad();
+          if (G.format != 32) odd();
           once(x.seen, S_ISK);
           if (boolean()) x.d.flags |= IF_K;
           break;
         case kHasProjections:
-          if (G.format != 32) bad();
+          if (G.format != 32) odd();
           once(x.seen, S_PROJS);
           if (boolean()) x.d.flags |= IF_PROJECTIONS;
           break;
         case kHasEta:
-          if (G.format != 32) bad();
+          if (G.format != 32) odd();
           once(x.seen, S_ETA);
           if (boolean()) x.d.flags |= IF_ETA;
           break;
         case kHasLargeElim:
-          if (G.format != 32) bad();
+          if (G.format != 32) odd();
           once(x.seen, S_LARGE);
           if (boolean()) x.d.flags |= IF_LARGE_ELIM;
           break;
-        default: bad();
+        default: odd();
       }
     });
     u32 need = S_NAME | S_LPS | S_TYPE | S_ALL | S_CTORS | S_ISREC | S_UNSAFE | S_NIDX | S_NNESTED |
@@ -1723,7 +1754,7 @@ struct Worker {
         case kNumParams: once(x.seen, S_NPARAMS); x.d.n3 = nat32(); break;
         case kCidx: once(x.seen, S_CIDX); x.d.n2 = nat32(); break;
         case kInduct: once(x.seen, S_INDUCT); x.d.n1 = idref(0); break;
-        default: bad();
+        default: odd();
       }
     });
     if (x.seen != (S_NAME | S_LPS | S_TYPE | S_UNSAFE | S_NFIELDS | S_NPARAMS | S_CIDX | S_INDUCT)) bad();
@@ -1738,7 +1769,7 @@ struct Worker {
       if (k == kCtor) { once(seen, 1); ctor = idref(0); }
       else if (k == kNfields) { once(seen, 2); nf = nat32(); }
       else if (k == kRhs) { once(seen, 4); rhs = row_at(idref(2)); }
-      else bad();
+      else odd();
     });
     if (seen != 7) bad();
     list.push(ctor);
@@ -1767,7 +1798,7 @@ struct Worker {
           });
           x.rules_n = (list.n - x.rules_at) / 3;
           break;
-        default: bad();
+        default: odd();
       }
     });
     if (x.seen != (S_NAME | S_LPS | S_TYPE | S_ALL | S_UNSAFE | S_K | S_NIDX | S_NMINORS | S_NMOTIVES |
@@ -1811,7 +1842,7 @@ struct Worker {
           ind_rec();
         });
       } else {
-        bad();
+        odd();
       }
     });
     if (seen != 7) bad();
@@ -1846,7 +1877,7 @@ struct Worker {
   bool general_line(const u8* b, const u8* end) {
     p = b;
     e = end;
-    depth = 0;
+    depth = within = 0;
     list.clear();
     ws();
     expect('{');
@@ -1896,8 +1927,14 @@ struct Worker {
           // a quoted decimal; with escapes it is decoded first
           if (at() != '"') bad();
           string(&r.s, &r.sn);
-          if (r.sn == 0) bad();
-          for (size_t i = 0; i < r.sn; i++) if (r.s[i] < '0' || r.s[i] > '9') bad();
+          Vec<u8> digits;   // Lean 4.37 allows an underscore between two of them
+          for (size_t i = 0; i < r.sn; i++) {
+            if (r.s[i] >= '0' && r.s[i] <= '9') digits.push(r.s[i]);
+            else if (r.s[i] != '_' || G.format >= 32 || !i || i + 1 == r.sn || r.s[i - 1] == '_') bad();
+          }
+          if (!digits.n) bad();
+          r.s = digits.d;
+          r.sn = digits.n;
           hold(r);
           r.pl = P_EXPR;
           r.tag = T_NAT;
@@ -1935,7 +1972,9 @@ struct Worker {
         case kInductive: decl_inductive(); r.pl = P_DECL; break;
         case kMeta:
           if (at() != '{') bad();
+          in_header = true;
           skip_value();
+          in_header = false;
           r.pl = P_HEADER;
           break;
         default: bad();
@@ -2627,6 +2666,16 @@ void Worker::parse(const u8* begin, const u8* limit, bool first_chunk) {
 
 // Returns 31, 32, or 0 for a format this checker does not know (decline).
 // Throws ParseError if the line is not a well-formed header.
+// For a first line that is not well formed, or not a header: Lean 4.37 does not
+// read it, so the format is taken from the text that every exporter writes.
+bool looks_like_31(const u8* b, const u8* end) {
+  static const char text[] = "\"format\":{\"version\":\"3.1";
+  const size_t n = sizeof text - 1;
+  for (; (size_t)(end - b) >= n; b++)
+    if (*b == '"' && memcmp(b, text, n) == 0) return true;
+  return false;
+}
+
 int header_format(Worker& w, const u8* b, const u8* end) {
   // Validate the line as a whole first.
   Chunk scratch;
@@ -3676,6 +3725,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
     try {
       fmt = header_format(w, w.buf.d, end);
     } catch (const ParseError&) {
+      if (looks_like_31(w.buf.d, end)) decline("the first line is not a well-formed header; Lean 4.37 does not read it");
       if (verbose) fprintf(stderr, "rejected: the first line is not a well-formed header\n");
       return EXIT_REJECT;
     }
