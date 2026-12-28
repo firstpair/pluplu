@@ -72,6 +72,7 @@ static void tell_times(double begun, int threads) {
   const bool counted = T.free_at_first != 0;   // other systems do not say
   if (counted) fprintf(stderr, "; at first %.0f MB of memory were free and %ld large pages ready", (double)T.free_at_first * 1e-6, T.ready_at_first);
   if (T.looks) fprintf(stderr, ", and %u of %u places in the file in memory", T.there, T.looks);
+  fprintf(stderr, "; large pages wanted for %.0f of %.0f MB of rows", (double)T.rows_large * 1e-6, (double)T.rows * 1e-6);
   const auto tell = [=](const char* when, const MemoryCounts& a, const MemoryCounts& b) {
     fprintf(stderr, "; %s: CPU %.2f s and %.2f s in the system", when, b.user - a.user, b.system - a.system);
     if (counted) fprintf(stderr, ", %llu large pages given and %llu refused after %llu searches, %llu reclaims",
@@ -162,5 +163,11 @@ int main(int argc, char** argv) {
   rc = check_export(opt);
   if (verbose) fprintf(stderr, "check %.3fs: %s\n", now_seconds() - t0, rc == 0 ? "accepted" : rc == 1 ? "rejected" : "declined");
   tell_times(begun, threads);
+#ifdef PLU_DEBUG
+  const u64 MANY = 1;
+#else
+  const u64 MANY = (u64)256 << 20;
+#endif
+  if (g_times.rows - g_times.rows_large >= MANY) give_back_pages(G.nodes.p, (size_t)G.nnodes * sizeof(Row), threads);
   return rc;
 }

@@ -3371,12 +3371,14 @@ struct Reader {
   }
 
   // The rows and the table of copies are looked at before they are written, and
-  // several threads write to one page. So the pages are made beforehand. The
-  // last row and the last name of the file say how many there will be. This is
-  // only to have the memory ready: nothing depends on it.
-  struct Piece { u8* p; size_t bytes; };
+  // several threads write to one page. So the pages are made beforehand, and who
+  // comes too early waits: see populate_pages for what it costs to look where
+  // there is no page yet. The last row and the last name of the file say how many
+  // there will be. This is only to have the memory ready: nothing depends on it.
+  struct Piece { u8* p; size_t bytes; u32 made; };
   struct Pieces : Vec<Piece> {
     std::atomic<u32> next{0};
+    std::atomic<u32> whole{0};   // all before this one are made
     static const size_t STEP = (size_t)16 << 20;
     // They end where a large page would.
     void add(void* p, size_t bytes) {
@@ -3384,7 +3386,7 @@ struct Reader {
       for (uintptr_t at = (uintptr_t)p, to; at < end; at = to) {
         to = (at / STEP + 1) * STEP;
         if (to > end) to = end;
-        push(Piece{(u8*)at, (size_t)(to - at)});
+        push(Piece{(u8*)at, (size_t)(to - at), 0});
       }
     }
     // The pages of one more; false if all are made or being made.
@@ -3393,12 +3395,31 @@ struct Reader {
       const u32 i = next.fetch_add(1);
       if (i >= n) return false;
       populate_pages(d[i].p, d[i].bytes);
+      __atomic_store_n(&d[i].made, 1u, __ATOMIC_RELEASE);
       return true;
+    }
+    // Until the first `count` are made.
+    void wait(u64 count) {
+      u32 i = whole.load(std::memory_order_acquire);
+      if (LIKELY(i >= count || i == n)) return;
+      while (i < count && i < n) {
+        if (__atomic_load_n(&d[i].made, __ATOMIC_ACQUIRE)) i++;
+        else if (next.load() > i || !make_one()) usleep(20);
+      }
+      for (u32 k = whole.load(); k < i && !whole.compare_exchange_weak(k, i);) {}
     }
   };
   Pieces tables, rows;     // what is written all over from the start; and what is filled from one end
   u64 names_there = 0;     // names in the file, if they are known
   u64 rows_there = 0;
+  std::atomic<u32> rows_met{0};      // up to here at least they are numbered in what is parsed
+  // About so many pieces hold the rows of the chunks before the one that is `more`
+  // after ci. The average alone will not do: in some files the rows stand closer
+  // together at the start.
+  u64 pieces_for(u64 ci, u64 more) const {
+    const u64 each = rows_there / nchunks + 1, met = rows_met.load(std::memory_order_relaxed) / each;
+    return ((ci > met ? ci : met) + more) * each * sizeof(Row) / Pieces::STEP + 2;
+  }
   void plan_memory(Worker& w) {
     const size_t tail = 65536;
     const u64 from = size > tail ? size - tail : 0;
@@ -3417,7 +3438,20 @@ struct Reader {
     tables.add((void*)g_copies.slot, g_copies.bytes);
     tables.add((void*)g_lists.slot, (size_t)(g_lists.mask + 1) * 8);
     tables.add((void*)g_params.slot, (size_t)(g_params.mask + 1) * 8);
-    rows.add((void*)G.nodes.p, (size_t)rows_there * sizeof(Row));
+    // Large pages are worth most where one looks all over the place. The rows are
+    // most of the memory, but a thread mostly reads them where it has just been. If
+    // Linux has no large page ready, it makes one by moving other pages out of the
+    // way, and that takes many times as long as to hand out small ones. So the rows
+    // get what the tables, the names and the threads leave.
+    const size_t all = (size_t)rows_there * sizeof(Row);
+    if (all >= ((size_t)4 << 20)) {
+      const size_t others = g_copies.bytes + (size_t)(size / 24) + workers.size() * ((size_t)100 << 20);
+      const size_t spare = large_pages_to_spare(others);
+      g_times.rows_large = spare < all ? spare : all;
+      want_large_pages((void*)G.nodes.p, (size_t)g_times.rows_large);
+    }
+    g_times.rows = all;
+    rows.add((void*)G.nodes.p, all);
     if (!names_there) return;
     make_name_index(names_there);
     g_name_room = (G.name_index_mask >> 2) * 3;
@@ -3586,10 +3620,8 @@ struct Reader {
         nparsing.fetch_add(parsing ? 1 : ~0u);
       }
       if (ci < nchunks) {
-        // The rows of this chunk and of the next few.
-        while ((u64)rows.next.load(std::memory_order_relaxed) * Pieces::STEP <
-                   (ci + 8) * (rows_there / nchunks + 1) * sizeof(Row) &&
-               rows.make_one()) {}
+        // The pages must be there when somebody comes: so well ahead of the parsing.
+        while (rows.next.load(std::memory_order_relaxed) < pieces_for(ci, 64) && rows.make_one()) {}
         if (ci + 1 == nchunks && size >= HUGE_FILE) look_at_machine();
         const double t0 = now_seconds();
         parse_chunk(w, ci, &feed.slot(ci));
@@ -3620,6 +3652,8 @@ struct Reader {
   // The lines that start in the chunk. `held`: where its text is, if it is there already.
   void parse_chunk(Worker& w, u64 ci, const Feed::Slot* held) {
     stall_chunk(ci);
+    tables.wait(tables.n);
+    rows.wait(pieces_for(ci, 1));
     Chunk& ck = chunks[ci];
     for (u64 n = begun.load(); n <= ci && !begun.compare_exchange_weak(n, ci + 1);) {}
     struct Done {   // however the chunk is left
@@ -3627,7 +3661,9 @@ struct Reader {
       u64 ci;
       ~Done() {
         if (r.failed.load()) return;
-        r.chunks[ci].upto.store(r.chunks[ci].next[2]);
+        const u32 end = r.chunks[ci].next[2];
+        r.chunks[ci].upto.store(end);
+        for (u32 n = r.rows_met.load(); n < end && !r.rows_met.compare_exchange_weak(n, end);) {}
         r.parsed[ci].store(PARSED);
         r.fit();
       }
@@ -3796,7 +3832,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   G.node_cap = (u32)ecap;
   G.names = (NameEnt*)reserve_pages((size_t)ncap * sizeof(NameEnt));
   G.levels = (LevelEnt*)reserve_pages((size_t)lcap * sizeof(LevelEnt));
-  G.nodes.p = (Row*)reserve_pages((size_t)ecap * sizeof(Row));
+  G.nodes.p = (Row*)reserve_pages((size_t)ecap * sizeof(Row), false);   // see plan_memory
   g_copies.open(R.size);
   g_lists.open(R.size);
   g_params.open(R.size / 64);

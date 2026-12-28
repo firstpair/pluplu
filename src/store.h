@@ -263,6 +263,7 @@ struct Times {
   u64 free_at_first = 0;
   long ready_at_first = -1;             // large_pages_ready
   u32 there = 0, looks = 0;             // so many of the places looked at in the file were in memory
+  u64 rows = 0, rows_large = 0;         // bytes for rows, and for how many of them large pages were wanted
 };
 extern Times g_times;
 

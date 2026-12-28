@@ -110,6 +110,11 @@ void* xrealloc(void* p, size_t n);
 long large_pages_ready();
 void* reserve_pages(size_t bytes, bool large = true);
 void want_large_pages(void* p, size_t bytes);
+// How many bytes Linux can give in large pages that it has ready, after `others`
+// have got theirs. No end of them if it does not say.
+size_t large_pages_to_spare(size_t others);
+// So many threads give back what nobody will look at again.
+void give_back_pages(void* p, size_t bytes, int threads);
 void release_pages(void* p, size_t bytes);
 void renew_pages(void* p, size_t bytes);   // all zeros again, and the memory given back
 void populate_pages(void* p, size_t bytes);   // have the memory now; what is there stays

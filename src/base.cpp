@@ -1,6 +1,8 @@
 #include <fcntl.h>
 #include "base.h"
 #include "store.h"
+#include <atomic>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -141,6 +143,14 @@ void want_large_pages(void* p, size_t bytes) {
 #endif
 }
 
+size_t large_pages_to_spare(size_t others) {
+  if (getenv("PLU_SMALL_PAGES")) return 0;
+  const long ready = large_pages_ready();
+  if (ready < 0) return ~(size_t)0;
+  const size_t there = (size_t)ready << 21;
+  return there > others ? there - others : 0;
+}
+
 static size_t page_size() {
   static const size_t n = (size_t)sysconf(_SC_PAGESIZE);
   return n;
@@ -206,6 +216,38 @@ void populate_pages(void* p, size_t bytes) {
 #else
   (void)p;
   (void)bytes;
+#endif
+}
+
+// When a process ends, one thread gives all its memory back. Small pages are so
+// many that this takes a while.
+void give_back_pages(void* p, size_t bytes, int threads) {
+#ifdef __linux__
+  struct Job { std::atomic<uintptr_t> next; uintptr_t end; } job;
+  const uintptr_t page = page_size();
+  job.next = ((uintptr_t)p + page - 1) & ~(page - 1);   // only whole pages
+  job.end = ((uintptr_t)p + bytes) & ~(page - 1);
+  const auto work = [](void* arg) -> void* {
+    Job& j = *(Job*)arg;
+    const uintptr_t STEP = (uintptr_t)32 << 20;
+    for (uintptr_t at = j.next.load(); at < j.end;) {
+      const uintptr_t large = (at / STEP + 1) * STEP;   // where a large page would end, too
+      const uintptr_t to = large < j.end ? large : j.end;
+      if (!j.next.compare_exchange_weak(at, to)) continue;
+      madvise((void*)at, to - at, MADV_DONTNEED);
+      at = j.next.load();
+    }
+    return nullptr;
+  };
+  pthread_t others[64];
+  int n = 0;
+  while (n + 1 < threads && n < 64 && pthread_create(&others[n], nullptr, work, &job) == 0) n++;
+  work(&job);
+  for (int i = 0; i < n; i++) pthread_join(others[i], nullptr);
+#else
+  (void)p;
+  (void)bytes;
+  (void)threads;
 #endif
 }
 
