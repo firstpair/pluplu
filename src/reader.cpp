@@ -811,6 +811,7 @@ struct Worker {
   bool at_file_end = false;       // data_end is the end of the file
   int depth = 0;
   int within = 0;                 // how many objects the cursor is in, that of the row included
+  double parsed_for = 0;          // seconds, if the file comes from a disk
 
   // ---- ids ----------------------------------------------------------------
   u32 cap(int kind) const { return kind == 0 ? G.name_cap : kind == 1 ? G.level_cap : G.node_cap; }
@@ -3501,6 +3502,15 @@ struct Reader {
     return !feed.many_here(many < most ? many : most);
   }
 
+  // For main's report, by the thread that is about to parse the last chunk.
+  void look_at_machine() {
+    const u32 records = ready.load();
+    const u64 lines = records ? (u64)G.tasks[records - 1].rows_end * sizeof(Row) / 64 : 0;
+    if (!lines || lines >> 32) return;
+    g_times.lone = lone_read(G.nodes.p, lines);
+    g_times.clock = clock_rate();
+  }
+
   void work_cold(u32 t) {
     Worker& w = *workers[t];
     while (tables.make_one()) {}
@@ -3521,7 +3531,10 @@ struct Reader {
         while ((u64)rows.next.load(std::memory_order_relaxed) * Pieces::STEP <
                    (ci + 8) * (rows_there / nchunks + 1) * sizeof(Row) &&
                rows.make_one()) {}
+        if (ci + 1 == nchunks && size >= HUGE_FILE) look_at_machine();
+        const double t0 = now_seconds();
         parse_chunk(w, ci, &feed.slot(ci));
+        w.parsed_for += now_seconds() - t0;
         feed.give_back(ci);
       } else if (nplaced.load() == nchunks) {
         break;
@@ -3795,6 +3808,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   g_times.read = t1;
   g_times.disk = R.feed.waited;
   g_times.room = R.feed.no_room;
+  for (const Worker* w : R.workers) g_times.parse += w->parsed_for;
 
   if (R.misfit || R.failed.load()) {
     if (verbose) fprintf(stderr, "rejected: %s\n", R.misfit ? R.misfit : "malformed export");

@@ -131,6 +131,23 @@ double now_seconds() {
   return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+double lone_read(const void* from, u64 lines) {
+  const u32 N = 1000;
+  u64 x = 1;
+  const double t0 = now_seconds();
+  for (u32 i = 0; i < N; i++) x = x * 0x9E3779B97F4A7C15ull + load64((const char*)from + ((x >> 32) * lines >> 32) * 64) + i;
+  const double t = now_seconds() - t0;
+  return x ? t * 1e9 / N : 0;
+}
+double clock_rate() {
+  const u32 N = 100000;
+  u64 x = 1;
+  const double t0 = now_seconds();
+  for (u32 i = 0; i < N; i++) x = (x ^ x >> 7) * 0x9E3779B97F4A7C15ull;   // five cycles on x86
+  const double t = now_seconds() - t0;
+  return x ? 5e-9 * N / t : 0;
+}
+
 void* Arena::alloc_slow(size_t n) {
   // Park the current block and take a spare one that fits, or a new one.
   size_t need = n + sizeof(Blk);

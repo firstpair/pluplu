@@ -99,6 +99,13 @@ void renew_pages(void* p, size_t bytes);   // all zeros again, and the memory gi
 void populate_pages(void* p, size_t bytes);   // have the memory now; what is there stays
 double now_seconds();
 
+// What a machine is like that one cannot log in to: nanoseconds until main
+// memory answers, if each read has to wait for the last and goes to any of so
+// many lines; and the clock rate in GHz. Each takes about a tenth of a
+// millisecond.
+double lone_read(const void* from, u64 lines);
+double clock_rate();
+
 // ---------------------------------------------------------------------------
 // Bump arena. Memory is returned only by reset() or release_to().
 struct Arena {

@@ -6,20 +6,44 @@
 #include <sys/resource.h>
 #include <thread>
 
+#ifdef __x86_64__
+static void cpuid(u32 leaf, u32 part, u32* to) {
+  asm volatile("cpuid" : "=a"(to[0]), "=b"(to[1]), "=c"(to[2]), "=d"(to[3]) : "a"(leaf), "c"(part));
+}
+#endif
+
 // What the processor calls itself, if it does.
 static const char* processor() {
   alignas(u32) static char name[49];
 #ifdef __x86_64__
-  const auto ask = [](u32 leaf, u32* to) {
-    asm volatile("cpuid" : "=a"(to[0]), "=b"(to[1]), "=c"(to[2]), "=d"(to[3]) : "a"(leaf), "c"(0));
-  };
   u32 last[4];
-  ask(0x80000000u, last);
-  for (u32 i = 0; i < 3 && last[0] >= 0x80000004u; i++) ask(0x80000002u + i, (u32*)name + 4 * i);
+  cpuid(0x80000000u, 0, last);
+  for (u32 i = 0; i < 3 && last[0] >= 0x80000004u; i++) cpuid(0x80000002u + i, 0, (u32*)name + 4 * i);
 #endif
   size_t n = strlen(name);
   while (n && name[n - 1] == ' ') name[--n] = 0;
   return name + strspn(name, " ");
+}
+
+// Its caches, and how many threads share each: two at the first level are two on
+// a core.
+static void tell_caches() {
+#ifdef __x86_64__
+  u32 r[4];
+  cpuid(0, 0, r);
+  const bool amd = r[1] == 0x68747541u;   // "Auth"
+  const u32 last = r[0];
+  cpuid(0x80000000u, 0, r);
+  if (amd ? r[0] < 0x8000001Du : last < 4) return;
+  for (u32 i = 0; i < 8; i++) {
+    cpuid(amd ? 0x8000001Du : 4, i, r);
+    const u32 kind = r[0] & 31;
+    if (!kind) return;
+    if (kind == 2) continue;   // for instructions only
+    const u64 bytes = ((r[1] >> 22) + 1ull) * ((r[1] >> 12 & 1023) + 1) * ((r[1] & 4095) + 1) * (r[2] + 1ull);
+    fprintf(stderr, ", L%u %llu KB for %u", r[0] >> 5 & 7, (unsigned long long)bytes >> 10, (r[0] >> 14 & 4095) + 1);
+  }
+#endif
 }
 
 // Where the time went, for files large enough that it matters. Results from a
@@ -31,16 +55,26 @@ static void tell_times(double begun, int threads) {
   struct rusage u;
   getrusage(RUSAGE_SELF, &u);
   const char* const name = processor();
-  fprintf(stderr, "pluplu: %.0f MB from %s, %d threads%s%s; ", (double)T.bytes * 1e-6, T.from_disk ? "the disk" : "memory", threads,
+  fprintf(stderr, "pluplu: %.0f MB from %s, %d threads%s%s", (double)T.bytes * 1e-6, T.from_disk ? "the disk" : "memory", threads,
           *name ? " on " : "", name);
+  tell_caches();
+  fprintf(stderr, "; ");
   if (T.from_disk) fprintf(stderr, "last chunk after %.3f s, ", T.last_chunk - begun);
   fprintf(stderr, "read after %.3f s, ", T.read - begun);
   if (T.from_disk) fprintf(stderr, "%llu of %u records checked by then, ", (unsigned long long)T.early, G.ntasks);
   fprintf(stderr, "all done after %.3f s; ", end - begun);
-  if (T.from_disk) fprintf(stderr, "waited %.3f s for the disk and %.3f s for room, all threads together; ", T.disk, T.room);
-  fprintf(stderr, "CPU %.2f s and %.2f s in the system, %ld page faults, %ld waits, %ld preemptions\n",
+  if (T.from_disk) fprintf(stderr, "waited %.3f s for the disk and %.3f s for room and parsed for %.3f s, all threads together; ", T.disk, T.room, T.parse);
+  fprintf(stderr, "CPU %.2f s and %.2f s in the system, %ld page faults, %ld waits, %ld preemptions",
           (double)u.ru_utime.tv_sec + (double)u.ru_utime.tv_usec * 1e-6,
           (double)u.ru_stime.tv_sec + (double)u.ru_stime.tv_usec * 1e-6, u.ru_minflt + u.ru_majflt, u.ru_nvcsw, u.ru_nivcsw);
+  // A lone read within 2 MB, and among all rows, which are on many more pages.
+  const u64 lines = (u64)G.nnodes * sizeof(Row) / 64, some = 1u << 15;
+  if (T.bytes >= HUGE_FILE && lines > 2 * some && !(lines >> 32)) {
+    fprintf(stderr, "; a lone read takes %.0f and %.0f ns, clock %.2f GHz", lone_read((char*)G.nodes.p + lines / 2 / some * some * 64, some),
+            lone_read(G.nodes.p, lines), clock_rate());
+    if (T.lone != 0) fprintf(stderr, "; %.0f ns and %.2f GHz while all threads were at work", T.lone, T.clock);
+  }
+  fprintf(stderr, "\n");
 }
 
 int main(int argc, char** argv) {

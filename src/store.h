@@ -238,13 +238,16 @@ struct Meanwhile {
   bool (*step)(u32 thread, u32 records) = nullptr;
 };
 // Where the time went with a large file: main tells it in one line. The times
-// are now_seconds(); waiting is added up over all threads.
+// are now_seconds(); waiting and parsing are added up over all threads.
 const u64 LARGE_FILE = (u64)32 << 20;
+const u64 HUGE_FILE = 1000000000;   // here a millisecond doesn't matter
 struct Times {
   u64 bytes = 0;
   bool from_disk = false;
   double last_chunk = 0, read = 0;      // the last chunk was in memory, all rows were there
   double disk = 0, room = 0;            // waited for the disk to deliver, for a place to read to
+  double parse = 0;                     // parsed
+  double lone = 0, clock = 0;           // lone_read and clock_rate while all threads were at work
   u64 early = 0;                        // records accepted while the file was read
 };
 extern Times g_times;
