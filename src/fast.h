@@ -260,7 +260,7 @@ struct FK {
   ListSlot* llc = nullptr;
   ConstSlot* cvc = nullptr;
   // The key of a row under a substitution, in all of these.
-  static FORCE_INLINE u64 under(u32 row, u32 sub) { return (u64)row << 32 | sub; }
+  static FORCE_INLINE u64 under(size_t row, u32 sub) { return (u64)row << 32 | sub; }
   FORCE_INLINE NamedSlot& named_place(u64 key) const { return named[spot(key, drop.constant)]; }
   FORCE_INLINE ListSlot& list_place(const u32* gl, u32 sub) const {
     return llc[spot((u64)(uintptr_t)gl ^ (u64)sub << 40, drop.list)];
@@ -541,10 +541,10 @@ struct FK {
 
   // ---- which variables a row reads. Bit i: variable i; bit 63: also some
   // from the 63rd on, for which see wide_reads.
-  FORCE_INLINE static bool reads0(u32 row) { return node_sup(G.nodes[row].w) & 1u; }
+  FORCE_INLINE static bool reads0(size_t row) { return node_sup(G.nodes[row].w) & 1u; }
   // The row's own word shows that it has no loose variable. One that has none
   // may not show it, if there are very many binders in it.
-  FORCE_INLINE static bool closed_row(u32 row) { return G.nodes[row].w < (1u << SUP_SHIFT); }
+  FORCE_INLINE static bool closed_row(size_t row) { return G.nodes[row].w < (1u << SUP_SHIFT); }
   FORCE_INLINE u64 reads(u32 row) {
     const Row& n = G.nodes[row];
     const u32 m = node_sup(n.w);
@@ -582,7 +582,7 @@ struct FK {
   // time something is dropped this goes up: a value shows all of its row if
   // the count is the same before and after the row's evaluation.
   u64 left_out = 0;
-  FORCE_INLINE V eval(u32 row, const V* top, u64 cx) {
+  FORCE_INLINE V eval(size_t row, const V* top, u64 cx) {
     const Row& n = G.nodes[row];
     const u32 w = n.w;
     if ((w & 15u) == T_BVAR) {
@@ -595,8 +595,17 @@ struct FK {
     }
     return eval_open(row, top, cx);
   }
+  // The argument of the application x. The row of its function is asked for early if
+  // there is something to do meanwhile.
+  FORCE_INLINE V eval_arg(const Row& x, const V* top, u64 cx) {
+    const size_t r = x.b;
+    const Row& n = G.nodes[r];
+    if ((n.w & 15u) == T_BVAR) return top[n.a];
+    G.nodes.fetch(x.a);
+    return eval(r, top, cx);
+  }
   // The same where the value is probably v.
-  FORCE_INLINE V eval_as(u32 row, const V* top, u64 cx, V v) {
+  FORCE_INLINE V eval_as(size_t row, const V* top, u64 cx, V v) {
     const Row& n = G.nodes[row];
     const u32 w = n.w, t = w & 15u;
     if (t == T_BVAR) return top[n.a];
@@ -611,7 +620,7 @@ struct FK {
   // good for the few places that run all the time. All others share this copy:
   // theirs would have left the instruction cache when they are needed again.
   NOINLINE V value(u32 row, const V* top, u64 cx);
-  FORCE_INLINE V eval_const(u32 row, const Row& n, u64 cx) {
+  FORCE_INLINE V eval_const(size_t row, const Row& n, u64 cx) {
     DCHECK(!(n.w & F_COPY));   // no closed row is
     const u64 key = under(row, if_flag(n.w, F_LPARAM, (u32)cx));
     const NamedSlot& s = named_place(key);
@@ -636,7 +645,7 @@ struct FK {
     if (s.key != key) s = Shut{key, 0, 0};
     return s;
   }
-  FORCE_INLINE V eval_closed(u32 row, u32 sub) {
+  FORCE_INLINE V eval_closed(size_t row, u32 sub) {
     const u64 key = under(row, sub);
     const Shut& s = shut_place(key);
     if (LIKELY(s.key == key && s.val)) {
@@ -646,9 +655,9 @@ struct FK {
     return eval_closed_miss(row, sub);
   }
   NOINLINE V eval_closed_miss(u32 row, u32 sub);
-  V eval_open(u32 row, const V* top, u64 cx);
+  V eval_open(size_t row, const V* top, u64 cx);
   NOINLINE V eval_miss(u32 row, const V* top, u64 cx);
-  V eval_app(u32 row, const V* top, u64 cx);
+  V eval_app(size_t row, const V* top, u64 cx);
   NOINLINE V eval_app_long(u32 row, const V* top, u64 cx);
   NOINLINE V eval_let(u32 row, const V* top, u64 cx);
   // The rows of a declaration lie before its last one, and nobody has read them
@@ -671,7 +680,7 @@ struct FK {
   NOINLINE V eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used);
 
   enum Kind { VALUE, TYPE, TYPE_CHECKED };
-  template <bool GUESS = false> V cached_value(u32 row, const V* top, u64 cx, V guess = 0);
+  template <bool GUESS = false> V cached_value(size_t row, const V* top, u64 cx, V guess = 0);
   NOINLINE V value_miss(u32 row, const V* top, u64 cx, Loose* e);
   NOINLINE V value_miss_as(u32 row, const V* top, u64 cx, Loose* e, V v);
   static const u32 MATCHES = 8;   // open applications within each other or side by side
@@ -680,7 +689,7 @@ struct FK {
 #ifdef PLU_DEBUG
   bool is_entry(const Loose& e, u32 row, const V* top, u64 cx);
 #endif
-  template <Kind K> V cached(u32 row, const V* top, u64 cx, vec::Kept& wait);
+  template <Kind K> V cached(size_t row, const V* top, u64 cx, vec::Kept& wait);
   template <Kind K> NOINLINE V cached_miss(u32 row, const V* top, u64 cx, Loose* e, const vec::Kept& wait);
   template <Kind K> NOINLINE V cached_far(u32 row, const V* top, u64 cx);
   template <Kind K> NOINLINE V cached_run(u32 row, const V* top, u64 cx);
@@ -804,11 +813,11 @@ struct FK {
   NOINLINE V const_type(V c);
   // The type of a row at the values of its variables. CHK: check it as well,
   // and all rows it is made of; else it is known to be well typed.
-  template <bool CHK> FORCE_INLINE V type_row(u32 row, const V* top, u64 cx) {
+  template <bool CHK> FORCE_INLINE V type_row(size_t row, const V* top, u64 cx) {
     vec::Kept wait;
     return type_row<CHK>(row, top, cx, wait);
   }
-  template <bool CHK> FORCE_INLINE V type_row(u32 row, const V* top, u64 cx, vec::Kept& wait) {
+  template <bool CHK> FORCE_INLINE V type_row(size_t row, const V* top, u64 cx, vec::Kept& wait) {
     const Row& n = G.nodes[row];
     if ((n.w & 15u) == T_BVAR) {
       DCHECK(n.a < (cx >> 32) && top[n.a] > PH);
@@ -824,7 +833,7 @@ struct FK {
   template <bool CHK> V type_closed(u32 row, u32 sub);
   template <bool CHK> V type_open(u32 row, const V* top, u64 cx, vec::Kept& wait);
   template <bool CHK> NOINLINE V type_miss(u32 row, const V* top, u64 cx);
-  template <bool CHK> V type_app(u32 row, const V* top, u64 cx);
+  template <bool CHK> V type_app(size_t row, const V* top, u64 cx);
   template <bool CHK> NOINLINE V type_app_call(u32 row, const V* top, u64 cx);
   template <bool CHK> NOINLINE V type_lam(u32 row, const V* top, u64 cx);
   template <bool CHK> NOINLINE V type_pi(u32 row, const V* top, u64 cx);
@@ -834,7 +843,7 @@ struct FK {
   // Check a row against the type it is to have; for a function, binder by binder.
   NOINLINE void check_row(u32 row, const V* top, u64 cx, V type);
   NOINLINE void check_fun(u32 row, const V* top, u64 cx, V type);
-  V check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need, V known);
+  V check_arg(size_t row, const V* top, u64 cx, size_t dom_row, const V* dtop, u64 dcx, bool need, V known);
   NOINLINE V check_lam_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need, V known);
   NOINLINE void match_arg(u32 row, V A, V D);
   NOINLINE V type_redex(u32 row, const V* top, u64 cx);
@@ -937,7 +946,7 @@ extern template V FK::type_open<false>(u32 row, const V* top, u64 cx, vec::Kept&
 // What a row that is no function and reads variables is worth in this frame.
 // Most often the cache knows, and that way needs no stack. If it does not know,
 // the entry gets its key at once, and nothing has to be kept.
-template <bool GUESS> FORCE_INLINE V FK::cached_value(u32 row, const V* top, u64 cx, V guess) {
+template <bool GUESS> FORCE_INLINE V FK::cached_value(size_t row, const V* top, u64 cx, V guess) {
   const Row& n = G.nodes[row];
   // At least one bit is set, unless the row reads further than its word shows.
   // Then the last one is, SUP_OVF, and so all above it are, which is not near.
@@ -958,7 +967,7 @@ template <bool GUESS> FORCE_INLINE V FK::cached_value(u32 row, const V* top, u64
 
 // The same for its type. Much else goes on while a type is worked out, so the
 // key waits.
-template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx, vec::Kept& wait) {
+template <FK::Kind K> V FK::cached(size_t row, const V* top, u64 cx, vec::Kept& wait) {
   static_assert(K != VALUE);
   const Row& n = G.nodes[row];
   const u64 m = (u64)((i64)(i32)n.w >> SUP_SHIFT);

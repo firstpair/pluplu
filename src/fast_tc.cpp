@@ -29,7 +29,7 @@ static const u64 WHNF_SLACK = 4096, WHNF_WAIT = 8192;
 static FORCE_INLINE u64 pair_key(u32 a, u32 b) {
   return a < b ? ((u64)a << 32) | b : ((u64)b << 32) | a;
 }
-static FORCE_INLINE u32 row_tag(u32 row) { return G.nodes[row].w & 15u; }
+static FORCE_INLINE u32 row_tag(size_t row) { return G.nodes[row].w & 15u; }
 
 // ---------------------------------------------------------------------------
 // Types of values that are known to be well typed.
@@ -392,7 +392,7 @@ FORCE_INLINE V FK::check_type(u32 row, const V* top, u64 cx, V* sort) {
 // placeholder if no later type mentions it. known: the value, if the value of
 // the whole application is known and shows all of it.
 // The function is part of type_app's loop; what is rare or long is not.
-FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V* dtop, u64 dcx, bool need, V known) {
+FORCE_INLINE V FK::check_arg(size_t row, const V* top, u64 cx, size_t dom_row, const V* dtop, u64 dcx, bool need, V known) {
   vec::Kept wait;
   const Row& n = G.nodes[row];
   const u32 t = n.w & 15u;
@@ -474,14 +474,15 @@ NOINLINE V FK::type_twice(u32 lam, const V* top, u64 cx, V T) {
   return value(second.b, nullptr, at(T).w >> VSUB_SHIFT);
 }
 
-template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
+template <bool CHK> FORCE_INLINE V FK::type_app(size_t row, const V* top, u64 cx) {
   const V whole = CHK ? shown : 0;
   if (CHK) shown = 0;
   V* const save = fsp;
   // The rows of the arguments, last first.
   u32 small[ARGS_INLINE];
   u32* ar = small;
-  u32 n = 0, fn = row;
+  u32 n = 0;
+  size_t fn = row;
   while (row_tag(fn) == T_APP) {
     if (LIKELY(n < ARGS_INLINE)) small[n] = G.nodes[fn].b;
     n++;
@@ -519,7 +520,7 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
     T = ensure_pi(T);
     const bool lam = tag(T) == V_PILAM;
     const u32 want = lam ? (u32)T_LAM : (u32)T_PI;
-    u32 row_t = at(T).a;
+    size_t row_t = at(T).a;
     u64 tcx;
     if (CHK) {
       // Open consecutive binders in the export. Every argument is checked

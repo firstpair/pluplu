@@ -285,9 +285,9 @@ void find_wellknown_names();
 // rows are copies or mention a parameter.
 FORCE_INLINE u32 if_flag(u32 w, u32 flag, u32 x) { return w & flag ? x : 0; }
 
-FORCE_INLINE u32 first_copy(u32 row, const Row& n) {
-  const u32 rep = __atomic_load_n(&n.rep, __ATOMIC_RELAXED);   // in a row that is no copy the reader may be writing it
-  const u32 first = n.w & F_COPY ? rep : row;
+FORCE_INLINE size_t first_copy(size_t row, const Row& n) {
+  const size_t rep = __atomic_load_n(&n.rep, __ATOMIC_RELAXED);   // in a row that is no copy the reader may be writing it
+  const size_t first = n.w & F_COPY ? rep : row;
   DCHECK(__atomic_load_n(&G.nodes[first].w, __ATOMIC_RELAXED) & F_READY);
   return first;
 }

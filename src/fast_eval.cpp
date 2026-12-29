@@ -908,7 +908,7 @@ NOINLINE V FK::eval_closed_miss(u32 row, u32 sub) {
   return v;
 }
 
-V FK::eval_open(u32 row, const V* top, u64 cx) {
+V FK::eval_open(size_t row, const V* top, u64 cx) {
   const u32 t = G.nodes[row].w & 15u;
   if (t == T_LAM || t == T_PI) return mk_closure(t == T_LAM ? V_LAM : V_PI, row, top, cx);
   return cached_value(row, top, cx);
@@ -920,7 +920,7 @@ NOINLINE V FK::value(u32 row, const V* top, u64 cx) {
 
 template <> V FK::miss<FK::VALUE>(u32 row, const V* top, u64 cx) { return eval_miss(row, top, cx); }
 
-static FORCE_INLINE u32 row_tag(u32 row) { return G.nodes[row].w & 15u; }
+static FORCE_INLINE u32 row_tag(size_t row) { return G.nodes[row].w & 15u; }
 
 V FK::eval_miss(u32 row, const V* top, u64 cx) {
   FK_CHECK_STACK();
@@ -945,26 +945,25 @@ V FK::eval_miss(u32 row, const V* top, u64 cx) {
   }
 }
 
-FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
+FORCE_INLINE V FK::eval_app(size_t row, const V* top, u64 cx) {
   // Two to a word, as the record has them: the head, which is found last, with
   // the last argument, then the others from the back.
   u64 q[(APP_INLINE + SPARE) / 2 + 1];
   q[1] = q[2] = q[3] = 0;
   u64 half = 0;
-  u32 n = 0, fn;
+  u32 n = 0;
+  size_t fn;
   V newest = 0;
   const Row* x = &G.nodes[row];
   for (;;) {
-    G.nodes.fetch(x->a);
-    const V a = eval(x->b, top, cx);
+    const V a = eval_arg(*x, top, cx);
     q[n >> 1] = half | (u64)a << 32;
     newest = a > newest ? a : newest;
     n++;
     fn = x->a;
     x = &G.nodes[fn];
     if ((x->w & 15u) != T_APP) break;
-    G.nodes.fetch(x->a);
-    const V b = eval(x->b, top, cx);
+    const V b = eval_arg(*x, top, cx);
     half = b;
     newest = b > newest ? b : newest;
     n++;
