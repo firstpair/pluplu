@@ -85,8 +85,12 @@ u32 FK::words(V v) {
     case V_CONST: return 2;
     case V_LAM: case V_PI: case V_PILAM: case V_RUN: {
       u64 m = reads(n.a);
-      u32 k = (u32)__builtin_popcountll(m & ~(1ull << 63));
-      if (m >> 63) k += far_reads(n.a)[0];
+      u32 k = (u32)__builtin_popcountll(m & ~RD_MORE);
+      if (m & RD_MORE) {
+        const RdSlot& s = *wide_reads(n.a);
+        for (u32 i = 1; i < RD_MASKS; i++) k += (u32)__builtin_popcountll(s.m[i] & ~RD_MORE);
+        k += far_list(s)[0];
+      }
       return (k + 2) / 2;
     }
     default: return 1;
@@ -440,13 +444,16 @@ V FK::mk_closure(u32 t, u32 row, const V* top, u64 cx) {
     small[k] = 0;
     return intern(head_word, (const u64*)small, (k + 1) / 2, newest);
   }
-  const u32* far = far_reads(row);
-  need_cells((u64)far[0] + 68 + 2 * SPARE);
+  const RdSlot& s = *wide_reads(row);
+  const u32* far = far_list(s);
+  const u32 room = far[0] + RD_LISTED + 4 * SPARE;
+  need_cells(room);
   V* const save = fsp;
-  fsp -= far[0] + 68 + 2 * SPARE;
+  fsp -= room;
   u32* p = (u32*)(((uintptr_t)fsp + 7) & ~(uintptr_t)7);
   p[0] = row;   // rows that read this far have no copies
-  u32 k = 1 + vec::collect(m & ~(1ull << 63), top, p + 1);
+  u32 k = 1;
+  for (u32 i = 0; i < RD_MASKS; i++) k += vec::collect(s.m[i] & ~RD_MORE, top + 63 * i, p + k);
   for (u32 i = 1; i <= far[0]; i++) p[k++] = top[far[i]];
   memset(p + k, 0, 8 * vec::AT_ONCE);
   V newest = 0;
@@ -609,8 +616,9 @@ u32 FK::sub_of(V c) {
 }
 
 // ---------------------------------------------------------------------------
-// Which variables a row reads, for those that read one from the 23rd on. Kept
-// for good, whatever values come and go: it depends on the file alone.
+// Which variables a row reads, for those that read one from the 54th on. It
+// depends on the file alone, whatever values come and go. But later declarations
+// have few of these rows, so the table is emptied before it gets large.
 
 // HI_MORE can persist even after all variables have been bound. To find
 // that a row is closed, track just the highest loose variable. Computing
@@ -660,40 +668,142 @@ static FORCE_INLINE u32 wide_place(u32 row, u32 mask) {
   const u32 r = row / row_at(1);
   return (((r >> 4) * 0x9E3779B1u >> 7 << 4) | (r & 15u)) & mask;
 }
-FORCE_INLINE const FK::RdSlot* FK::find_wide(u32 row) const {
+FORCE_INLINE FK::RdSlot* FK::find_wide(u32 row) const {
   for (u32 i = wide_place(row, rd_mask); rds[i].row != NONE; i = (i + 1) & rd_mask)
     if (rds[i].row == row) return &rds[i];
   return nullptr;
 }
-u64 FK::reads_far(u32 row) {
-  if (const RdSlot* const s = find_wide(row)) return s->m;
-  if (!frame_width(row)) return 0;
-  return wide_reads(row)->m;
+void FK::forget_reads() {
+  if (rd_mask >= 4 * RD_MOST) {   // a declaration had very many of its own
+    rd_mask = 4 * RD_MOST - 1;
+    free(rds);
+    rds = (RdSlot*)xmalloc(((size_t)rd_mask + 1) * sizeof(RdSlot));
+  }
+  memset((void*)rds, 0xFF, ((size_t)rd_mask + 1) * sizeof(RdSlot));
+  rd_count = 0;
+  fars.clear();
 }
-const FK::RdSlot* FK::wide_reads(u32 row) {
+const FK::RdSlot* FK::put_wide(const RdSlot& s) {
+  if (RdSlot* const had = find_wide(s.row)) {
+    *had = s;
+    return had;
+  }
+  if ((u64)(rd_count + 1) * 2 > rd_mask) {
+    RdSlot* old = rds;
+    const u32 cap = rd_mask + 1;
+    rd_mask = cap * 2 - 1;
+    rds = (RdSlot*)xmalloc((size_t)cap * 2 * sizeof(RdSlot));
+    memset((void*)rds, 0xFF, (size_t)cap * 2 * sizeof(RdSlot));
+    for (u32 j = 0; j < cap; j++) {
+      if (old[j].row == NONE) continue;
+      u32 k = wide_place(old[j].row, rd_mask);
+      while (rds[k].row != NONE) k = (k + 1) & rd_mask;
+      rds[k] = old[j];
+    }
+    free(old);
+  }
+  u32 i = wide_place(s.row, rd_mask);
+  while (rds[i].row != NONE) i = (i + 1) & rd_mask;
+  rds[i] = s;
+  rd_count++;
+  return &rds[i];
+}
+
+u64 FK::reads_far(u32 row) {
+  const RdSlot* const s = wide_masks(row);
+  if (LIKELY(s->far != NONE)) return s->m[0];
+  if (!frame_width(row)) return 0;
+  return wide_reads(row)->m[0];
+}
+
+// The variables of a set, seen from outside a binder.
+static FORCE_INLINE void leave_binder(u64* m, u32 n) {
+  for (u32 i = 0; i < n; i++) m[i] = m[i] >> 1 | (i + 1 < n ? (m[i + 1] & 1) << 62 : 0);
+}
+// Each mask says if there is something further on.
+static FORCE_INLINE void link_masks(u64* m, u32 n) {
+  for (u32 i = n - 1; i > 0; i--)
+    if (m[i]) m[i - 1] |= 1ull << 63;
+}
+
+// For a row with HI_MORE. The masks take the same room however much it reads,
+// so they are made for every such row, as far as they suffice.
+const FK::RdSlot* FK::wide_masks(u32 row) {
   if (const RdSlot* const s = find_wide(row)) return s;
   FK_CHECK_STACK();
-  // The variables that a part reads, seen from outside `under` binders (0 or 1).
-  // This row's far ones are on far_stk from `base` on.
-  u64 m = 0;
+  RdSlot s{{}, row, 0};
+  bool known = rd_depth < 1000;   // a very deep term is for the others, which take less of the stack
+  // What a part reads, seen from outside `under` binders (0 or 1).
+  auto add = [&](u32 r, u32 under) {
+    if (!known) return;
+    const Row& n = G.nodes[r];
+    u64 x = node_sup(n.w);
+    if (x & SUP_OVF) {
+      if (UNLIKELY(n.hi & HI_MORE)) {
+        const RdSlot* const p = wide_masks(r);
+        known = p->far != NONE && !(p->m[RD_MASKS - 1] & RD_MORE);
+        u64 m[RD_MASKS];
+        for (u32 i = 0; i < RD_MASKS; i++) m[i] = p->m[i] & ~RD_MORE;
+        if (under) leave_binder(m, RD_MASKS);
+        for (u32 i = 0; i < RD_MASKS; i++) s.m[i] |= m[i];
+        return;
+      }
+      x = (x & (SUP_OVF - 1)) | (u64)n.hi << SUP_BITS;
+    }
+    s.m[0] |= x >> under;
+  };
+  rd_depth++;
+  const Row& n = G.nodes[row];
+  switch (known ? node_tag(n.w) : (u32)T_SORT) {
+    case T_BVAR:
+      known = n.a < RD_LISTED;
+      if (known) s.m[n.a / 63] = 1ull << n.a % 63;
+      break;
+    case T_APP: add(n.a, 0); add(n.b, 0); break;
+    case T_LAM: case T_PI: add(n.a, 0); add(n.b, 1); break;
+    case T_LET: add(n.a, 0); add(n.b, 0); add(n.c, 1); break;
+    case T_PROJ: add(n.c, 0); break;
+    case T_MDATA: add(n.a, 0); break;
+    default: break;
+  }
+  rd_depth--;
+  if (!known) s.far = NONE;
+  link_masks(s.m, RD_MASKS);
+  return put_wide(s);
+}
+
+// The same, whatever it reads.
+const FK::RdSlot* FK::wide_reads(u32 row) {
+  if (const RdSlot* const s = find_wide(row))
+    if (LIKELY(s->far != NONE)) return s;
+  FK_CHECK_STACK();
+  // This row's listed ones are on far_stk from `base` on.
+  RdSlot s{{}, row, 0};
   const u32 base = far_stk.n;
   auto add = [&](u32 r, u32 under) {
-    u64 x = node_sup(G.nodes[r].w);
-    const RdSlot s = x & SUP_OVF ? *wide_reads(r) : RdSlot{x, r, 0};
-    x = s.m & ~(1ull << 63);
+    const Row& n = G.nodes[r];
+    u64 x = node_sup(n.w);
+    if (x & SUP_OVF) x = (x & (SUP_OVF - 1)) | (u64)n.hi << SUP_BITS;
+    if (!(n.hi & HI_MORE)) {
+      s.m[0] |= x >> under;
+      return;
+    }
+    RdSlot p = *wide_reads(r);
+    const u32* const far = far_list(p);
     Vec<u32>& part = far_part;
     part.clear();
-    if (s.m >> 63) part.append(fars.d + s.far + 1, fars[s.far]);
+    part.append(far + 1, far[0]);
+    for (u64& m : p.m) m &= ~RD_MORE;
     if (under) {
-      x >>= 1;
+      leave_binder(p.m, RD_MASKS);
       u32 k = 0;
       for (u32 j = 0; j < part.n; j++) {
-        if (part[j] == 63) x |= 1ull << 62;
+        if (part[j] == RD_LISTED) p.m[RD_MASKS - 1] |= 1ull << 62;
         else part[k++] = part[j] - 1;
       }
       part.n = k;
     }
-    m |= x;
+    for (u32 i = 0; i < RD_MASKS; i++) s.m[i] |= p.m[i];
     if (!part.n) return;
     Vec<u32>& both = far_both;
     both.clear();
@@ -712,7 +822,7 @@ const FK::RdSlot* FK::wide_reads(u32 row) {
   const Row& n = G.nodes[row];
   switch (node_tag(n.w)) {
     case T_BVAR:
-      if (n.a < 63) m = 1ull << n.a;
+      if (n.a < RD_LISTED) s.m[n.a / 63] = 1ull << n.a % 63;
       else far_stk.push(n.a);
       break;
     case T_APP: add(n.a, 0); add(n.b, 0); break;
@@ -722,33 +832,15 @@ const FK::RdSlot* FK::wide_reads(u32 row) {
     case T_MDATA: add(n.a, 0); break;
     default: break;
   }
-  RdSlot s{m, row, 0};
   if (const u32 many = far_stk.n - base) {
-    s.m |= 1ull << 63;
+    s.m[RD_MASKS - 1] |= RD_MORE;
     s.far = fars.n;
     fars.push(many);
     fars.append(far_stk.d + base, many);
     far_stk.n = base;
   }
-  if ((u64)(rd_count + 1) * 2 > rd_mask) {
-    RdSlot* old = rds;
-    const u32 cap = rd_mask + 1;
-    rd_mask = cap * 2 - 1;
-    rds = (RdSlot*)xmalloc((size_t)cap * 2 * sizeof(RdSlot));
-    memset((void*)rds, 0xFF, (size_t)cap * 2 * sizeof(RdSlot));
-    for (u32 j = 0; j < cap; j++) {
-      if (old[j].row == NONE) continue;
-      u32 k = wide_place(old[j].row, rd_mask);
-      while (rds[k].row != NONE) k = (k + 1) & rd_mask;
-      rds[k] = old[j];
-    }
-    free(old);
-  }
-  u32 i = wide_place(row, rd_mask);
-  while (rds[i].row != NONE) i = (i + 1) & rd_mask;
-  rds[i] = s;
-  rd_count++;
-  return &rds[i];
+  link_masks(s.m, RD_MASKS);
+  return put_wide(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -773,21 +865,29 @@ V* FK::open_frame(V v, u32 more, u64* cx) {
   const u32 row = n.a;
   const V* c = rest(v);
   u64 m = reads(row);
-  u32 width;
+  u32 width, room;
+  const RdSlot* wide = nullptr;
   const u32* far = nullptr;
-  if (LIKELY(!(m >> 63))) {
+  if (LIKELY(!(m & RD_MORE))) {
     width = m ? 64 - (u32)__builtin_clzll(m) : 0;
+    room = (width + 7) & ~7u;
   } else {
-    m &= ~(1ull << 63);
-    far = far_reads(row);
-    width = far[far[0]] + 1;
+    m &= ~RD_MORE;
+    wide = wide_reads(row);
+    far = far_list(*wide);
+    u32 last = RD_MASKS - 1;
+    while (!(wide->m[last] & ~RD_MORE) && last) last--;
+    width = far[0] ? far[far[0]] + 1 : 63 * last + 64 - (u32)__builtin_clzll(wide->m[last]);
+    room = (width + 2 * SPARE) & ~7u;   // a mask is spread from its first variable on, by eight
   }
-  need_cells((u64)width + SPARE + more);
-  V* t = fsp - ((width + 7) & ~7u);
+  need_cells((u64)room + SPARE + more);
+  V* t = fsp - room;
   c += vec::spread(m, c, t);
+  if (UNLIKELY(wide != nullptr))
+    for (u32 i = 1; i < RD_MASKS; i++) c += vec::spread(wide->m[i] & ~RD_MORE, c, t + 63 * i);
 #ifdef PLU_DEBUG
   for (u32 i = 0; i < width; i++)
-    if (i >= 63 || !((m >> i) & 1u)) t[i] = PH;
+    if (i >= RD_LISTED || !((wide ? wide->m[i / 63] : m) >> i % 63 & 1u)) t[i] = PH;
 #endif
   if (UNLIKELY(far != nullptr))
     for (u32 i = 1; i <= far[0]; i++) t[far[i]] = *c++;
@@ -1173,11 +1273,6 @@ void FK::reset_session() {
     field_rows_used = false;
   }
   for (u32 i = 0; i < WKI_COUNT; i++) wkv[i] = 0;
-  if (rd_count > (1u << 18)) {
-    memset((void*)rds, 0xFF, ((size_t)rd_mask + 1) * sizeof(RdSlot));
-    rd_count = 0;
-    fars.clear();
-  }
   LP.push(0);                       // the empty level list at offset 0
   subs.push(Sub{nullptr, 0, 0});
   // The parameters every declaration's own are renamed to: names of the

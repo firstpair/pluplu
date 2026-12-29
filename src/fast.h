@@ -284,10 +284,18 @@ struct FK {
     return *(Loose*)((char*)loose + (vec::place(key) & loose_mask));
   }
   // ---- which variables a row reads, where its own word does not say
-  struct RdSlot { u64 m; u32 row, far; };
+  // Bit i of m[k] is for variable 63 k + i. Bit 63 says that there are others
+  // further on: in the next mask, or in `fars` from `far` on. If `far` is NONE,
+  // what the row reads is not known yet, for a part of it goes beyond the masks.
+  static const u32 RD_MASKS = 4;
+  static const u32 RD_LISTED = 63 * RD_MASKS;   // variables from here on are listed
+  static const u32 RD_MOST = 1u << 13;          // rows
+  static const u64 RD_MORE = 1ull << 63;
+  struct RdSlot { u64 m[RD_MASKS]; u32 row, far; };
   RdSlot* rds = nullptr;
   u32 rd_mask = 0, rd_count = 0;
-  Vec<u32> fars;              // [n, the variables from the 63rd on that a row reads, in order]
+  u32 rd_depth = 0;
+  Vec<u32> fars;              // [n, the variables from RD_LISTED on that a row reads, in order]
   Vec<u32> far_stk, far_part, far_both;   // for finding them out
   GenMap wide_seen;           // delay storing a wide frame until its row recurs
   GenMap widths;              // exact loose variable ranges past the reader's mask
@@ -532,7 +540,7 @@ struct FK {
   V* open_frame(V v, u32 more, u64* cx);
 
   // ---- which variables a row reads. Bit i: variable i; bit 63: also some
-  // from the 63rd on, which far_reads lists.
+  // from the 63rd on, for which see wide_reads.
   FORCE_INLINE static bool reads0(u32 row) { return node_sup(G.nodes[row].w) & 1u; }
   // The row's own word shows that it has no loose variable. One that has none
   // may not show it, if there are very many binders in it.
@@ -556,11 +564,14 @@ struct FK {
   FORCE_INLINE void need_closed(u32 row) {
     if (UNLIKELY(!closed_row(row)) && reads(row) != 0) fast_fail("loose bound variable");
   }
+  NOINLINE const RdSlot* wide_masks(u32 row);
   NOINLINE const RdSlot* wide_reads(u32 row);
-  const RdSlot* find_wide(u32 row) const;
-  const u32* far_reads(u32 row) {
-    const u32 at = wide_reads(row)->far;
-    return fars.d + at;
+  RdSlot* find_wide(u32 row) const;
+  const RdSlot* put_wide(const RdSlot& s);
+  void forget_reads();
+  const u32* far_list(const RdSlot& s) const {
+    static const u32 none[1] = {0};
+    return s.m[RD_MASKS - 1] & RD_MORE ? fars.d + s.far : none;
   }
 
   // ---- evaluation (fast_eval.cpp)

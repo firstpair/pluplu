@@ -1683,6 +1683,8 @@ bool FK::check_decl(const Decl* d) {
   if (tier[0].used() > closed_limit || LP.n > (1u << 22) || subs.n > (1u << 20)) reset_session();
   else if (tier[1].used() > open_limit) reset_open();
   if (d->task >= tasks_seen) tasks_seen = d->task + 1;
+  if (UNLIKELY(rd_count > RD_MOST)) forget_reads();
+  rd_depth = 0;
   steps = 0;
   step_stop = ~0ull;
   step_hard = steps_in_all();
