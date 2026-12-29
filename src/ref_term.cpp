@@ -70,7 +70,7 @@ u64 RStore::cls_hash(u32 id) const {
 }
 
 FORCE_INLINE E RStore::add_node(u32 where, Node x, u32 let) {
-  if (n.n >= 0x0FFFFFF0u) decline("term store too large");
+  if (UNLIKELY(n.n >= most)) most < ALL ? out_of_fuel() : decline("term store too large");
   const E id = n.n;
   if (UNLIKELY(id == MANY) && when_long) when_long();
   n.push(x);

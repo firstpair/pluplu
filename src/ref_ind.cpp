@@ -108,11 +108,11 @@ struct Ind {
     const E f = S.app_fn(e);
     if (S.tag(f) == T_CONST) {
       const u32 c = S.const_name(f);
-      return c == WK.outParam || c == WK.semiOutParam ? S.app_arg(e) : e;
+      return c == K.marks.outParam || c == K.marks.semiOutParam ? S.app_arg(e) : e;
     }
     if (S.tag(f) != T_APP || S.tag(S.app_fn(f)) != T_CONST) return e;
     const u32 c = S.const_name(S.app_fn(f));
-    return c == WK.optParam || c == WK.autoParam ? S.app_arg(f) : e;
+    return c == K.marks.optParam || c == K.marks.autoParam ? S.app_arg(f) : e;
   }
   E consume_type_annotations(E e) {
     E bare = e;
@@ -137,8 +137,8 @@ struct Ind {
   void check_no_nested_aux(E e) {
     if (any(e, [&](E t) {
           u32 tg = S.tag(t);
-          if (tg == T_CONST) return K.S.names.is_prefix_of(WK.nested, S.const_name(t));
-          if (tg == T_PROJ) return K.S.names.is_prefix_of(WK.nested, S.n[t].a);
+          if (tg == T_CONST) return K.S.names.is_prefix_of(K.marks.nested, S.const_name(t));
+          if (tg == T_PROJ) return K.S.names.is_prefix_of(K.marks.nested, S.n[t].a);
           return false;
         }))
       kfail("declaration uses the reserved prefix _nested");
@@ -328,7 +328,7 @@ struct Ind {
       if (J_info->nlp != I_lvls.n) kfail("invalid nested inductive datatype, universe level count");
       E J = S.mk_const(J_name, I_lvls.d, I_lvls.n);
       E JAs = S.mk_app_n(J, args.d, I_nparams);
-      u32 auxJ_name = mk_unique_name(S.names.concat(WK.nested, J_name));
+      u32 auxJ_name = mk_unique_name(S.names.concat(K.marks.nested, J_name));
       E auxJ_type = S.instantiate_lparams(K.ci_type(J_info), J_info->lps, I_lvls.d, I_lvls.n);
       auxJ_type = instantiate_pi_params(auxJ_type, I_nparams, args.d);
       auxJ_type = S.mk_binding(false, As.d, As.n, auxJ_type);
@@ -1246,8 +1246,8 @@ struct Ind {
         next++;
         new_names.push(nn);
         // The record that states this recursor is being defined here.
-        if (nn < G.nnames && G.decl_of_name[nn] != NONE && G.decls[G.decl_of_name[nn]].kind == DK_REC)
-          K.hidden.put(nn, 1);
+        const u32 di = nn < G.nnames ? G.decl_at(nn) : NONE;
+        if (di != NONE && G.decls[di].kind == DK_REC) K.hidden.put(nn, 1);
       }
     }
     u32* all_ind = S.arena.make<u32>(orig_ntypes + 1);

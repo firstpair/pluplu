@@ -2,14 +2,11 @@
 #include "order.h"
 #include "prelude.h"
 #include "wk.h"
-#include <atomic>
 #include <initializer_list>
-#include <thread>
-#include <vector>
 
 const Decl* stored_decl(u32 name) {
   if (name >= G.nnames) return nullptr;
-  u32 di = G.decl_of_name[name];
+  u32 di = G.decl_at(name);
   if (di == NONE) return nullptr;
   const Decl* d = &G.decls[di];
   return d->safety == SAFE ? d : nullptr;
@@ -58,21 +55,6 @@ static u32 max_of(std::initializer_list<u32> xs) {
   return m;
 }
 
-template <class F> static void in_parallel(int threads, u64 n, u64 step, F&& f) {
-  std::atomic<u64> next{0};
-  auto work = [&]() {
-    for (;;) {
-      u64 lo = next.fetch_add(step);
-      if (lo >= n) break;
-      f(lo, lo + step < n ? lo + step : n);
-    }
-  };
-  std::vector<std::thread> ths;
-  if (n > step)
-    for (int i = 1; i < threads; i++) ths.emplace_back(work);
-  work();
-  for (auto& th : ths) th.join();
-}
 
 bool file_order_is_replayable(int threads) {
   // A literal counts as naming its type and all that the kernel makes of it.

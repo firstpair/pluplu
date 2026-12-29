@@ -242,8 +242,9 @@ extern Store G;
 struct Meanwhile {
   // Run f(arg, t) for all t below n, each in a thread with a stack deep enough.
   void (*run)(u32 n, void (*f)(void* arg, u32 t), void* arg) = nullptr;
-  // Do a little of it. So many records are there. False: there is nothing to do.
-  bool (*step)(u32 thread, u32 records) = nullptr;
+  // Do a little of it. So many records are there, and so many chunks of the file
+  // nobody has begun to parse. False: there is nothing to do.
+  bool (*step)(u32 thread, u32 records, u64 chunks_left) = nullptr;
 };
 // Where the time went with a large file: main tells it in one line. The times
 // are now_seconds(); waiting and parsing are added up over all threads.

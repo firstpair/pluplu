@@ -2911,6 +2911,8 @@ u32 find_name_num(u32 pre, u64 v) {
 void find_wellknown_names() { name_wellknown(G.name_cap - WK_ROOM, false); }
 
 u32 export_let_name(u32 gid) {
+  // Nobody can say before the whole file is read. Then the record has its turn.
+  if (g_meanwhile) decline("the name of a let is not known yet");
   gid = row_number(gid);
   u32 lo = 0, hi = G.nlets;
   while (lo < hi) {
@@ -3581,7 +3583,8 @@ struct Reader {
   }
   bool check_some(u32 t) {
     const u32 n = ready.load(std::memory_order_acquire);
-    return n && meanwhile->step(t, n);
+    const u64 taken = feed.next_take.load(std::memory_order_relaxed);
+    return n && meanwhile->step(t, n, taken < nchunks ? nchunks - taken : 0);
   }
 
   // To change from checking to parsing and back costs a thread what its caches

@@ -8,6 +8,26 @@
 // once, whichever kernel checks the declarations.
 #pragma once
 #include "store.h"
+#include <atomic>
+#include <thread>
+#include <vector>
+
+// f(from, to) for each piece of 0 .. n - 1 with `step` numbers, by so many threads.
+template <class F> void in_parallel(int threads, u64 n, u64 step, F&& f) {
+  std::atomic<u64> next{0};
+  auto work = [&]() {
+    for (;;) {
+      u64 lo = next.fetch_add(step);
+      if (lo >= n) break;
+      f(lo, lo + step < n ? lo + step : n);
+    }
+  };
+  std::vector<std::thread> ths;
+  if (n > step)
+    for (int i = 1; i < threads; i++) ths.emplace_back(work);
+  work();
+  for (auto& th : ths) th.join();
+}
 
 // The file's safe declaration of this name, or null.
 const Decl* stored_decl(u32 name);

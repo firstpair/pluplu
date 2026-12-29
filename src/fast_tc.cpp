@@ -1768,7 +1768,7 @@ static bool well_known(u32 name) {
 // While its constructors are checked, Lean takes a type for an axiom. Here too
 // nothing can be made of its being inductive: that takes a constructor or the
 // recursor.
-u32 FK::check_block(u32 task) {
+u32 FK::check_block(u32 task, bool early) {
   const Task& T = G.tasks[task];
   const u32 n[3] = {T.ntypes, T.nctors, T.nrecs};
   u32 at = T.first, left = n[0] + n[1] + n[2], done = 0;
@@ -1777,10 +1777,14 @@ u32 FK::check_block(u32 task) {
   if (task < tasks_seen) reset_session();
   const u64 decls = st.decls, accepted = st.accepted;   // both count whole records
   bool ok = true;
+  u64 spent = 0;
   while (ok && done < 3) {
     hidden_at = at;
-    hidden_n = left;
-    for (u32 i = 0; i < n[done] && ok; i++) ok = check_decl(&G.decls[at + i]);
+    hidden_n = early ? NONE - at : left;
+    for (u32 i = 0; i < n[done] && ok; i++) {
+      ok = check_decl(&G.decls[at + i]);
+      if (early && (spent += steps) > step_limit) ok = false;
+    }
     at += n[done];
     left -= n[done];
     done += ok;

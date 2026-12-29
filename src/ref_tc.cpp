@@ -72,7 +72,10 @@ const Decl* RK::find(u32 name) {
   if (hidden.count && hidden.has(name)) return nullptr;
   // Nor are the recursors of a block there while it is being added.
   if (cur_is_block && d->kind == DK_REC && rep_of(d) == cur_block) return nullptr;
-  if (d->task >= cur_task) saw_forward_ref = true;
+  if (d->task >= cur_task) {
+    if (early) return nullptr;
+    saw_forward_ref = true;
+  }
   return d;
 }
 

@@ -366,7 +366,7 @@ struct FK {
   bool check_decl(const Decl* d);
   // Types what the file states for an inductive block, in three steps: its
   // types, its constructors, its recursors. Returns how many of them went well.
-  u32 check_block(u32 task);
+  u32 check_block(u32 task, bool early = false);
 
   // ---- values (fast_eval.cpp)
   // The checking build looks at every number before it is used: is it one of a

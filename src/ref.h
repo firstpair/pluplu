@@ -69,6 +69,8 @@ struct RStore {
 
   // Called when a record turns out to need many terms.
   static const u32 MANY = 1u << 13;
+  static const u32 ALL = 0x0FFFFFF0u;   // no store can hold more
+  u32 most = ALL;                       // OutOfFuel beyond so many, if they are fewer
   void (*when_long)() = nullptr;
 
   void init();
@@ -259,6 +261,14 @@ struct RK {
   Overlay ov_main;
   bool quot_init = false;
   bool saw_forward_ref = false;
+  // The file is still being read: nothing from this record on is there but the
+  // block that is checked, and what is not accepted now has its turn later.
+  bool early = false;
+  // The names that a block's terms are searched for: those of WK, or while the
+  // file is read what is there of them by now. One that is not does not occur
+  // in the block either.
+  struct BlockNames { u32 nested, outParam, semiOutParam, optParam, autoParam; } marks = {};
+  void find_marks();
 
   // ---- type checker state (Lean's type_checker)
   GenMap c_infer[2], c_whnf_core, c_whnf, c_success, c_unequal, c_failure, c_unfold, c_unit_like;

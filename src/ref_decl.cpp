@@ -80,7 +80,7 @@ static void check_eq_type(RK& K) {
   kfail(why);
 }
 // Does the file state a constant of this name, be it unsafe?
-static bool mentioned(u32 name) { return name < G.nnames && G.decl_of_name[name] != NONE; }
+static bool mentioned(u32 name) { return name < G.nnames && G.decl_at(name) != NONE; }
 
 void RK::check_quot(const Decl* d) {
   u32 qnames[4] = {WK.Quot, WK.Quot_mk, WK.Quot_lift, WK.Quot_ind};
@@ -237,8 +237,18 @@ static void compare_rec(RK& K, const Decl* gen, const Decl* st) {
   }
 }
 
+void RK::find_marks() {
+  marks = {WK.nested, WK.outParam, WK.semiOutParam, WK.optParam, WK.autoParam};
+  if (!early) return;
+  static const char* const names[] = {"_nested", "outParam", "semiOutParam", "optParam", "autoParam"};
+  u32* const at = (u32*)&marks;
+  for (u32 i = 0; i < 5; i++)
+    if (const u32 id = find_name_path(names[i]); id != NONE) at[i] = id;
+}
+
 void RK::check_block(u32 task, const Decl* T, bool names_apart) {
   begin_task(task, names_apart);
+  find_marks();
   cur_is_block = true;
   cur_block = (u32)(T - G.decls);
   const u32* all = T->ext;
@@ -309,6 +319,7 @@ void RK::check_block(u32 task, const Decl* T, bool names_apart) {
     const Decl* gen = env->ds[i];
     if (gen->kind != DK_REC) continue;
     const Decl* st = stored(gen->name);
+    if (early && (!st || st->task != task)) decline("a recursor is not stated with its block");
     if (!st) continue;          // made by the kernel, not stated by the file
     if (st->kind != DK_REC) kfail("a recursor's name is declared as something else");
     compare_rec(*this, gen, st);
