@@ -2568,6 +2568,11 @@ NOINLINE bool Worker::fast_decl(const u8*& pp) {
   return true;
 }
 
+// Where a line ends shows only when it has been read, so that none can be begun
+// before the text of the one before it is there. The disk brings the text to the
+// main memory, which is far away: so it is asked for some thirty lines ahead.
+static const u32 TEXT_AHEAD = 2048;
+
 #if VEC_LAYOUT
 // Reads applications from q on as long as they are written as above, at most
 // `most` lines, which start before limit. Returns how many; q is after them.
@@ -2587,6 +2592,7 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
   u32 id = start, left = between.left;
   for (;;) {
     const vec::Text line = vec::text(x);
+    __builtin_prefetch(x + TEXT_AHEAD);
     const u32 signs = vec::after_digits(line);
     const u32 f = vec::first(signs), n = vec::first((u32)((u64)signs >> f >> 4));
     const vec::Layout& how = vec::APP.v[f * 16 + n];
@@ -2700,6 +2706,7 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
   const u8* p = q;
   for (;;) {
     const u8* x = p + START;
+    __builtin_prefetch(x + TEXT_AHEAD);
     const u64 d = vec::digits(vec::text(x));
     const u32 m = (u32)__builtin_ctzll(~d);
     const u8* y = x + m + 6;
@@ -2750,6 +2757,8 @@ void Worker::parse(const u8* begin, const u8* limit, bool first_chunk) {
   while (q < limit) {
     if (UNLIKELY(claimed - ck->next[2] < BATCH) && claimed < others_from) claim(ck->next[2]);
     for (u32 k = 0; k < BATCH && q < limit; k++) {
+      __builtin_prefetch(q + TEXT_AHEAD);
+      __builtin_prefetch(q + TEXT_AHEAD + 64);
 #if VEC_TEXT
       if (LIKELY(!g_general_only)) {
         if (const u32 n = app_lines(q, limit, BATCH - k)) {
