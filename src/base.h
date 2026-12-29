@@ -115,9 +115,6 @@ void expect_large_file();
 long large_pages_ready();
 void* reserve_pages(size_t bytes, bool large = true);
 void want_large_pages(void* p, size_t bytes);
-// How many bytes Linux can give in large pages that it has ready, after `others`
-// have got theirs. No end of them if it does not say.
-size_t large_pages_to_spare(size_t others);
 // If Linux has no large page ready it makes one, by moving other pages out of the
 // way. That takes about as long as to hand out 512 small ones, but often it finds
 // none, and tries again for the next. So the threads look now and then whether it
@@ -136,6 +133,8 @@ Range pool_range();   // where large blocks of xmalloc are
 void release_pages(void* p, size_t bytes);
 void renew_pages(void* p, size_t bytes);   // all zeros again, and the memory given back
 void populate_pages(void* p, size_t bytes);   // have the memory now; what is there stays
+// The same for memory where nothing is yet. Returns how much of it came in large pages.
+size_t populate_new_pages(void* p, size_t bytes);
 double now_seconds();
 
 // What a machine is like that one cannot log in to: nanoseconds until main

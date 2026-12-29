@@ -235,14 +235,6 @@ void want_large_pages(void* p, size_t bytes) {
 #endif
 }
 
-size_t large_pages_to_spare(size_t others) {
-  if (getenv("PLU_SMALL_PAGES")) return 0;
-  const long ready = large_pages_ready();
-  if (ready < 0) return ~(size_t)0;
-  const size_t there = (size_t)ready << 21;
-  return there > others ? there - others : 0;
-}
-
 u32 g_large_pages_off = 0;
 #ifdef __linux__
 #ifndef PR_SET_THP_DISABLE
@@ -347,6 +339,25 @@ void populate_pages(void* p, size_t bytes) {
 #else
   (void)p;
   (void)bytes;
+#endif
+}
+
+size_t populate_new_pages(void* p, size_t bytes) {
+#ifdef __linux__
+#ifndef RUSAGE_THREAD
+#define RUSAGE_THREAD 1
+#endif
+  // This thread has one page fault for each page, small or large.
+  struct rusage u;
+  getrusage(RUSAGE_THREAD, &u);
+  const long before = u.ru_minflt;
+  populate_pages(p, bytes);
+  getrusage(RUSAGE_THREAD, &u);
+  const size_t LARGE = (size_t)2 << 20, small = (size_t)(u.ru_minflt - before) * page_size();
+  return small < bytes ? (bytes - small) / (LARGE - page_size()) * LARGE : 0;
+#else
+  populate_pages(p, bytes);
+  return 0;
 #endif
 }
 

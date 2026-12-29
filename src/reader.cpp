@@ -3521,7 +3521,7 @@ struct Reader {
   // comes too early waits: see populate_pages for what it costs to look where
   // there is no page yet. The last row and the last name of the file say how many
   // there will be. This is only to have the memory ready: nothing depends on it.
-  struct Piece { u8* p; size_t bytes; u32 made; };
+  struct Piece { u8* p; size_t bytes; u32 made; size_t large; };   // large: bytes on large pages
   struct Pieces : Vec<Piece> {
     std::atomic<u32> next{0};
     std::atomic<u32> whole{0};   // all before this one are made
@@ -3532,7 +3532,7 @@ struct Reader {
       for (uintptr_t at = (uintptr_t)p, to; at < end; at = to) {
         to = (at / STEP + 1) * STEP;
         if (to > end) to = end;
-        push(Piece{(u8*)at, (size_t)(to - at), 0});
+        push(Piece{(u8*)at, (size_t)(to - at), 0, 0});
       }
     }
     // The pages of one more; false if all are made or being made.
@@ -3540,7 +3540,7 @@ struct Reader {
       if (next.load(std::memory_order_relaxed) >= n) return false;
       const u32 i = next.fetch_add(1);
       if (i >= n) return false;
-      populate_pages(d[i].p, d[i].bytes);
+      d[i].large = populate_new_pages(d[i].p, d[i].bytes);
       __atomic_store_n(&d[i].made, 1u, __ATOMIC_RELEASE);
       return true;
     }
@@ -3584,19 +3584,14 @@ struct Reader {
     tables.add((void*)g_copies.slot, g_copies.bytes);
     tables.add((void*)g_lists.slot, (size_t)(g_lists.mask + 1) * 8);
     tables.add((void*)g_params.slot, (size_t)(g_params.mask + 1) * 8);
-    // Large pages are worth most where one looks all over the place. The rows are
-    // most of the memory, but a thread mostly reads them where it has just been. So
-    // where there are few, the rows get what the texts, the tables, the names and the
-    // threads leave. But the first ones, one of 21, always have some: they are what
-    // the rest of the file is made of. In Mathlib five of eight reads of a row whose
-    // page is not known to the processor go there.
+    // Large pages are worth most where one looks all over the place, and they are
+    // made faster than so many small ones. So all rows ask for them, until Linux tries
+    // too often in vain to put some together: see mind_large_pages. It is the first
+    // rows that matter most, and they get theirs first: they are what the rest of the
+    // file is made of. In Mathlib three of four reads of a row whose page is not known
+    // to the processor go to the first eighth.
     const size_t all = (size_t)rows_there * sizeof(Row);
-    if (all >= ((size_t)4 << 20)) {
-      const size_t others = g_copies.bytes + feed.mem.bytes + (size_t)(size / 24) + workers.size() * ((size_t)50 << 20);
-      const size_t spare = large_pages_to_spare(others), first = all / 64 * 3, most = spare > first ? spare : first;
-      g_times.rows_large = most < all ? most : all;
-      want_large_pages((void*)G.nodes.p, (size_t)g_times.rows_large);
-    }
+    want_large_pages((void*)G.nodes.p, all);
     g_times.rows = all;
     rows.add((void*)G.nodes.p, all);
     if (!names_there) return;
@@ -3604,6 +3599,31 @@ struct Reader {
     g_name_room = (G.name_index_mask >> 2) * 3;
     tables.add((void*)G.name_index, ((size_t)G.name_index_mask + 1) * 8);
     tables.add((void*)G.names, (size_t)names_there * sizeof(NameEnt));
+  }
+
+  // For the report: which rows are on large pages.
+  void tell_pages() const {
+    u64 part[32][2] = {}, at = 0;
+    Times::Stretch now[2];
+    for (u32 i = 0; i < rows.n; i++) {
+      const Piece& x = rows.d[i];
+      for (u64 k = at * 32 / (g_times.rows + 1); k <= (at + x.bytes - 1) * 32 / (g_times.rows + 1); k++) {
+        part[k][0] += x.bytes;
+        part[k][1] += x.large;
+      }
+      g_times.rows_large += x.large;
+      // The first and the last piece may be small ones, and end where no large page does.
+      const bool is[2] = {x.large == 0, x.large == Pieces::STEP};
+      for (int l = 0; l < 2; l++) {
+        if (!is[l]) now[l] = {};
+        else if (now[l].bytes == 0) now[l].at = at;
+        if (is[l]) now[l].bytes += x.bytes;
+        Times::Stretch& longest = l ? g_times.on_large : g_times.on_small;
+        if (now[l].bytes > longest.bytes) longest = now[l];
+      }
+      at += x.bytes;
+    }
+    for (u32 k = 0; k < 32; k++) g_times.large_where[k] = (char)('0' + (part[k][0] ? part[k][1] * 9 / part[k][0] : 0));
   }
 
   // ---- a file on a disk (see Feed) ------------------------------------------
@@ -4156,6 +4176,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   g_lists.close();
   g_params.close();
   double t1 = now_seconds();
+  R.tell_pages();
   g_times.bytes = R.size;
   g_times.from_disk = R.cold;
   g_times.last_chunk = R.feed.last_at;

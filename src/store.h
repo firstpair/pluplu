@@ -272,7 +272,10 @@ struct Times {
   u64 free_at_first = 0;
   long ready_at_first = -1;             // large_pages_ready
   u32 there = 0, looks = 0;             // so many of the places looked at in the file were in memory
-  u64 rows = 0, rows_large = 0;         // bytes for rows, and for how many of them large pages were wanted
+  u64 rows = 0, rows_large = 0;         // bytes for rows, and how many of them are on large pages
+  char large_where[33] = "";            // the same for each of 32 parts: 0 none, 9 all
+  // The longest stretches of rows on large pages and on small ones: where they begin, and bytes.
+  struct Stretch { u64 at = 0, bytes = 0; } on_large, on_small;
 };
 extern Times g_times;
 
