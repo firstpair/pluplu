@@ -640,7 +640,7 @@ void prelude_print_closure(const char* dotted) {
       if (m && memcmp(f.digs[*m - 1].b, c.name.b, 16) == 0 && G.decl_of_name[n] != NONE) {
         char* s = name_to_string(n);
         printf("%s %.16s %u\n", s, hex, (unsigned)G.decls[G.decl_of_name[n]].kind);
-        free(s);
+        xfree(s);
         break;
       }
     }

@@ -231,7 +231,7 @@ static void mul_any(u64* r, const u64* a, size_t an, const u64* b, size_t bn, u3
   u64* t = s + kara_scratch(bn);          // 2 bn limbs for one partial product
   if (an == bn) {
     kara(r, a, b, bn, s);
-    free(s);
+    xfree(s);
     return;
   }
   memset(r, 0, (an + bn) * 8);
@@ -249,9 +249,9 @@ static void mul_any(u64* r, const u64* a, size_t an, const u64* b, size_t bn, u3
     mul_any(u, b, bn, a + off, rem);
     u64 c = add_n(r + off, r + off, u, rem + bn);
     (void)c;                               // the product fits in an + bn limbs
-    free(u);
+    xfree(u);
   }
-  free(s);
+  xfree(s);
 }
 
 // 128 by 64 division for a normalized divisor (top bit set) and hi < d.
@@ -372,7 +372,7 @@ static void divrem(u64* q, u64* r, const u64* a, size_t an, const u64* b, size_t
     q[j] = qhat;
   }
   rshift(r, un, bn, s);
-  free(un);
+  xfree(un);
 }
 
 // ---------------------------------------------------------------------------
@@ -466,7 +466,7 @@ static size_t dec_split(u64* out, const u8* s, size_t len, PowTen* pows, int lev
       if (c) out[n++] = c;
     }
   }
-  free(hi);
+  xfree(hi);
   return n;
 }
 
@@ -478,7 +478,7 @@ const BN* bn_from_decimal(Arena& A, const u8* s, size_t len) {
     u64* tmp = (u64*)xmalloc(cap * 8);
     size_t n = dec_simple(tmp, s, len);
     const BN* r = bn_from_limbs(A, tmp, n);
-    free(tmp);
+    xfree(tmp);
     return r;
   }
   // powers 10^(19 * 2^k)
@@ -499,9 +499,9 @@ const BN* bn_from_decimal(Arena& A, const u8* s, size_t len) {
   u64* tmp = (u64*)xmalloc((cap + 4) * 8);
   size_t n = dec_split(tmp, s, len, pows, level);
   const BN* r = bn_from_limbs(A, tmp, n);
-  free(tmp);
-  for (int k = 0; k < level; k++) free(pows[k].d);
-  free(pows);
+  xfree(tmp);
+  for (int k = 0; k < level; k++) xfree(pows[k].d);
+  xfree(pows);
   return r;
 }
 
@@ -601,7 +601,7 @@ void bn_divmod(Arena& A, const BN* a, const BN* b, const BN** qo, const BN** ro)
     u64 rem = divrem_1(q, a->d, a->n, b->d[0]);
     if (qo) *qo = bn_from_limbs(A, q, a->n);
     if (ro) *ro = bn_from_u64(A, rem);
-    free(q);
+    xfree(q);
     return;
   }
   size_t qn = (size_t)a->n - b->n + 1;
@@ -610,7 +610,7 @@ void bn_divmod(Arena& A, const BN* a, const BN* b, const BN** qo, const BN** ro)
   divrem(q, r, a->d, a->n, b->d, b->n);
   if (qo) *qo = bn_from_limbs(A, q, qn);
   if (ro) *ro = bn_from_limbs(A, r, b->n);
-  free(q);
+  xfree(q);
 }
 
 const BN* bn_div(Arena& A, const BN* a, const BN* b) {
@@ -675,7 +675,7 @@ const BN* bn_gcd(Arena& A, const BN* a, const BN* b) {
     u64 yv = y->d[0];
     u64* q = (u64*)xmalloc((size_t)x->n * 8);
     q0 = divrem_1(q, x->d, x->n, yv);
-    free(q);
+    xfree(q);
     res = bn_from_u64(A, gcd64(yv, q0));
   }
   T.free_all();
@@ -846,7 +846,7 @@ char* bn_to_decimal(const BN* a) {
       if (n == 0 && rem == 0) break;
     }
   }
-  free(t);
+  xfree(t);
   memmove(buf, buf + pos, cap - pos);
   return buf;
 }

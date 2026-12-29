@@ -2,6 +2,7 @@
 #include "base.h"
 #include "store.h"
 #include <atomic>
+#include <mutex>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -50,15 +51,94 @@ void set_stack_limit(size_t stack_size) {
   g_stack_limit = here - (stack_size - reserve);
 }
 
+// malloc has small pages for a block of 256 KB, and new ones for each. In a large
+// file two page faults of three were for these, and when the process ends, one
+// thread gives all pages back, one by one. So there blocks up to 16 MB come from
+// one place with large pages. A block that is freed is kept for the next of its
+// size, and from each power of two to the next there are only four sizes.
+namespace {
+struct Pool {
+  static const size_t LEAST = (size_t)1 << 18, MOST = (size_t)1 << 24, UNIT = LEAST / 4, ROOM = (size_t)1 << 34;
+  static const u32 SIZES = 25;
+  struct Block { Block* next; };
+  char* room = nullptr;   // from before there are other threads; null for a small file
+  std::mutex mutex;       // for what follows
+  size_t used = 0;
+  Block* kept[SIZES] = {};
+  u8 size_of[ROOM / UNIT] = {};   // of the block that begins there
+
+  static size_t bytes_of(u32 size) { return UNIT * (4 + size % 4) << size / 4; }
+  bool is_for(size_t n) const { return room && n >= LEAST && n <= MOST; }
+  bool has(const void* p) const { return room && (uintptr_t)p - (uintptr_t)room < ROOM; }
+  // Nobody is to count on what a new block holds, or look at one that is freed.
+  static void spoil(void* p, u32 size) {
+#ifdef PLU_DEBUG
+    memset(p, 0xEB, bytes_of(size));
+#else
+    (void)p;
+    (void)size;
+#endif
+  }
+  // Null if all room is used.
+  void* take(size_t n) {
+    u32 size = 0;
+    while (bytes_of(size) < n) size++;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (Block* const b = kept[size]) {
+      kept[size] = b->next;
+      spoil(b, size);
+      return b;
+    }
+    const size_t at = used, bytes = bytes_of(size);
+    if (bytes > ROOM - at) return nullptr;
+    used += bytes;
+    size_of[at / UNIT] = (u8)size;
+    spoil(room + at, size);
+    return room + at;
+  }
+  void give(void* p) {
+    const size_t at = (size_t)((char*)p - room);
+    std::lock_guard<std::mutex> lock(mutex);
+    DCHECK(at % UNIT == 0 && at < used);
+    const u32 size = size_of[at / UNIT];
+    spoil(p, size);
+    Block* const b = (Block*)p;
+    b->next = kept[size];
+    kept[size] = b;
+  }
+};
+Pool g_pool;
+bool g_large_file = false;
+}  // namespace
+
+void expect_large_file() {
+  g_large_file = true;
+#ifndef PLU_ASAN   // it knows where a block of malloc ends
+  if (!g_pool.room) g_pool.room = (char*)reserve_pages(Pool::ROOM);
+#endif
+}
+
 void* xmalloc(size_t n) {
-  void* p = malloc(n ? n : 1);
+  void* p = g_pool.is_for(n) ? g_pool.take(n) : nullptr;
+  if (!p) p = malloc(n ? n : 1);
   if (!p) decline("out of memory");
   return p;
 }
 
-void* xrealloc(void* p, size_t n) {
-  void* q = realloc(p, n ? n : 1);
-  if (!q) decline("out of memory");
+void xfree(void* p) {
+  if (g_pool.has(p)) g_pool.give(p);
+  else free(p);
+}
+
+void* xrealloc(void* p, size_t had, size_t n) {
+  if (!g_pool.has(p) && !g_pool.is_for(n)) {
+    void* const q = realloc(p, n ? n : 1);
+    if (!q) decline("out of memory");
+    return q;
+  }
+  void* const q = xmalloc(n);
+  if (p) memcpy(q, p, had < n ? had : n);
+  xfree(p);
   return q;
 }
 
@@ -133,10 +213,11 @@ u64 memory_free() {
 }
 
 // All large arrays are filled from one end and read all over.
+static const size_t LARGE_ENOUGH = (size_t)4 << 20;
 void want_large_pages(void* p, size_t bytes) {
 #ifdef MADV_HUGEPAGE
   static const bool off = getenv("PLU_SMALL_PAGES") != nullptr;
-  if (bytes >= ((size_t)4 << 20) && !off) madvise(p, bytes, MADV_HUGEPAGE);
+  if (bytes >= LARGE_ENOUGH && !off) madvise(p, bytes, MADV_HUGEPAGE);
 #else
   (void)p;
   (void)bytes;
@@ -165,8 +246,12 @@ void* reserve_pages(size_t bytes, bool large) {
 #ifdef MAP_NORESERVE
   flags |= MAP_NORESERVE;
 #endif
-  char* p = (char*)mmap(nullptr, len + page_size(), PROT_READ | PROT_WRITE, flags, -1, 0);
+  // In a large file from where a large page begins: what comes before the first
+  // of these would be on small ones.
+  const size_t edge = g_large_file && len >= LARGE_ENOUGH ? (size_t)2 << 20 : page_size();
+  char* p = (char*)mmap(nullptr, len + edge, PROT_READ | PROT_WRITE, flags, -1, 0);
   if (p == MAP_FAILED) decline("cannot reserve %zu bytes", bytes);
+  p = (char*)(((uintptr_t)p + edge - 1) & ~(uintptr_t)(edge - 1));
   if (large) want_large_pages(p, len);
 #ifdef PLU_DEBUG
   CHECK(mprotect(p + len, page_size(), PROT_NONE) == 0);
@@ -315,7 +400,7 @@ void Arena::free_all() {
   while (spare) {
     Blk* b = spare;
     spare = b->next;
-    free(b);
+    xfree(b);
   }
 }
 
@@ -369,7 +454,7 @@ u64 hash_bytes(const u8* p, size_t n, u64 seed) {
 }
 
 void Map64::init(u32 cap_pow2) {
-  free(t);
+  xfree(t);
   if (cap_pow2 < 16) cap_pow2 = 16;
   t = (Slot*)xmalloc((size_t)cap_pow2 * sizeof(Slot));
   memset((void*)t, 0, (size_t)cap_pow2 * sizeof(Slot));
@@ -397,7 +482,7 @@ void Map64::grow() {
       count++;
     }
   }
-  free(old);
+  xfree(old);
 }
 
 void GenMap::clear() {
@@ -426,11 +511,11 @@ void GenMap::grow() {
     t[j] = old[i];
     t[j].gen = gen;
   }
-  free(old);
+  xfree(old);
 }
 
 void IdTable::init(u32 cap_pow2) {
-  free(t);
+  xfree(t);
   t = (Slot*)xmalloc((size_t)cap_pow2 * sizeof(Slot));
   memset((void*)t, 0, (size_t)cap_pow2 * sizeof(Slot));
   mask = cap_pow2 - 1;

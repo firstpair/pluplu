@@ -173,7 +173,7 @@ static void check_by_kernels(WorkerState& W, u32 t) {
       if (g_trace) {
         char* n = name_to_string(G.decls[T.first].name);
         fprintf(stderr, "fast kernel gave up after %.3fs: %s: %s\n", (double)(t1 - t0) * 1e-9, n, why);
-        free(n);
+        xfree(n);
       }
     }
     if (!done) K.check_task(t, typed);
@@ -211,7 +211,7 @@ static void run_task(WorkerState& W, u32 t) {
   if (g_verbose) {
     char* n = K.failed_decl ? name_to_string(K.failed_decl->name) : nullptr;
     fprintf(stderr, "declined: %s: %s\n", n ? n : "?", g_decline_msg);
-    free(n);
+    xfree(n);
   }
   g_declined.store(true);
 }
@@ -365,7 +365,7 @@ static int report_both(const pthread_attr_t* attr) {
     } else if (r == R_REJECT && g_verbose) {
       fprintf(stderr, "rejected: record %u: %s: %s\n", t, n, R.msg);
     }
-    free(n);
+    xfree(n);
   }
   // tools/fuzz.py reads this line.
   fprintf(stderr,
@@ -647,7 +647,7 @@ static void print_totals(WorkerState* ws, int n) {
   if (sum.slowest_task != NONE) {
     char* nm = name_to_string(G.decls[G.tasks[sum.slowest_task].first].name);
     fprintf(stderr, "slowest: %s %.3fs\n", nm, (double)sum.slowest_ns * 1e-9);
-    free(nm);
+    xfree(nm);
   }
 }
 

@@ -3822,6 +3822,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   R.size = (u64)st.st_size;
   G.file_size = R.size;
   if (threads < 1) threads = 1;
+  if (R.size >= LARGE_FILE || getenv("PLU_POOL")) expect_large_file();   // PLU_POOL: testing
   if (R.size >= LARGE_FILE) {
     g_times.at_first = memory_counts();
     g_times.free_at_first = memory_free();

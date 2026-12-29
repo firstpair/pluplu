@@ -65,10 +65,10 @@ extern thread_local char g_decline_msg[160];
 // the functions that need this check are the busiest. Only the address
 // sanitizer may keep a local somewhere else.
 #if defined(__SANITIZE_ADDRESS__)
-#define STACK_BY_FRAME 1
+#define PLU_ASAN 1
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer)
-#define STACK_BY_FRAME 1
+#define PLU_ASAN 1
 #endif
 #endif
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
@@ -79,7 +79,7 @@ extern thread_local char g_decline_msg[160];
 #endif
 #endif
 FORCE_INLINE bool stack_below(const char* limit) {
-#ifdef STACK_BY_FRAME
+#ifdef PLU_ASAN
   return (uintptr_t)__builtin_frame_address(0) < (uintptr_t)limit;
 #else
   char here;
@@ -104,7 +104,12 @@ void set_stack_limit(size_t stack_size);
 #endif
 
 void* xmalloc(size_t n);
-void* xrealloc(void* p, size_t n);
+void* xrealloc(void* p, size_t had, size_t n);   // had: bytes in use so far
+void xfree(void* p);
+// To be said before there are other threads: this file is large. From here on what
+// is asked for comes in large pages where it can. In a small file to clear one of
+// these would take longer than what is done there.
+void expect_large_file();
 // Reserve zeroed address space; pages are committed on first touch. Large pages
 // are asked for if there is reason to think that they will be filled.
 long large_pages_ready();
@@ -167,7 +172,7 @@ template <class T> struct Vec {
   Vec() {}
   Vec(const Vec&) = delete;
   Vec& operator=(const Vec&) = delete;
-  ~Vec() { free(d); }
+  ~Vec() { xfree(d); }
   // By value: the argument may be an element of this very array.
   FORCE_INLINE void push(T v) {
     if (UNLIKELY(n == cap)) grow(n + 1);
@@ -195,7 +200,7 @@ template <class T> struct Vec {
     size_t c = cap ? (size_t)cap * 2 : 8;
     if (c < want) c = want;
     if (c > 0xFFFFFFF0u) decline("array too large");
-    d = (T*)xrealloc((void*)d, c * sizeof(T));
+    d = (T*)xrealloc((void*)d, cap * sizeof(T), c * sizeof(T));
     cap = (u32)c;
   }
   void append(const T* src, size_t count) {
@@ -203,7 +208,7 @@ template <class T> struct Vec {
     if (count) memcpy((void*)(d + n), src, count * sizeof(T));
     n += (u32)count;
   }
-  void release() { free(d); d = nullptr; n = cap = 0; }
+  void release() { xfree(d); d = nullptr; n = cap = 0; }
 };
 
 // ---------------------------------------------------------------------------
@@ -231,7 +236,7 @@ struct Map64 {
   Map64() {}
   Map64(const Map64&) = delete;
   Map64& operator=(const Map64&) = delete;
-  ~Map64() { free(t); }
+  ~Map64() { xfree(t); }
   void init(u32 cap_pow2);
   void clear();
   void grow();
@@ -280,7 +285,7 @@ struct GenMap {
   GenMap() {}
   GenMap(const GenMap&) = delete;
   GenMap& operator=(const GenMap&) = delete;
-  ~GenMap() { free(t); }
+  ~GenMap() { xfree(t); }
   void clear();
   void grow();
   FORCE_INLINE u32* find(u64 k) {
@@ -326,7 +331,7 @@ struct IdTable {
   IdTable() {}
   IdTable(const IdTable&) = delete;
   IdTable& operator=(const IdTable&) = delete;
-  ~IdTable() { free(t); }
+  ~IdTable() { xfree(t); }
   void clear();
   void init(u32 cap_pow2);
   // The id whose entry satisfies eq, or NONE. *where is the slot to give to
@@ -360,7 +365,7 @@ struct IdTable {
         t[j].gen = gen;
         t[j].v = old[i].v;
       }
-      free(old);
+      xfree(old);
     }
   }
 };

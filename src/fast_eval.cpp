@@ -35,7 +35,7 @@ void HTab::init(u32 cap_pow2) {
 
 void HTab::clear() {
   if ((u64)mask + 1 > (u64)base_cap * 4) {
-    free(t);
+    xfree(t);
     init(base_cap);
     return;
   }
@@ -57,7 +57,7 @@ void HTab::grow() {
     while (t[j].id) j = (j + 1) & mask;
     t[j] = old[i];
   }
-  free(old);
+  xfree(old);
 }
 
 static FORCE_INLINE u64 hstep(u64 h, u64 x) {
@@ -123,7 +123,7 @@ void FK::grow_tab(Tier& T) {
     while (T.tab[i]) i = (i + 1) & T.mask;
     T.tab[i] = old[j];
   }
-  free(old);
+  xfree(old);
 }
 
 // The lines for values whose newest part is one of the units from..to-1, and at
@@ -155,7 +155,7 @@ void FK::clear_tier(Tier& T) {
   T.made = 0;
   T.nblocks = 0;
   if (32 - T.shift > T.base_bits + 1) {
-    free(T.tab);
+    xfree(T.tab);
     tab_init(T, T.base_bits);
     return;
   }
@@ -676,7 +676,7 @@ FORCE_INLINE FK::RdSlot* FK::find_wide(u32 row) const {
 void FK::forget_reads() {
   if (rd_mask >= 4 * RD_MOST) {   // a declaration had very many of its own
     rd_mask = 4 * RD_MOST - 1;
-    free(rds);
+    xfree(rds);
     rds = (RdSlot*)xmalloc(((size_t)rd_mask + 1) * sizeof(RdSlot));
   }
   memset((void*)rds, 0xFF, ((size_t)rd_mask + 1) * sizeof(RdSlot));
@@ -700,7 +700,7 @@ const FK::RdSlot* FK::put_wide(const RdSlot& s) {
       while (rds[k].row != NONE) k = (k + 1) & rd_mask;
       rds[k] = old[j];
     }
-    free(old);
+    xfree(old);
   }
   u32 i = wide_place(s.row, rd_mask);
   while (rds[i].row != NONE) i = (i + 1) & rd_mask;
