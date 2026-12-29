@@ -171,23 +171,35 @@ template <class T> FORCE_INLINE T get_field(const T& src) { return __atomic_load
 // What a row's parts tell about it: its attributes, the variables that it
 // reads, and which row it is a copy of (store.h). All of it is worked out while
 // the row is written, or later if a part is in a chunk that another thread is
-// still at. Several threads may do the same row at once: they find the same.
+// still at. One thread does it, whoever comes first.
 
 // The first row of each class of copies is found through the newest class
 // among those of its parts, whose own first row links to the first class made
 // so, and an application to the second as well. That settles nearly all: a term
 // is mostly the only one to be made of its newest part, and the links of a
 // copied term lie together as its rows do. The others are in a table.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define PLU_TSAN 1
+#endif
+#endif
+#ifdef PLU_DEBUG
+// For tests: with PLU_HASH=N only the N lowest bits of a hash's upper half count
+// in the table of copies. So nearly all that is there looks the same, or like nothing.
+const u64 g_hash_bits = getenv("PLU_HASH") ? ((u64)1 << (32 + atoi(getenv("PLU_HASH")) % 32)) - 1 : ~(u64)0;
+#endif
 struct CopyTable {
-  std::atomic<u64>* slot = nullptr;   // hash << 32 | row + 1
-  u64 mask = 0;
+  // Lines of eight places. Each place holds hash << 32 | row + 1. Those of a
+  // line are filled one after the other, in an order that is the same for all.
+  std::atomic<u64>* slot = nullptr;
+  u64 mask = 0;                       // of lines
   size_t bytes = 0;
-  static const u32 NEAR = 8, FAR = 32;
+  static const u32 LINE = 8, FAR = 4;   // how many lines are tried far away
 
   void open(u64 file_size) {
     u64 n = 1024;
     while (n < file_size / 480) n <<= 1;   // in Mathlib a third of them is used in the end
-    mask = n - 1;
+    mask = n / LINE - 1;
     bytes = (size_t)n * 8;
     slot = (std::atomic<u64>*)reserve_pages(bytes);
   }
@@ -195,22 +207,62 @@ struct CopyTable {
     release_pages((void*)slot, bytes);
     slot = nullptr;
   }
-  // The row among those with this hash for which is(row) holds; if there is
-  // none, `id`, which is put in; NONE if there is no room.
-  template <class F> FORCE_INLINE u32 find_or_put(u64 h, u64 near, u32 id, F&& is) {
-    u64 i = near + (h & (NEAR - 1));
-    for (u32 k = 0; k < NEAR + FAR; k++) {
-      if (k == NEAR) i = h >> 20;
-      std::atomic<u64>& s = slot[i++ & mask];
-      u64 x = s.load(std::memory_order_acquire);
+  // Which places of a line have this hash, and which are free.
+  struct Look {
+    u32 same, none;
+  };
+#if defined(__AVX2__) && !defined(PLU_TSAN)
+  // The processor compares all at once, and has them in this order then. What
+  // it finds is looked at once more: this is only where to look.
+  static FORCE_INLINE u32 place(u32 k) {
+    static const u8 AT[LINE] = {0, 1, 4, 5, 2, 3, 6, 7};
+    return AT[k];
+  }
+  static FORCE_INLINE Look look(const std::atomic<u64>* line, u32 h) {
+    const __m256 p = _mm256_load_ps((const float*)line), q = _mm256_load_ps((const float*)(line + 4));
+    const __m256i hashes = _mm256_castps_si256(_mm256_shuffle_ps(p, q, 0xdd)), rows = _mm256_castps_si256(_mm256_shuffle_ps(p, q, 0x88));
+    const u32 same = (u32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(hashes, _mm256_set1_epi32((int)h))));
+    const u32 none = (u32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(rows, _mm256_setzero_si256())));
+    return {same & ~none, none};   // a hash may be 0
+  }
+#else
+  static FORCE_INLINE u32 place(u32 k) { return k; }
+  static FORCE_INLINE Look look(const std::atomic<u64>* line, u32 h) {
+    Look l{0, 0};
+    for (u32 k = 0; k < LINE; k++) {
+      const u64 x = line[k].load(std::memory_order_acquire);
       if (!x) {
-        if (s.compare_exchange_strong(x, (h >> 32 << 32) | (id + 1), std::memory_order_acq_rel)) return id;
+        l.none = ((1u << LINE) - 1) >> k << k;
+        break;
       }
-      if (x >> 32 != h >> 32) continue;
-      const u32 r = (u32)x - 1;
-      if (r == id || is(r)) return r;
+      l.same |= (u32)((u32)(x >> 32) == h) << k;
     }
-    return NONE;
+    return l;
+  }
+#endif
+  // The row among those with this hash for which is(row) holds; if there is
+  // none, `id`, which is put in if there is room. The first line that is tried
+  // is `near`.
+  template <class F> FORCE_INLINE u32 find_or_put(u64 h, u64 near, u32 id, F&& is) {
+#ifdef PLU_DEBUG
+    h &= g_hash_bits;
+#endif
+    for (u32 t = 0; t <= FAR; t++) {
+      std::atomic<u64>* const line = slot + ((t ? (h >> 20) + t : near) & mask) * LINE;
+      Look l = look(line, (u32)(h >> 32));
+      for (; l.same; l.same &= l.same - 1) {
+        const u32 r = (u32)line[place((u32)__builtin_ctz(l.same))].load(std::memory_order_acquire) - 1;
+        if (LIKELY(is(r))) return r;
+      }
+      for (; l.none; l.none &= l.none - 1) {
+        u64 x = 0;
+        if (LIKELY(line[place((u32)__builtin_ctz(l.none))].compare_exchange_strong(x, (h >> 32 << 32) | (id + 1), std::memory_order_acq_rel))) return id;
+        // Another thread has just taken the place, maybe for the same.
+        const u32 r = (u32)x - 1;
+        if (x >> 32 == h >> 32 && is(r)) return r;
+      }
+    }
+    return id;
   }
 };
 CopyTable g_copies;
@@ -302,7 +354,7 @@ FORCE_INLINE u64 mask_of(u32 id) { return mask_of(id, get_field(G.nodes[id].w));
 
 // What a row is made of: the classes of its parts (for a projection the name
 // and the field in place of the first two), the variables that they read as
-// seen from the row, and whether a binder's body reads what it binds.
+// seen from the row, and whether the body of a `let` reads what it binds.
 struct Parts {
   u32 ca, cb, cc;
   u32 inner;
@@ -327,28 +379,16 @@ FORCE_INLINE bool same_order(Parts p, Parts q) {
   }
 }
 
-// Is row q of this kind and made of these parts?
+// Is row q a `let`, a projection or a mark (TAG), and made of these parts?
 template <u32 TAG> FORCE_INLINE bool same_row(u32 q, const Parts& p) {
   const Row& r = G.nodes[q];
   if (node_tag(get_field(r.w)) != TAG) return false;
   if (TAG == T_PROJ) return r.a == p.ca && r.b == p.cb && is_class(r.c, p.cc);
   if (!is_class(r.a, p.ca)) return false;
   if (TAG == T_MDATA) return true;
-  if (!is_class(r.b, p.cb)) return false;
-  Parts o;
-  o.x = mask_of(r.a);
-  o.y = mask_of(r.b);
-  o.z = 0;
-  if (TAG == T_LAM || TAG == T_PI) {
-    if ((o.y & 1) != p.inner) return false;
-    o.y >>= 1;
-  } else if (TAG == T_LET) {
-    if (!is_class(r.c, p.cc)) return false;
-    o.z = mask_of(r.c);
-    if ((o.z & 1) != p.inner) return false;
-    o.z >>= 1;
-  }
-  return same_order(p, o);
+  if (!is_class(r.b, p.cb) || !is_class(r.c, p.cc)) return false;
+  const u64 z = mask_of(r.c);
+  return (z & 1) == p.inner && same_order(p, Parts{0, 0, 0, 0, mask_of(r.a), mask_of(r.b), z >> 1});
 }
 
 // A row has room for a link to one that is made of it, in `rep`, if it is no copy
@@ -358,22 +398,10 @@ template <u32 TAG> FORCE_INLINE bool same_row(u32 q, const Parts& p) {
 // is looked for need not be looked at; and they may be anywhere, in no cache.
 const u32 MARK_BITS = 6;
 const u32 MIDDLE = 1u << (31 - MARK_BITS);   // the other row may be before this one, if a copy was made of a later row
-template <class Mask> FORCE_INLINE u32 parts_mark(u32 tag, u32 ca, u32 cb, u32 cc, u32 inner, Mask x, Mask y) {
-#if defined(__BMI2__)
-  // The variables numbered without gaps: all there is to know about their order.
-  const Mask u = x | y;
-  if constexpr (sizeof(Mask) == 4) {
-    ca += _pext_u32(x, u);
-    cb += _pext_u32(y, u);
-  } else {
-    ca += (u32)_pext_u64(x, u);
-    cb += (u32)_pext_u64(y, u);
-  }
-#else
-  ca += (x & y) != 0;
-  cb += x > y;
-#endif
-  return (ca * 0x9E3779B1u + cb * 0x85EBCA77u + cc * 0xC2B2AE3Du + tag * 0x27D4EB2Fu + (inner << 31)) >> (32 - MARK_BITS);
+FORCE_INLINE u32 parts_mark(u32 tag, const Parts& p) {
+  // Of the variables only what is the same for every copy, and cheap.
+  return ((p.ca + ((p.x & p.y) != 0)) * 0x9E3779B1u + (p.cb + (p.x > p.y)) * 0x85EBCA77u + p.cc * 0xC2B2AE3Du +
+          tag * 0x27D4EB2Fu + (p.inner << 31)) >> (32 - MARK_BITS);
 }
 FORCE_INLINE u32 make_link(u32 hang, u32 id, u32 mark) { return (id - hang + MIDDLE) << MARK_BITS | mark; }
 // Can there be a link from hang to id? They may be too far from each other.
@@ -381,9 +409,10 @@ FORCE_INLINE bool in_reach(u32 hang, u32 id) { return id - hang + MIDDLE - 1 < 2
 FORCE_INLINE u32 linked_row(u32 hang, u32 link) { return hang - MIDDLE + (link >> MARK_BITS); }
 FORCE_INLINE bool same_mark(u32 x, u32 y) { return !((x ^ y) & ((1u << MARK_BITS) - 1)); }
 
+// Where to look in the table first: near what is made of the same row.
+FORCE_INLINE u64 near_place(u32 hang, u64 h) { return (hang == VARIABLE ? h >> 24 : (u64)hang >> 5) + (h & 1); }
 template <u32 TAG> NOINLINE u32 copy_in_table(u32 id, u32 hang, const Parts& p) {
   u64 h = ((u64)p.ca << 32 | p.cb) * 0x9E3779B97F4A7C15ull;
-  // Of the variables only what is the same for every copy, and cheap.
   const u64 u = p.x | p.y | p.z, both = p.x & (p.y | p.z);
   const u64 low = u & (0 - u);
   h = (h ^ (h >> 29) ^ ((u64)p.cc << 8 | TAG << 1 | p.inner)) * 0xD6E8FEB86659FD93ull;
@@ -391,22 +420,20 @@ template <u32 TAG> NOINLINE u32 copy_in_table(u32 id, u32 hang, const Parts& p) 
                         (u64)(p.x > p.y) << 3 | (u64)((both & (both - 1)) != 0) << 4)) *
       0xC2B2AE3D27D4EB4Full;
   h ^= h >> 32;
-  const u64 near = hang == VARIABLE ? h >> 24 : (u64)hang >> 2;
-  const u32 r = g_copies.find_or_put(h, near, id, [&](u32 q) { return same_row<TAG>(q, p); });
-  return r == NONE || r == id ? id : complete(r);
+  const u32 r = g_copies.find_or_put(h, near_place(hang, h), id, [&](u32 q) { return same_row<TAG>(q, p); });
+  return r == id ? id : complete(r);
 }
 
 // The first copy of row `id`, or `id` itself if this is the first; `hang` is
 // the newest class among those of its parts, which are ready.
 template <u32 TAG> FORCE_INLINE u32 copy_of(u32 id, u32 hang, const Parts& p) {
   if (LIKELY(hang != VARIABLE)) {
-    const u32 mine = make_link(hang, id, parts_mark(TAG, p.ca, p.cb, p.cc, p.inner, p.x, p.y));
+    const u32 mine = make_link(hang, id, parts_mark(TAG, p));
     for (u32* link = &G.nodes[hang].rep;; link = &G.nodes[hang].c) {
       u32 q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
       if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(link, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
       if (q && same_mark(q, mine)) {
         const u32 r = linked_row(hang, q);
-        if (r == id) return id;
         if (same_row<TAG>(r, p)) return complete(r);
       }
       if (link == &G.nodes[hang].c || node_tag(get_field(G.nodes[hang].w)) != T_APP) break;
@@ -416,50 +443,27 @@ template <u32 TAG> FORCE_INLINE u32 copy_of(u32 id, u32 hang, const Parts& p) {
 }
 FORCE_INLINE u32 newest(u32 a, u32 b) { return (i32)a > (i32)b ? a : b; }   // VARIABLE is older than all
 
-// Write what is found out about a row, where there was `was`. The rows that wait
-// for another chunk may be finished by several threads at once. They find the
-// same, but only the first may write it (LATE): a record with this row may be
-// checked as soon as one of them is done, and a kernel reads it then.
-#if defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define PLU_TSAN 1
-#endif
-#endif
-template <bool LATE> FORCE_INLINE void set_field(u32& dst, u32 was, u32 v) {
-#ifdef PLU_TSAN
-  // ThreadSanitizer takes a compare-and-exchange for a write also when it
-  // changes nothing. So there it is done in steps, one thread at a time. The
-  // lock is relaxed: it must not hide that something else is out of order.
-  if (LATE) {
-    static u32 busy = 0;
-    while (__atomic_exchange_n(&busy, 1, __ATOMIC_RELAXED)) {}
-    if (__atomic_load_n(&dst, __ATOMIC_ACQUIRE) == was) __atomic_store_n(&dst, v, __ATOMIC_RELEASE);
-    __atomic_store_n(&busy, 0, __ATOMIC_RELAXED);
-    return;
-  }
-#endif
-  if (LATE) __atomic_compare_exchange_n(&dst, &was, v, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-  else __atomic_store_n(&dst, v, __ATOMIC_RELEASE);
-}
+// Write a row's word when all else is there: from now on others may use the row.
+FORCE_INLINE void put_word(u32& dst, u32 v) { __atomic_store_n(&dst, v, __ATOMIC_RELEASE); }
 
-template <bool LATE> bool finish_app(const Rows nodes, Row& n, u32 id, u32 a, u32 b);
+bool finish_pair(const Rows nodes, u32 id, u32 kind, u32 a, u32 b);
 // Finish the row, whose own fields are written: w is the word without its
 // attributes. False if a part is not ready.
-template <bool LATE> FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
+NOINLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
   const Rows nodes = G.nodes;
   Row& n = nodes[id];
   const u32 tag = w & 15u;
   const u32 MASK = ~0u << SUP_SHIFT;
   u32 hi = 0;
   auto done = [&](u32 word) {
-    if (UNLIKELY(hi != 0)) set_field<LATE>(n.hi, 0, hi);
-    set_field<LATE>(n.w, w, w | word | F_READY);
+    if (UNLIKELY(hi != 0)) put_field(n.hi, hi);
+    put_word(n.w, w | word | F_READY);
     return true;
   };
   // r: the first copy.
   auto done_as = [&](u32 word, u32 r) {
     if (r != id) {
-      set_field<LATE>(n.rep, 0, r);
+      put_field(n.rep, r);
       word |= F_COPY;
     } else {
       stall();
@@ -487,27 +491,7 @@ template <bool LATE> FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u
       if (!all) return false;
       return done(any & LV_PARAM ? F_LPARAM : 0);
     }
-    case T_APP: return finish_app<LATE>(nodes, n, id, a, b);
-    case T_LAM: case T_PI: {
-      const u32 x = row_word(a), y = row_word(b);
-      if (UNLIKELY(!(x & y & F_READY))) return false;
-      const u64 mx = mask_of(a, x), my = mask_of(b, y);
-      const u32 flags = (x | y) & F_LPARAM;
-      const u64 more = (u64)HI_MORE << SUP_BITS;
-      if (UNLIKELY((mx | my) & more)) {
-        // The body may read the first variable beyond the known ones.
-        const u64 m = mx | ((my & ~more) >> 1) | more | ((my & more) >> 1);
-        hi = (u32)(m >> SUP_BITS);
-        return done(flags | ((u32)(m & (SUP_OVF - 1)) | SUP_OVF) << SUP_SHIFT);
-      }
-      const u64 m = mx | my >> 1;
-      if (!m) return done(flags);
-      hi = (u32)(m >> SUP_BITS);
-      const u32 at = flags | ((u32)(m & (SUP_OVF - 1)) | (hi ? SUP_OVF : 0)) << SUP_SHIFT;
-      const u32 ca = class_of(a, x), cb = class_of(b, y);
-      const Parts p{ca, cb, 0, (u32)(my & 1), mx, my >> 1, 0};
-      return done_as(at, tag == T_LAM ? copy_of<T_LAM>(id, newest(ca, cb), p) : copy_of<T_PI>(id, newest(ca, cb), p));
-    }
+    case T_APP: case T_LAM: case T_PI: return finish_pair(nodes, id, w, a, b);
     case T_LET: {
       const u32 x = row_word(a), y = row_word(b), z = row_word(c);
       if (UNLIKELY(!(x & y & z & F_READY))) return false;
@@ -548,204 +532,269 @@ template <bool LATE> FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u
     default: return done(0);   // literals
   }
 }
-template <bool LATE> NOINLINE bool finish_other(u32 id, u32 w, u32 a, u32 b, u32 c) {
-  return finish_row<LATE>(id, w, a, b, c);
-}
+// Rows with two parts: applications, four rows of five, and binders, most of
+// the others. For new ones nearly everything is written out in one loop, which
+// keeps the store's address and all else in registers.
 
-// Four rows of five are applications, most of the others have a binder, and
-// nearly all of both read none of the variables that Row::hi is for. For these
-// everything is written out here, with the store's address and all else in
-// registers.
-
-// The variables of x and y, and those of p and q, lie among each other alike.
-FORCE_INLINE bool same_order(u32 x, u32 y, u32 p, u32 q) {
-#if defined(__BMI2__)
-  const u32 u = x | y, v = p | q;
-  return ((_pext_u32(x, u) ^ _pext_u32(p, v)) | (_pext_u32(y, u) ^ _pext_u32(q, v))) == 0;
-#else
-  return same_order(Parts{0, 0, 0, 0, x, y, 0}, Parts{0, 0, 0, 0, p, q, 0});
-#endif
-}
-FORCE_INLINE u32 word_in(const Rows nodes, u32 id) { return __atomic_load_n(&nodes[id].w, __ATOMIC_ACQUIRE); }
-FORCE_INLINE u32 class_in(const Rows nodes, u32 id, u32 w) {
-  const u32 rep = get_field(nodes[id].rep);
-  const u32 c = w & F_COPY ? rep : id;
+FORCE_INLINE u32 word_in(const Rows nodes, size_t id) { return __atomic_load_n(&nodes[id].w, __ATOMIC_ACQUIRE); }
+FORCE_INLINE u32 class_in(const Rows nodes, size_t id, u32 w) {
+  const u32 rep = get_field(nodes[id].rep), c = w & F_COPY ? rep : (u32)id;
   return w & 15u ? c : VARIABLE;
 }
-// The parts of a row of this kind, from the variables that they read. In the
-// body of a binder the first is the binder's own.
-template <u32 TAG> FORCE_INLINE Parts parts_of(u32 ca, u32 cb, u32 x, u32 y) {
-  return TAG == T_APP ? Parts{ca, cb, 0, 0, x, y, 0} : Parts{ca, cb, 0, y & 1, x, y >> 1, 0};
-}
-template <u32 TAG> NOINLINE bool same_far(u32 q, u32 ca, u32 cb, u32 x, u32 y) {
-  return same_row<TAG>(q, parts_of<TAG>(ca, cb, x, y));
-}
-template <u32 TAG> NOINLINE u32 in_table(u32 id, u32 hang, u32 ca, u32 cb, u32 x, u32 y) {
-  return copy_in_table<TAG>(id, hang, parts_of<TAG>(ca, cb, x, y));
-}
-// Is row q of this kind, with parts of these classes and these variables?
-template <u32 TAG> FORCE_INLINE bool same_in(const Rows nodes, u32 q, u32 ca, u32 cb, u32 x, u32 y) {
-  const Row& r = nodes[q];
-  if (node_tag(get_field(r.w)) != TAG) return false;
-  const u32 a = r.a, b = r.b, v = word_in(nodes, a), w = word_in(nodes, b);
-  if ((class_in(nodes, a, v) ^ ca) | (class_in(nodes, b, w) ^ cb)) return false;
-  if (UNLIKELY((i32)(v | w) < 0)) return same_far<TAG>(q, ca, cb, x, y);
-  const u32 p = v >> SUP_SHIFT, o = w >> SUP_SHIFT;
-  if (TAG == T_APP) return same_order(x, y, p, o);
-  return !((y ^ o) & 1) && same_order(x, y >> 1, p, o >> 1);
-}
-// The first copy of row `id`, which is of this kind and has such parts.
-template <u32 TAG> FORCE_INLINE u32 copy_in(const Rows nodes, u32 id, u32 ca, u32 cb, u32 x, u32 y) {
-  const u32 hang = newest(ca, cb);
-  if (LIKELY(hang != VARIABLE)) {
-    const u32 mine = make_link(hang, id, TAG == T_APP ? parts_mark(TAG, ca, cb, 0, 0, x, y) : parts_mark(TAG, ca, cb, 0, y & 1, x, y >> 1));
-    Row& h = nodes[hang];
-    u32 q = __atomic_load_n(&h.rep, __ATOMIC_ACQUIRE);
-    if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(&h.rep, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-    if (same_mark(q, mine) && q) {
-      const u32 r = linked_row(hang, q);
-      if (r == id) return id;
-      if (LIKELY(same_in<TAG>(nodes, r, ca, cb, x, y))) return complete(r);
-    }
-    if (node_tag(get_field(h.w)) == T_APP) {
-      q = __atomic_load_n(&h.c, __ATOMIC_ACQUIRE);
-      if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(&h.c, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-      if (same_mark(q, mine) && q) {
-        const u32 r = linked_row(hang, q);
-        if (r == id) return id;
-        if (LIKELY(same_in<TAG>(nodes, r, ca, cb, x, y))) return complete(r);
-      }
-    }
-  }
-  return in_table<TAG>(id, hang, ca, cb, x, y);
-}
-// Finish row n, which is `id`, of this kind and has the parts a and b, whose
-// words are v and w.
-template <u32 TAG, bool LATE> FORCE_INLINE void finish_in(const Rows nodes, Row& n, u32 id, u32 a, u32 b, u32 v, u32 w) {
-  const u32 x = v >> SUP_SHIFT, y = w >> SUP_SHIFT, reads = TAG == T_APP ? x | y : x | y >> 1;
-  u32 word = ((v | w) & F_LPARAM) | reads << SUP_SHIFT | TAG | F_READY;
-  if (reads) {
-    const u32 r = copy_in<TAG>(nodes, id, class_in(nodes, a, v), class_in(nodes, b, w), x, y);
-    if (r != id) {
-      set_field<LATE>(n.rep, 0, r);
-      word |= F_COPY;
-    } else {
-      stall();
-    }
-  }
-  set_field<LATE>(n.w, TAG, word);
-}
-// The same for applications, whatever variables they read.
 
-// The classes of its parts and how their variables lie among each other.
-FORCE_INLINE u64 app_hash(u32 ca, u32 cb, u64 x, u64 y) {
-#if defined(__BMI2__)
-  const u64 u = x | y;
-  const u64 order = _pext_u64(x, u) ^ _pext_u64(y, u) << 32;
-#else
-  const u64 order = (u64)((x & y) != 0) | (u64)(x > y) << 32;
-#endif
-  return vec::step(vec::step(T_APP, (u64)cb << 32 | ca), order);
+// The variables of a part are taken from its word as they lie there, from
+// SUP_SHIFT on, and those that Row::hi has come behind them. The body of a
+// binder has them one place further out, and in the first the binder's own.
+const u64 READS = ~(u64)0 << SUP_SHIFT, NOT_KNOWN = (u64)HI_MORE << (SUP_SHIFT + SUP_BITS);
+const u32 WIDE_WORD = SUP_OVF << SUP_SHIFT, NEAR_READS = WIDE_WORD - (1u << SUP_SHIFT);
+static_assert(WIDE_WORD == 1u << 31 && SUP_SHIFT + SUP_BITS == 31);
+FORCE_INLINE u64 with_more(const Rows nodes, size_t id, u32 w) {
+  return (w & ~WIDE_WORD) | (u64)get_field(nodes[id].hi) << (SUP_SHIFT + SUP_BITS);
 }
-FORCE_INLINE bool same_order(u64 x, u64 y, u64 p, u64 q) {
+FORCE_INLINE u64 seen_from(u32 kind, u64 w) { return kind == T_APP ? w : w >> 1; }
+// What counts as a variable. Whether a part of an application names a universe
+// parameter may stay among them: that is the same for all parts of a class.
+FORCE_INLINE u64 reads_mask(u32 kind) { return kind == T_APP ? READS | F_LPARAM : READS; }
+
+// How the variables of two parts lie among each other: they are numbered
+// without gaps. The parts of all copies have the same numbers, and of the rows
+// with parts of these classes no others have. (Does a body read its binder's
+// own variable? All of a class read equally many, so that shows in the number of
+// the others.) Where the processor can't do that, the variables stay where they are.
+struct Order {
+  u64 x, y;
+};
+// From the words of both parts, and all the variables that they read.
+FORCE_INLINE Order order_by(u32 kind, u64 v, u64 w, u64 reads) {
+  const u64 y = seen_from(kind, w);
 #if defined(__BMI2__)
-  const u64 u = x | y, v = p | q;
-  return ((_pext_u64(x, u) ^ _pext_u64(p, v)) | (_pext_u64(y, u) ^ _pext_u64(q, v))) == 0;
+  return {_pext_u64(v, reads), _pext_u64(y, reads)};
 #else
-  return same_order(Parts{0, 0, 0, 0, x, y, 0}, Parts{0, 0, 0, 0, p, q, 0});
+  return {v & reads, y & reads};
 #endif
 }
-// Is row q an application with parts of these classes and these variables?
-FORCE_INLINE bool same_app(const Rows nodes, u32 q, u32 ca, u32 cb, u64 x, u64 y) {
-  const Row& r = nodes[q];
-  if (node_tag(get_field(r.w)) != T_APP) return false;
-  const u32 a = r.a, b = r.b, v = word_in(nodes, a), w = word_in(nodes, b);
+FORCE_INLINE bool same_order(Order s, Order t) {
+#if defined(__BMI2__)
+  return ((s.x ^ t.x) | (s.y ^ t.y)) == 0;
+#else
+  return same_order(Parts{0, 0, 0, 0, s.x, s.y, 0}, Parts{0, 0, 0, 0, t.x, t.y, 0});
+#endif
+}
+// Something about it that is the same for all copies.
+FORCE_INLINE Order any_order(Order s) {
+#if defined(__BMI2__)
+  return s;
+#else
+  return {(u64)((s.x & s.y) != 0), (u64)(s.x > s.y)};
+#endif
+}
+FORCE_INLINE u32 pair_mark(u32 kind, u32 ca, u32 cb, Order s) {
+  s = any_order(s);
+  return ((ca + (u32)s.x) * 0x9E3779B1u + (cb + (u32)s.y) * 0x85EBCA77u + (kind - T_APP) * 0x27D4EB2Fu) >> (32 - MARK_BITS);
+}
+
+// Is this row, of the same kind, made of parts of these classes, whose variables lie like this?
+FORCE_INLINE bool same_parts(const Rows nodes, const Row& r, u32 kind, u32 ca, u32 cb, Order s) {
+  const size_t a = r.a, b = r.b;
+  const u32 v = word_in(nodes, a), w = word_in(nodes, b);
   if ((class_in(nodes, a, v) ^ ca) | (class_in(nodes, b, w) ^ cb)) return false;
-  u64 p = v >> SUP_SHIFT, o = w >> SUP_SHIFT;
-  if (UNLIKELY((i32)(v | w) < 0)) {
-    p = (p & (SUP_OVF - 1)) | (u64)get_field(nodes[a].hi) << SUP_BITS;
-    o = (o & (SUP_OVF - 1)) | (u64)get_field(nodes[b].hi) << SUP_BITS;
-  }
-  return same_order(x, y, p, o);
+  if (LIKELY((i32)(v | w) >= 0)) return same_order(s, order_by(kind, v, w, (v | (u32)seen_from(kind, w)) & (u32)reads_mask(kind)));
+  const u64 x = with_more(nodes, a, v), y = with_more(nodes, b, w);
+  return same_order(s, order_by(kind, x, y, (x | seen_from(kind, y)) & reads_mask(kind)));
 }
-NOINLINE u32 app_in_table(u32 id, u32 hang, u32 ca, u32 cb, u64 x, u64 y, u64 h) {
-  const Rows nodes = G.nodes;
-  h *= 0x9E3779B97F4A7C15ull;
-  const u32 r = g_copies.find_or_put(h, hang == VARIABLE ? h >> 24 : (u64)hang >> 2, id, [&](u32 q) { return same_app(nodes, q, ca, cb, x, y); });
-  return r == NONE || r == id ? id : complete(r);
+FORCE_INLINE bool same_pair(const Rows nodes, size_t q, u32 kind, u32 ca, u32 cb, Order s) {
+  const Row& r = nodes[q];
+  return node_tag(get_field(r.w)) == kind && same_parts(nodes, r, kind, ca, cb, s);
 }
-FORCE_INLINE u32 copy_of_app(const Rows nodes, u32 id, u32 ca, u32 cb, u64 x, u64 y) {
+// Look for the first copy of a row that is made of these parts: copy(r) if it is
+// r, first() if it is the row itself. With SECOND the first link, which leads
+// from a row that is no variable, has been looked at already.
+template <bool SECOND, class First, class Copy>
+FORCE_INLINE void look_for_copy(const Rows nodes, u32 id, u32 kind, u32 ca, u32 cb, Order s, u32 mark, First&& first, Copy&& copy) {
   const u32 hang = newest(ca, cb);
-  const u64 hash = app_hash(ca, cb, x, y);
-  if (LIKELY(hang != VARIABLE)) {
-    const u32 mine = make_link(hang, id, (u32)hash >> (32 - MARK_BITS));
+  const bool no_variable = SECOND || LIKELY(hang != VARIABLE);
+  if (no_variable) {
+    const u32 mine = make_link(hang, id, mark);
     Row& h = nodes[hang];
-    u32 q = __atomic_load_n(&h.rep, __ATOMIC_ACQUIRE);
-    if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(&h.rep, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
-    if (same_mark(q, mine) && q) {
-      const u32 r = linked_row(hang, q);
-      if (r == id) return id;
-      if (LIKELY(same_app(nodes, r, ca, cb, x, y))) return complete(r);
-    }
-    if (node_tag(get_field(h.w)) == T_APP) {
-      q = __atomic_load_n(&h.c, __ATOMIC_ACQUIRE);
-      if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(&h.c, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
+    for (bool second = SECOND;; second = true) {
+      if (second && node_tag(get_field(h.w)) != T_APP) break;
+      u32* const link = second ? &h.c : &h.rep;
+      u32 q = __atomic_load_n(link, __ATOMIC_ACQUIRE);
+      if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(link, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return first();
       if (same_mark(q, mine) && q) {
         const u32 r = linked_row(hang, q);
-        if (r == id) return id;
-        if (LIKELY(same_app(nodes, r, ca, cb, x, y))) return complete(r);
+        if (LIKELY(same_pair(nodes, r, kind, ca, cb, s))) return copy(r);
       }
+      if (second) break;
     }
   }
-  return app_in_table(id, hang, ca, cb, x, y, hash);
+  const Order o = any_order(s);
+  const u64 h = vec::step(vec::step(kind, (u64)cb << 32 | ca), o.x ^ o.y << 32) * 0x9E3779B97F4A7C15ull;
+  const u64 near = no_variable ? (hang >> 5) + (h & 1) : h >> 24;
+  const u32 r = g_copies.find_or_put(h, near, id, [&](u32 q) { return same_pair(nodes, q, kind, ca, cb, s); });
+  if (r == id) first();
+  else copy(r);
 }
-template <bool LATE> FORCE_INLINE bool finish_app(const Rows nodes, Row& n, u32 id, u32 a, u32 b) {
+// Finish an application or a binder, whatever it reads.
+FORCE_INLINE bool finish_pair(const Rows nodes, u32 id, u32 kind, u32 a, u32 b) {
+  Row& n = nodes[id];
   const u32 v = word_in(nodes, a), w = word_in(nodes, b);
   if (UNLIKELY(!(v & w & F_READY))) return false;
-  u32 word = ((v | w) & (F_LPARAM | ~0u << SUP_SHIFT)) | T_APP | F_READY;
-  if (word >= (1u << SUP_SHIFT)) {
-    u64 x = v >> SUP_SHIFT, y = w >> SUP_SHIFT;
-    if (UNLIKELY((i32)word < 0)) {
-      const u32 p = get_field(nodes[a].hi), q = get_field(nodes[b].hi);
-      set_field<LATE>(n.hi, 0, p | q);
-      if (UNLIKELY((p | q) & HI_MORE)) {
-        set_field<LATE>(n.w, T_APP, word);
-        return true;
-      }
-      x = (x & (SUP_OVF - 1)) | (u64)p << SUP_BITS;
-      y = (y & (SUP_OVF - 1)) | (u64)q << SUP_BITS;
+  u32 word = ((v | w) & F_LPARAM) | kind | F_READY;
+  const u64 x = with_more(nodes, a, v), y = with_more(nodes, b, w), more = (x | y) & NOT_KNOWN;
+  // A body may read the first variable beyond the known ones.
+  const u64 reads = more ? (x | seen_from(kind, y & ~NOT_KNOWN) | seen_from(kind, y & NOT_KNOWN) | NOT_KNOWN) & READS
+                         : (x | seen_from(kind, y)) & READS;
+  if (reads) {
+    const u32 hi = (u32)(reads >> (SUP_SHIFT + SUP_BITS));
+    if (hi) {
+      put_field(n.hi, hi);
+      word |= WIDE_WORD;
     }
-    const u32 r = copy_of_app(nodes, id, class_in(nodes, a, v), class_in(nodes, b, w), x, y);
-    if (r != id) {
-      set_field<LATE>(n.rep, 0, r);
-      word |= F_COPY;
-    } else {
-      stall();
+    word |= (u32)reads & NEAR_READS;
+    if (!more) {
+      const u32 ca = class_in(nodes, a, v), cb = class_in(nodes, b, w);
+      const Order s = order_by(kind, x, y, (x | seen_from(kind, y)) & reads_mask(kind));
+      look_for_copy<false>(nodes, id, kind, ca, cb, s, pair_mark(kind, ca, cb, s), [] { stall(); }, [&](u32 r) {
+        put_field(n.rep, complete(r));
+        word |= F_COPY;
+      });
     }
   }
-  set_field<LATE>(n.w, T_APP, word);
+  put_word(n.w, word);
   return true;
 }
-// Finish any row. False if a part is not ready.
-template <bool LATE> FORCE_INLINE bool finish(const Rows nodes, u32 id) {
-  static_assert(T_LAM == T_APP + 1 && T_PI == T_APP + 2);
+
+// The same for a new row. Most need nothing but the first link. So that much is
+// done here, and everything else by functions that finish the row: then nothing
+// but the state of the loop below outlives a call, and the rest can stay in registers.
+template <bool APP, bool SECOND> NOINLINE void finish_with(size_t id, u64 word, u32 ca, u32 cb, u64 x, u64 y) {
+  const Rows nodes = G.nodes;
+  const u32 kind = APP ? T_APP : (u32)word & 15u;
   Row& n = nodes[id];
-  const u32 kind = LATE ? word_in(nodes, id) : get_field(n.w), a = n.a, b = n.b;
-  if (LATE && (kind & F_READY)) return true;   // another thread has been here for a row that is made of this one
-  if (LIKELY(kind == T_APP)) return finish_app<LATE>(nodes, n, id, a, b);
-  if (LIKELY(kind - T_LAM <= T_PI - T_LAM)) {
-    const u32 v = word_in(nodes, a), w = word_in(nodes, b);
-    if (UNLIKELY(!(v & w & F_READY))) return false;
-    if (LIKELY((i32)(v | w) >= 0)) {
-      if (kind == T_LAM) finish_in<T_LAM, LATE>(nodes, n, id, a, b, v, w);
-      else finish_in<T_PI, LATE>(nodes, n, id, a, b, v, w);
-      return true;
+  look_for_copy<SECOND>(nodes, (u32)id, kind, ca, cb, {x, y}, (u32)(word >> 32), [&] {
+    stall();
+    put_word(n.w, (u32)word);
+  }, [&](u32 r) {
+    put_field(n.rep, complete(r));
+    put_word(n.w, (u32)word | F_COPY);
+  });
+}
+NOINLINE void finish_new_row(size_t row, u32 kind) { finish_row((u32)row, kind, G.nodes[row].a, G.nodes[row].b, 0); }
+template <bool APP, class List> FORCE_INLINE void finish_new_pair(const Rows nodes, size_t row, u32 kind, List& late) {
+  Row& n = nodes[row];
+  const size_t a = n.a, b = n.b;
+  const u32 v = word_in(nodes, a), w = word_in(nodes, b);
+  if (UNLIKELY(!(v & w & F_READY))) {
+    late.push((u32)row);
+    return;
+  }
+  Order s;
+  u32 word;
+  if (LIKELY((i32)(v | w) >= 0)) {
+    const u32 reads = (v | (u32)seen_from(kind, w)) & (u32)reads_mask(kind);
+    word = (APP ? reads : reads | ((v | w) & F_LPARAM)) | kind | F_READY;
+    if (UNLIKELY(reads < (1u << SUP_SHIFT))) {
+      put_word(n.w, word);
+      return;
+    }
+    s = order_by(kind, v, w, reads);
+  } else {
+    const u64 x = with_more(nodes, a, v), y = with_more(nodes, b, w);
+    if (UNLIKELY((x | y) & NOT_KNOWN)) {
+      finish_new_row(row, kind);   // its parts are ready
+      return;
+    }
+    const u64 reads = (x | seen_from(kind, y)) & reads_mask(kind);
+    const u32 hi = (u32)(reads >> (SUP_SHIFT + SUP_BITS));
+    word = ((v | w) & F_LPARAM) | ((u32)reads & NEAR_READS) | kind | F_READY;
+    if (LIKELY(APP || hi)) {
+      put_field(n.hi, hi);
+      word |= WIDE_WORD;
+    }
+    s = order_by(kind, x, y, reads);
+  }
+  const u32 ca = class_in(nodes, a, v), cb = class_in(nodes, b, w), newer = newest(ca, cb), mark = pair_mark(kind, ca, cb, s);
+  if (LIKELY(newer != VARIABLE)) {
+    const size_t hang = newer;
+    u32 q = __atomic_load_n(&nodes[hang].rep, __ATOMIC_ACQUIRE);
+    if (!q) {
+      const u32 far = (u32)(row - hang) + MIDDLE;
+      if (LIKELY(far - 1 < 2 * MIDDLE - 1) &&
+          LIKELY(__atomic_compare_exchange_n(&nodes[hang].rep, &q, far << MARK_BITS | mark, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) {
+        stall();
+        put_word(n.w, word);
+        return;
+      }
+    } else if (((q ^ mark) & ((1u << MARK_BITS) - 1)) == 0) {
+      const size_t r = hang - MIDDLE + (q >> MARK_BITS);
+      if (LIKELY((word_in(nodes, r) & (15u | F_READY)) == (kind | F_READY)) && LIKELY(same_parts(nodes, nodes[r], kind, ca, cb, s))) {
+        put_field(n.rep, (u32)r);
+        put_word(n.w, word | F_COPY);
+        return;
+      }
+    } else {
+      finish_with<APP, true>(row, (u64)mark << 32 | word, ca, cb, s.x, s.y);
+      return;
     }
   }
-  return finish_other<LATE>(id, kind, a, b, get_field(n.c));
+  finish_with<APP, false>(row, (u64)mark << 32 | word, ca, cb, s.x, s.y);
 }
-// The same for a list of rows that had to wait, the oldest first. What is not
-// ready even then is left to `rest`.
+template <class List> NOINLINE void finish_no_app(size_t row, u32 kind, List& late) {
+  static_assert(T_LAM == T_APP + 1 && T_PI == T_APP + 2);
+  const Row& n = G.nodes[row];
+  if (LIKELY(kind - T_LAM <= T_PI - T_LAM)) finish_new_pair<false>(G.nodes, row, kind, late);
+  else if (UNLIKELY(!finish_row((u32)row, kind, n.a, n.b, get_field(n.c)))) late.push((u32)row);
+}
+// Finish the new rows from `row` to `end`. Those with a part that is not ready go to `late`.
+template <class List> NOINLINE void finish_rows_to(const Rows nodes, size_t row, const size_t end, List& late) {
+  for (; row < end; row += row_at(1)) {
+    const u32 kind = get_field(nodes[row].w);
+    if (LIKELY(kind == T_APP)) finish_new_pair<true>(nodes, row, T_APP, late);
+    else finish_no_app(row, kind, late);
+  }
+}
+
+// ---- rows that had to wait for another chunk
+// Is all there that the row needs? Once it is, it stays so.
+FORCE_INLINE bool parts_ready(const Row& n, u32 w) {
+  auto row = [](u32 id) { return (row_word(id) & F_READY) != 0; };
+  auto level = [](u32 l) { return (get_field(G.level_flags[l]) & LV_READY) != 0; };
+  switch (node_tag(w)) {
+    case T_APP: case T_LAM: case T_PI: return row(n.a) && row(n.b);
+    case T_LET: return row(n.a) && row(n.b) && row(n.c);
+    case T_PROJ: return row(n.c);
+    case T_MDATA: return row(n.a);
+    case T_SORT: return level(n.a);
+    case T_CONST: {
+      const u32* us = const_levels(n);
+      for (u32 i = 1; i <= us[0]; i++)
+        if (!level(us[i])) return false;
+      return true;
+    }
+    default: return true;
+  }
+}
+// Finish such a row. False if a part is not ready. Several threads may come to it
+// at once, each for a row that is made of it. The first takes it, the others wait
+// until its word is there: a record with it may be checked from then on, so no
+// second thread may write to it. The wait ends, since who has taken a row waits
+// at most for a word that is about to be written (see wait_for_word).
+const u32 TAKEN = F_FVAR;   // in a word that is not complete; and no row of the export has a free variable
+FORCE_INLINE bool finish_late(u32 id) {
+  Row& n = G.nodes[id];
+  u32 w = row_word(id);
+  if (w & F_READY) return true;
+  if (!parts_ready(n, w)) return false;
+  if ((w & TAKEN) || !__atomic_compare_exchange_n(&n.w, &w, w | TAKEN, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    complete(id);
+    return true;
+  }
+  const bool done = finish_row(id, w, n.a, n.b, get_field(n.c));
+  DCHECK(done);
+  return done;
+}
+// Finish a list of them, the oldest first. What is not ready even then is left to `rest`.
 template <class F> void finish_list(const u32* list, u32 n, F&& rest) {
   const Rows nodes = G.nodes;
   for (u32 i = 0; i < n; i++) {
@@ -755,7 +804,7 @@ template <class F> void finish_list(const u32* list, u32 n, F&& rest) {
       nodes.fetch(r.a);
       nodes.fetch(r.b);
     }
-    if (UNLIKELY(!finish<true>(nodes, list[i]))) rest(list[i]);
+    if (UNLIKELY(!finish_late(list[i]))) rest(list[i]);
   }
 }
 
@@ -1015,10 +1064,7 @@ struct Worker {
     if (nfresh) index_names();
     if (!ck->known[2]) return;
     const u32 end = ck->next[2];
-    const Rows nodes = G.nodes;
-    for (u32 row = row_at(unfinished); row < row_at(end); row += row_at(1)) {
-      if (UNLIKELY(!finish<false>(nodes, row))) ck->late.push(row);
-    }
+    finish_rows_to(G.nodes, row_at(unfinished), row_at(end), ck->late);
     unfinished = end;
   }
   // The same with the numbers of its parts in place of their places.
@@ -3081,7 +3127,7 @@ char* name_to_string(u32 id) {
 namespace {
 
 // Settle one row, its parts first. Several threads may settle the same row at
-// once: see set_field.
+// once: see finish_late.
 void settle_row(u32 root, Vec<u32>& stack) {
   stack.clear();
   stack.push(root);
@@ -3089,7 +3135,7 @@ void settle_row(u32 root, Vec<u32>& stack) {
     u32 id = stack.back();
     const Row& n = G.nodes[id];
     u32 w = row_word(id);
-    if ((w & F_READY) || finish_other<true>(id, w, n.a, n.b, get_field(n.c))) {
+    if (finish_late(id)) {
       stack.n--;
       continue;
     }
@@ -3929,6 +3975,86 @@ u32 Worker::look_around(u32 row, bool begins) {
 
 }  // namespace
 
+#ifdef PLU_DEBUG
+// All that was found out about the rows, worked out once more in the plainest way.
+// With PLU_ROWS=1 also for a large file; then it says how many of them are copies.
+struct PlainPart {
+  u32 id;
+  u32 up;   // 1: under the row's binder
+};
+u32 plain_parts(const Row& n, PlainPart* p) {
+  switch (node_tag(n.w)) {
+    case T_APP: p[0] = {n.a, 0}; p[1] = {n.b, 0}; return 2;
+    case T_LAM: case T_PI: p[0] = {n.a, 0}; p[1] = {n.b, 1}; return 2;
+    case T_LET: p[0] = {n.a, 0}; p[1] = {n.b, 0}; p[2] = {n.c, 1}; return 3;
+    case T_PROJ: p[0] = {n.c, 0}; return 1;
+    case T_MDATA: p[0] = {n.a, 0}; return 1;
+    default: return 0;
+  }
+}
+void check_row(u32 id) {
+  const u64 MORE = (u64)HI_MORE << SUP_BITS, LAST = MORE >> 1;   // the last variable that has a bit
+  auto first = [](u32 x) { const Row& r = G.nodes[x]; return node_tag(r.w) == T_BVAR ? VARIABLE : r.w & F_COPY ? r.rep : x; };
+  auto lparam = [](u32 level) { return G.level_flags[level] & LV_PARAM ? F_LPARAM : 0; };
+  const Row& n = G.nodes[id];
+  const u32 tag = node_tag(n.w);
+  const u64 own = mask_of(id);
+  CHECK(n.w & F_READY);
+  CHECK(((node_sup(n.w) & SUP_OVF) != 0) == (n.hi != 0));
+  PlainPart p[3], q[3];
+  const u32 k = plain_parts(n, p);
+  u64 m[3] = {}, all = 0;
+  u32 flags = 0;
+  for (u32 i = 0; i < k; i++) {
+    const u64 x = mask_of(p[i].id);
+    CHECK(G.nodes[p[i].id].w & F_READY);
+    m[i] = (x & ~MORE) >> p[i].up;
+    all |= m[i] | (x & MORE);
+    flags |= G.nodes[p[i].id].w & F_LPARAM;
+  }
+  if (tag == T_BVAR) all = n.a < SUP_KNOWN ? (u64)1 << n.a : MORE;
+  if (tag == T_SORT) flags = lparam(n.a);
+  if (tag == T_CONST)
+    for (u32 i = 1, *us = (u32*)const_levels(n); i <= us[0]; i++) flags |= lparam(us[i]);
+  CHECK((n.w & F_LPARAM) == flags);
+  // Who reads variables beyond the known ones may count as reading the last of these too.
+  CHECK((own | (own & MORE ? LAST : 0)) == (all | (all & MORE ? LAST : 0)));
+  if (!(n.w & F_COPY)) return;
+  CHECK(is_row(n.rep));
+  const Row& o = G.nodes[n.rep];
+  CHECK((o.w & F_READY) && !(o.w & F_COPY) && node_tag(o.w) == tag);
+  u64 u = own, v = mask_of(n.rep);
+  CHECK(u && k && !((u | v) & MORE));
+  CHECK(tag != T_PROJ || (o.a == n.a && o.b == n.b));
+  plain_parts(o, q);
+  u64 theirs[3] = {};
+  for (u32 i = 0; i < k; i++) {
+    const u64 x = mask_of(p[i].id), y = mask_of(q[i].id);
+    CHECK(first(p[i].id) == first(q[i].id));
+    CHECK(!p[i].up || (x & 1) == (y & 1));
+    theirs[i] = y >> q[i].up;
+  }
+  // One variable after the other: do the same parts read it?
+  for (; u && v; u &= u - 1, v &= v - 1)
+    for (u32 i = 0; i < k; i++) CHECK((m[i] >> __builtin_ctzll(u) & 1) == (theirs[i] >> __builtin_ctzll(v) & 1));
+  CHECK(!u && !v);
+}
+void check_rows(int threads) {
+  std::atomic<u32> next{0};
+  std::atomic<u64> copies{0};
+  run_parallel(threads, [&](int) {
+    u64 mine = 0;
+    for (u32 at; (at = next.fetch_add(4096)) < G.nnodes;)
+      for (u32 i = at; i < G.nnodes && i < at + 4096; i++) {
+        check_row(row_at(i));
+        mine += (G.nodes[row_at(i)].w & F_COPY) != 0;
+      }
+    copies.fetch_add(mine);
+  });
+  if (getenv("PLU_ROWS")) fprintf(stderr, "%u rows are right, %llu of them are copies\n", G.nnodes, (unsigned long long)copies.load());
+}
+#endif
+
 int read_export(const char* path, int threads, bool verbose, const Meanwhile* meanwhile) {
   double t0 = now_seconds();
   Reader R;
@@ -4068,6 +4194,9 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
     R.settle(stack);
   });
   g_meanwhile = false;
+#ifdef PLU_DEBUG
+  if (G.nnodes < (1u << 20) || getenv("PLU_ROWS")) check_rows(threads);
+#endif
   const u64 nlate = R.nlate.load();
   for (u32 i = 0; i < G.nlevels; i++) G.level_flags[i] &= LV_PARAM;
   Spare spare((u8*)g_copies.slot, g_copies.bytes);
