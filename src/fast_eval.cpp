@@ -1011,6 +1011,43 @@ NOINLINE V FK::value_miss(u32 row, const V* top, u64 cx, Loose* e) {
   return v;
 }
 
+// Is v the value of the row, an open application? To see that, the row and that
+// value are gone through side by side. It takes no hashing, and makes no values.
+// "No" may also mean that it would take long to tell.
+NOINLINE bool FK::app_is(u32 row, const V* top, u64 cx, V v) {
+  if (tag(v) != V_APP || !matches_left) return false;
+  matches_left--;
+  const V* as = rest(v);      // last first, as the rows are
+  const V* const end = as + nargs(v);
+  const Row* n = &G.nodes[row];
+  auto is = [&](u32 part, V p) {
+    const Row& m = G.nodes[part];
+    if ((m.w & 15u) == T_BVAR) return top[m.a] == p;
+    if ((m.w & 15u) == T_APP && m.w >= (1u << SUP_SHIFT)) return app_is(part, top, cx, p);
+    return eval(part, top, cx) == p;
+  };
+  do {
+    if (as == end || !is(n->b, *as)) return false;
+    as++;
+    row = n->a;
+    n = &G.nodes[row];
+  } while ((n->w & 15u) == T_APP);
+  // The head of an application's value is neither one itself nor a function. So
+  // with the same head the row's value has nothing joined to it or reduced.
+  DCHECK(tag(at(v).a) != V_APP && tag(at(v).a) != V_LAM);
+  return as == end && is(row, at(v).a);
+}
+// The same as value_miss where the value is probably v, which is there already.
+NOINLINE V FK::value_miss_as(u32 row, const V* top, u64 cx, Loose* e, V v) {
+  const u64 before = left_out;
+  matches_left = MATCHES;
+  if (row_tag(row) == T_APP && app_is(row, top, cx, v)) {
+    if (LIKELY(!e->val)) e->val = v | mark<VALUE>(before);
+    return v;
+  }
+  return value_miss(row, top, cx, e);
+}
+
 NOINLINE V FK::eval_app_long(u32 row, const V* top, u64 cx) {
   u32 n = 0, fn = row;
   while (node_tag(G.nodes[fn].w) == T_APP) {

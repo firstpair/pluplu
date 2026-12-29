@@ -422,7 +422,7 @@ FORCE_INLINE V FK::check_arg(u32 row, const V* top, u64 cx, u32 dom_row, const V
       if (all && !(A & ~x & OPEN)) at(x).ty = (at(x).ty & ~(ID_MASK | TY_CHECKED)) | A | TY_CHECKED;
     }
   }
-  const V D = eval(dom_row, dtop, dcx);
+  const V D = eval_as(dom_row, dtop, dcx, A);
   if (UNLIKELY(A != D)) match_arg(row, A, D);
   return x;
 }
@@ -596,7 +596,7 @@ template <> NOINLINE V FK::cached_miss<FK::TYPE_CHECKED>(u32 row, const V* top, 
 // the row's value is the same and shows all of the row, the row is one too.
 V FK::check_dom(u32 row, const V* top, u64 cx, V D) {
   const u64 before = left_out;
-  const V A = value(row, top, cx);
+  const V A = eval_as(row, top, cx, D);
   if (A == D && left_out == before) return A;
   ensure_sort(type_valued(row, top, cx, A, left_out == before));
   if (!def_eq(A, D)) fast_fail("function type mismatch");

@@ -595,6 +595,18 @@ struct FK {
     }
     return eval_open(row, top, cx);
   }
+  // The same where the value is probably v.
+  FORCE_INLINE V eval_as(u32 row, const V* top, u64 cx, V v) {
+    const Row& n = G.nodes[row];
+    const u32 w = n.w, t = w & 15u;
+    if (t == T_BVAR) return top[n.a];
+    if (w < (1u << SUP_SHIFT)) {
+      if (t == T_CONST) return eval_const(row, n, cx);
+      return eval_closed(row, if_flag(w, F_LPARAM, (u32)cx));
+    }
+    if (t == T_LAM || t == T_PI) return mk_closure(t == T_LAM ? V_LAM : V_PI, row, top, cx);
+    return cached_value<true>(row, top, cx, v);
+  }
   // The same by a call. eval takes a few hundred bytes wherever it is, which is
   // good for the few places that run all the time. All others share this copy:
   // theirs would have left the instruction cache when they are needed again.
@@ -658,8 +670,12 @@ struct FK {
   NOINLINE V eval_call(u32 row, u32 sub, const V* as, u32 n, u32* used);
 
   enum Kind { VALUE, TYPE, TYPE_CHECKED };
-  V cached_value(u32 row, const V* top, u64 cx);
+  template <bool GUESS = false> V cached_value(u32 row, const V* top, u64 cx, V guess = 0);
   NOINLINE V value_miss(u32 row, const V* top, u64 cx, Loose* e);
+  NOINLINE V value_miss_as(u32 row, const V* top, u64 cx, Loose* e, V v);
+  static const u32 MATCHES = 8;   // open applications within each other or side by side
+  u32 matches_left = 0;
+  NOINLINE bool app_is(u32 row, const V* top, u64 cx, V v);
 #ifdef PLU_DEBUG
   bool is_entry(const Loose& e, u32 row, const V* top, u64 cx);
 #endif
@@ -920,7 +936,7 @@ extern template V FK::type_open<false>(u32 row, const V* top, u64 cx, vec::Kept&
 // What a row that is no function and reads variables is worth in this frame.
 // Most often the cache knows, and that way needs no stack. If it does not know,
 // the entry gets its key at once, and nothing has to be kept.
-FORCE_INLINE V FK::cached_value(u32 row, const V* top, u64 cx) {
+template <bool GUESS> FORCE_INLINE V FK::cached_value(u32 row, const V* top, u64 cx, V guess) {
   const Row& n = G.nodes[row];
   // At least one bit is set, unless the row reads further than its word shows.
   // Then the last one is, SUP_OVF, and so all above it are, which is not near.
@@ -936,7 +952,7 @@ FORCE_INLINE V FK::cached_value(u32 row, const V* top, u64 cx) {
   } else {
     vec::put_key(e->key, key);
   }
-  return value_miss(row, top, cx, e);
+  return GUESS ? value_miss_as(row, top, cx, e, guess) : value_miss(row, top, cx, e);
 }
 
 // The same for its type. Much else goes on while a type is worked out, so the
