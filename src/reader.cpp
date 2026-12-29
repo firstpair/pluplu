@@ -3516,8 +3516,12 @@ struct Reader {
   std::atomic<u64> nplaced{0};        // chunks whose declarations are in their places
   std::atomic_flag placing = ATOMIC_FLAG_INIT;
   u32 ndecls = 0, ntasks = 0;         // of these chunks
+  u64 nlets = 0, ncrefs = 0;          // as well
   std::atomic<u32> ready{0};          // records that may be checked
 
+  // Nor has a let less than so much, or a constant or a literal.
+  u64 most_lets() const { return size / 40 + 16; }
+  u64 most_crefs() const { return size / 20 + 16; }
   void open_cold(const char* path) {
     // No declaration has less text than this.
     const u64 most = size / 50 + 16;
@@ -3525,6 +3529,8 @@ struct Reader {
     G.decl_cap = (u32)most;
     G.decls = (Decl*)reserve_pages((size_t)most * sizeof(Decl));
     G.tasks = (Task*)reserve_pages((size_t)most * sizeof(Task));
+    G.lets = (u64*)reserve_pages((size_t)most_lets() * 8);
+    G.crefs = (u64*)reserve_pages((size_t)most_crefs() * 8);
 #ifdef __linux__
     if (some_there) feed.partly_there(fd, size);
 #endif
@@ -3563,11 +3569,18 @@ struct Reader {
       t.first += ndecls;
       if (t.rows_end == NONE) t.rows_end = ck.row_base;
     }
+    if (nlets + ck.lets.n > most_lets() || ncrefs + ck.crefs.n > most_crefs()) decline("too many lets or constants");
+    if (ck.lets.n) memcpy(G.lets + nlets, ck.lets.d, (size_t)ck.lets.n * 8);
+    if (ck.crefs.n) memcpy(G.crefs + ncrefs, ck.crefs.d, (size_t)ck.crefs.n * 8);
     if (ck.quot) G.has_quot.store(true);
     ndecls += ck.decls.n;
     ntasks += ck.tasks.n;
+    nlets += ck.lets.n;
+    ncrefs += ck.crefs.n;
     ck.decls.release();
     ck.tasks.release();
+    ck.lets.release();
+    ck.crefs.release();
     if (in_table) ready.store(ntasks, std::memory_order_release);
   }
   // Put what the chunks declare in its place, in order, as soon as all rows
@@ -3987,7 +4000,11 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
 
   // The lists of all chunks together, in order of expression id: the binder
   // names of lets, and the rows that name a constant or are a literal.
-  {
+  if (R.cold) {
+    if (R.nlets >= 0xFFFFFFF0ull) decline("too many lets");
+    G.nlets = (u32)R.nlets;
+    G.ncrefs = R.ncrefs;
+  } else {
     std::vector<u64> lets((size_t)R.nchunks + 1), crefs((size_t)R.nchunks + 1);
     for (u64 i = 0; i < R.nchunks; i++) {
       lets[i + 1] = lets[i] + R.chunks[i].lets.n;
