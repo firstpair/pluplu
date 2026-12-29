@@ -612,7 +612,8 @@ struct FK {
   // theirs would have left the instruction cache when they are needed again.
   NOINLINE V value(u32 row, const V* top, u64 cx);
   FORCE_INLINE V eval_const(u32 row, const Row& n, u64 cx) {
-    const u64 key = under(first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
+    DCHECK(!(n.w & F_COPY));   // no closed row is
+    const u64 key = under(row, if_flag(n.w, F_LPARAM, (u32)cx));
     const NamedSlot& s = named_place(key);
     if (LIKELY(s.key == key)) return s.val;
     return eval_const_miss((u32)(key >> 32), (u32)key);
@@ -942,7 +943,7 @@ template <bool GUESS> FORCE_INLINE V FK::cached_value(u32 row, const V* top, u64
   // Then the last one is, SUP_OVF, and so all above it are, which is not near.
   const u64 m = (u64)((i64)(i32)n.w >> SUP_SHIFT);
   if (UNLIKELY(!vec::near(m))) return cached_far<VALUE>(row, top, cx);
-  const vec::Key key = vec::near_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
+  const vec::Key key = vec::near_key(m, top, first_copy(row, n), (u32)cx);
   Loose* const e = &loose_place(key);
   if (LIKELY(vec::is_key(e->key, key))) {
     if (LIKELY(e->val != 0)) {
@@ -962,7 +963,7 @@ template <FK::Kind K> V FK::cached(u32 row, const V* top, u64 cx, vec::Kept& wai
   const Row& n = G.nodes[row];
   const u64 m = (u64)((i64)(i32)n.w >> SUP_SHIFT);
   if (UNLIKELY(!vec::near(m))) return cached_far<K>(row, top, cx);
-  const vec::Key key = vec::near_key(m, top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx));
+  const vec::Key key = vec::near_key(m, top, first_copy(row, n), (u32)cx);
   Loose* const e = &loose_place(key);
   if (LIKELY(vec::is_key(e->key, key))) {
     const u32 had = e->typ;
@@ -992,7 +993,7 @@ template <FK::Kind K> NOINLINE V FK::cached_far(u32 row, const V* top, u64 cx) {
   if ((n.hi & HI_MORE) && !seen_wide(row, K == VALUE)) return miss<K>(row, top, cx);
   const u64 m = reads(row);
   if (UNLIKELY(vec::count(m) - 1 >= KEY_VALUES || m >> 63)) return cached_run<K>(row, top, cx);
-  const u32 r = first_copy(row, n), sub = if_flag(n.w, F_LPARAM, (u32)cx);
+  const u32 r = first_copy(row, n), sub = (u32)cx;
   const vec::Key key = vec::near(m) ? vec::near_key(m, top, r, sub) : vec::far_key(m, top, r, sub);
   Loose* const e = &loose_place(key);
   if (vec::is_key(e->key, key)) {

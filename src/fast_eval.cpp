@@ -986,7 +986,7 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
 #ifdef PLU_DEBUG
 bool FK::is_entry(const Loose& e, u32 row, const V* top, u64 cx) {
   const Row& n = G.nodes[row];
-  return vec::is_key(e.key, vec::far_key(reads(row), top, first_copy(row, n), if_flag(n.w, F_LPARAM, (u32)cx)));
+  return vec::is_key(e.key, vec::far_key(reads(row), top, first_copy(row, n), (u32)cx));
 }
 #endif
 
