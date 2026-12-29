@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from left_out import app, c, lam, pi, proj, v
 from lookalikes import File, LEVEL1, PROP, SORTU, TYPE, TYPEU, U, cl
 
-UP, U1 = 4, 6  # the levels u + 1 and u_1
+UP = 4  # the level u + 1
 NAT, BOOL, A = c("Nat"), c("Bool"), v("A")
 LIST = app(cl("List", U), A)
 NATS = app(cl("List", 0), NAT)
@@ -41,30 +41,8 @@ class Numbers(File):
         return self.row("natVal", str(t[1])) if t[0] == "nat" else super().term(t, scope)
 
 
-def recursor(f):
-    """State List.rec: the checker supplies only those of types without parameters."""
-    nil, cons = app(cl("List.nil", U), A), lambda h, t: app(cl("List.cons", U), A, h, t)
-    of = lambda t: app(v("M"), t)
-    step = pi("h", A, pi("t", LIST, pi("r", of(v("t")), of(cons(v("h"), v("t"))))))
-    front = [("A", TYPEU), ("M", pi("l", LIST, ("sort", U1))), ("a", of(nil)), ("s", step)]
-
-    def under(binder, more, body):
-        for x, ty in reversed(front + more):
-            body = binder(x, ty, body)
-        return f.term(body)
-    again = app(cl("List.rec", U1, U), A, v("M"), v("a"), v("s"), v("t"))
-    block = f.rows[-1]["inductive"]
-    block["recs"] = [dict(all=block["types"][0]["all"], isUnsafe=False, k=False, levelParams=[f.name("u_1"), f.name("u")], name=f.name("List.rec"),
-                          numIndices=0, numMinors=2, numMotives=1, numParams=1, type=under(pi, [("l", LIST)], of(v("l"))),
-                          rules=[dict(ctor=f.name("List.nil"), nfields=0, rhs=under(lam, [], v("a"))),
-                                 dict(ctor=f.name("List.cons"), nfields=2, rhs=under(
-                                     lam, [("h", A), ("t", LIST)], app(v("s"), v("h"), v("t"), again)))])]
-    # what it is made of has to come before it
-    f.rows.append(f.rows.pop(f.rows.index({"inductive": block})))
-
-
 def signature(f):
-    f.rows += [{"il": 5, "max": [1, U]}, {"il": U1, "param": f.name("u_1")}]
+    f.rows.append({"il": 6, "max": [1, U]})
     same = lambda x, y: app(cl("Same", U), A, x, y)
     f.block("Same", pi("A", SORTU, pi("a", A, pi("b", A, PROP))),
             [("Same.refl", pi("A", SORTU, pi("a", A, same(v("a"), v("a")))))], params=2, indices=1, levels=True, k=True)
@@ -72,10 +50,9 @@ def signature(f):
     f.block("Bool", TYPE, [("Bool.false", BOOL), ("Bool.true", BOOL)])
     f.block("List", pi("A", TYPEU, TYPEU), [("List.nil", pi("A", TYPEU, LIST)), ("List.cons", pi("A", TYPEU, pi("h", A, pi("t", LIST, LIST))))],
             params=1, levels=True, rec=True)
-    recursor(f)
     beq = lambda a: app(cl("BEq", U), a)
     f.block("BEq", pi("A", TYPEU, TYPEU), [("BEq.mk", pi("A", TYPEU, pi("f", pi("a", A, pi("b", A, BOOL)), beq(A))))], params=1, levels=True, one=True)
-    f.block("Inhabited", pi("A", SORTU, ("sort", 5)), [("Inhabited.mk", pi("A", SORTU, pi("a", A, app(cl("Inhabited", U), A))))],
+    f.block("Inhabited", pi("A", SORTU, ("sort", 6)), [("Inhabited.mk", pi("A", SORTU, pi("a", A, app(cl("Inhabited", U), A))))],
             params=1, levels=True, one=True)
     f.define("BEq.beq", pi("A", TYPEU, pi("e", beq(A), pi("a", A, pi("b", A, BOOL)))), lam("A", TYPEU, lam("e", beq(A), proj(0, v("e"), "BEq"))), levels=True)
     f.define("Bool.or", pi("x", BOOL, pi("y", BOOL, BOOL)), lam("x", BOOL, lam("y", BOOL, app(
