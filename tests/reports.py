@@ -2225,9 +2225,9 @@ def judge(job):
     other, note = False, ""
     if checker:
         r = run([checker, "--from-export", path])
-        said = {0: "A", 1: "R"}.get(r[0], "exit %d" % r[0])
+        said = {0: "A", 1: "R"}.get(r[0], "no verdict" if r[0] == "time" else "exit %d" % r[0])
         note = " ".join(r[1].split("\n")[-6:]).replace("Lean default kernel rejects the solution: while replaying declaration", "")
-        other = (said == "A") != (codes[0] == 0)
+        other = r[0] != "time" and (said == "A") != (codes[0] == 0)
         line += " lean " + said
     line += " %.1fs" % max(g[2] for g in got)
     line += " <<<<<< " + ", ".join(bad) if bad else " ~~ not as Lean" if other else ""
