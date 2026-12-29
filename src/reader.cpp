@@ -441,6 +441,7 @@ template <bool LATE> FORCE_INLINE void set_field(u32& dst, u32 was, u32 v) {
   else __atomic_store_n(&dst, v, __ATOMIC_RELEASE);
 }
 
+template <bool LATE> bool finish_app(const Rows nodes, Row& n, u32 id, u32 a, u32 b);
 // Finish the row, whose own fields are written: w is the word without its
 // attributes. False if a part is not ready.
 template <bool LATE> FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u32 c) {
@@ -485,18 +486,7 @@ template <bool LATE> FORCE_INLINE bool finish_row(u32 id, u32 w, u32 a, u32 b, u
       if (!all) return false;
       return done(any & LV_PARAM ? F_LPARAM : 0);
     }
-    case T_APP: {
-      const u32 x = row_word(a), y = row_word(b);
-      if (UNLIKELY(!(x & y & F_READY))) return false;
-      const u32 at = (x | y) & (F_LPARAM | MASK);
-      if (at < (1u << SUP_SHIFT)) return done(at);
-      if (UNLIKELY(at >> 31)) {
-        hi = get_field(nodes[a].hi) | get_field(nodes[b].hi);
-        if (hi & HI_MORE) return done(at);
-      }
-      const u32 ca = class_of(a, x), cb = class_of(b, y);
-      return done_as(at, copy_of<T_APP>(id, newest(ca, cb), Parts{ca, cb, 0, 0, mask_of(a, x), mask_of(b, y), 0}));
-    }
+    case T_APP: return finish_app<LATE>(nodes, n, id, a, b);
     case T_LAM: case T_PI: {
       const u32 x = row_word(a), y = row_word(b);
       if (UNLIKELY(!(x & y & F_READY))) return false;
@@ -644,18 +634,109 @@ template <u32 TAG, bool LATE> FORCE_INLINE void finish_in(const Rows nodes, Row&
   }
   set_field<LATE>(n.w, TAG, word);
 }
+// The same for applications, whatever variables they read.
+
+// The classes of its parts and how their variables lie among each other.
+FORCE_INLINE u64 app_hash(u32 ca, u32 cb, u64 x, u64 y) {
+#if defined(__BMI2__)
+  const u64 u = x | y;
+  const u64 order = _pext_u64(x, u) ^ _pext_u64(y, u) << 32;
+#else
+  const u64 order = (u64)((x & y) != 0) | (u64)(x > y) << 32;
+#endif
+  return vec::step(vec::step(T_APP, (u64)cb << 32 | ca), order);
+}
+FORCE_INLINE bool same_order(u64 x, u64 y, u64 p, u64 q) {
+#if defined(__BMI2__)
+  const u64 u = x | y, v = p | q;
+  return ((_pext_u64(x, u) ^ _pext_u64(p, v)) | (_pext_u64(y, u) ^ _pext_u64(q, v))) == 0;
+#else
+  return same_order(Parts{0, 0, 0, 0, x, y, 0}, Parts{0, 0, 0, 0, p, q, 0});
+#endif
+}
+// Is row q an application with parts of these classes and these variables?
+FORCE_INLINE bool same_app(const Rows nodes, u32 q, u32 ca, u32 cb, u64 x, u64 y) {
+  const Row& r = nodes[q];
+  if (node_tag(get_field(r.w)) != T_APP) return false;
+  const u32 a = r.a, b = r.b, v = word_in(nodes, a), w = word_in(nodes, b);
+  if ((class_in(nodes, a, v) ^ ca) | (class_in(nodes, b, w) ^ cb)) return false;
+  u64 p = v >> SUP_SHIFT, o = w >> SUP_SHIFT;
+  if (UNLIKELY((i32)(v | w) < 0)) {
+    p = (p & (SUP_OVF - 1)) | (u64)get_field(nodes[a].hi) << SUP_BITS;
+    o = (o & (SUP_OVF - 1)) | (u64)get_field(nodes[b].hi) << SUP_BITS;
+  }
+  return same_order(x, y, p, o);
+}
+NOINLINE u32 app_in_table(u32 id, u32 hang, u32 ca, u32 cb, u64 x, u64 y, u64 h) {
+  const Rows nodes = G.nodes;
+  h *= 0x9E3779B97F4A7C15ull;
+  const u32 r = g_copies.find_or_put(h, hang == VARIABLE ? h >> 24 : (u64)hang >> 2, id, [&](u32 q) { return same_app(nodes, q, ca, cb, x, y); });
+  return r == NONE || r == id ? id : complete(r);
+}
+FORCE_INLINE u32 copy_of_app(const Rows nodes, u32 id, u32 ca, u32 cb, u64 x, u64 y) {
+  const u32 hang = newest(ca, cb);
+  const u64 hash = app_hash(ca, cb, x, y);
+  if (LIKELY(hang != VARIABLE)) {
+    const u32 mine = make_link(hang, id, (u32)hash >> (32 - MARK_BITS));
+    Row& h = nodes[hang];
+    u32 q = __atomic_load_n(&h.rep, __ATOMIC_ACQUIRE);
+    if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(&h.rep, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
+    if (same_mark(q, mine) && q) {
+      const u32 r = linked_row(hang, q);
+      if (r == id) return id;
+      if (LIKELY(same_app(nodes, r, ca, cb, x, y))) return complete(r);
+    }
+    if (node_tag(get_field(h.w)) == T_APP) {
+      q = __atomic_load_n(&h.c, __ATOMIC_ACQUIRE);
+      if (!q && in_reach(hang, id) && __atomic_compare_exchange_n(&h.c, &q, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return id;
+      if (same_mark(q, mine) && q) {
+        const u32 r = linked_row(hang, q);
+        if (r == id) return id;
+        if (LIKELY(same_app(nodes, r, ca, cb, x, y))) return complete(r);
+      }
+    }
+  }
+  return app_in_table(id, hang, ca, cb, x, y, hash);
+}
+template <bool LATE> FORCE_INLINE bool finish_app(const Rows nodes, Row& n, u32 id, u32 a, u32 b) {
+  const u32 v = word_in(nodes, a), w = word_in(nodes, b);
+  if (UNLIKELY(!(v & w & F_READY))) return false;
+  u32 word = ((v | w) & (F_LPARAM | ~0u << SUP_SHIFT)) | T_APP | F_READY;
+  if (word >= (1u << SUP_SHIFT)) {
+    u64 x = v >> SUP_SHIFT, y = w >> SUP_SHIFT;
+    if (UNLIKELY((i32)word < 0)) {
+      const u32 p = get_field(nodes[a].hi), q = get_field(nodes[b].hi);
+      set_field<LATE>(n.hi, 0, p | q);
+      if (UNLIKELY((p | q) & HI_MORE)) {
+        set_field<LATE>(n.w, T_APP, word);
+        return true;
+      }
+      x = (x & (SUP_OVF - 1)) | (u64)p << SUP_BITS;
+      y = (y & (SUP_OVF - 1)) | (u64)q << SUP_BITS;
+    }
+    const u32 r = copy_of_app(nodes, id, class_in(nodes, a, v), class_in(nodes, b, w), x, y);
+    if (r != id) {
+      set_field<LATE>(n.rep, 0, r);
+      word |= F_COPY;
+    } else {
+      stall();
+    }
+  }
+  set_field<LATE>(n.w, T_APP, word);
+  return true;
+}
 // Finish any row. False if a part is not ready.
 template <bool LATE> FORCE_INLINE bool finish(const Rows nodes, u32 id) {
   static_assert(T_LAM == T_APP + 1 && T_PI == T_APP + 2);
   Row& n = nodes[id];
   const u32 kind = LATE ? word_in(nodes, id) : get_field(n.w), a = n.a, b = n.b;
   if (LATE && (kind & F_READY)) return true;   // another thread has been here for a row that is made of this one
-  if (LIKELY(kind - T_APP <= T_PI - T_APP)) {
+  if (LIKELY(kind == T_APP)) return finish_app<LATE>(nodes, n, id, a, b);
+  if (LIKELY(kind - T_LAM <= T_PI - T_LAM)) {
     const u32 v = word_in(nodes, a), w = word_in(nodes, b);
     if (UNLIKELY(!(v & w & F_READY))) return false;
     if (LIKELY((i32)(v | w) >= 0)) {
-      if (LIKELY(kind == T_APP)) finish_in<T_APP, LATE>(nodes, n, id, a, b, v, w);
-      else if (kind == T_LAM) finish_in<T_LAM, LATE>(nodes, n, id, a, b, v, w);
+      if (kind == T_LAM) finish_in<T_LAM, LATE>(nodes, n, id, a, b, v, w);
       else finish_in<T_PI, LATE>(nodes, n, id, a, b, v, w);
       return true;
     }

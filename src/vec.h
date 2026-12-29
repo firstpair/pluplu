@@ -186,6 +186,15 @@ FORCE_INLINE u32 spread(u64 m, const u32* src, u32* dst) {
   return k;
 }
 
+// One step of a hash of 32 bits.
+FORCE_INLINE u64 step(u64 h, u64 x) {
+#if VEC_AVX2
+  return _mm_crc32_u64(h, x);
+#else
+  h = (h ^ x) * 0x9E3779B97F4A7C15ull;
+  return (u32)(h ^ h >> 32);
+#endif
+}
 // The content of a record is k words of 8 bytes at q. Four can always be read
 // there, and what is not of the record is zero. Few records have more than four
 // words, but how many a record has cannot be foretold: so for up to four no
