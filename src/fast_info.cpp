@@ -12,7 +12,8 @@
 //    one. And if a binder's type is a proposition, that one, for any two proofs
 //    of the same proposition are equal; provided that it is the same one: its
 //    type must not mention an argument that nobody has compared.
-#include "fast.h"
+#include "kernel.h"
+#include "wk.h"
 
 namespace {
 
@@ -183,6 +184,15 @@ static u64 read_const_info(const Decl* d) {
   return r;
 }
 
+// Is it one of the functions that have a native version?
+bool may_be_native(u32 name) {
+  const u32 fs[] = {WK.Nat_add, WK.Nat_sub, WK.Nat_mul, WK.Nat_pow, WK.Nat_gcd, WK.Nat_mod, WK.Nat_div,
+                    WK.Nat_beq, WK.Nat_ble, WK.Nat_land, WK.Nat_lor, WK.Nat_xor, WK.Nat_shiftLeft,
+                    WK.Nat_shiftRight, WK.Nat_succ, WK.ByteArray_size, WK.ByteArray_getAsNat};
+  for (u32 f : fs)
+    if (f == name) return true;
+  return false;
+}
 // Worked out when first asked for and kept for all workers. Two may find it out
 // at once: they find the same.
 static u64* info_table() {
@@ -217,4 +227,16 @@ int row_is_prop(u32 row) {
     case DATA: return 0;
     default: return 2;
   }
+}
+
+void FastStats::print() const {
+  auto M = [](u64 x) { return (double)x * 1e-6; };
+  fprintf(stderr, "  %llu sessions, %llu of open values; %.0f MB of values; %.2fM steps\n", (unsigned long long)resets,
+          (unsigned long long)open_resets, M(units * 8), M(steps));
+#ifdef PLU_COUNT
+  fprintf(stderr, "  %.2fM values (%.2fM open, %.0f bytes each); %.2fM evaluated, %.2fM typed, %.2fM checked, %.2fM found again\n",
+          M(values), M(opens), values ? (double)units * 8 / (double)values : 0.0, M(evals), M(types), M(checks), M(hits));
+#endif
+  fprintf(stderr, "  %.2fM guesses at equal arguments, %.2fM ran out after %.2fM steps; %llu thrown, %llu steps put off\n",
+          M(probes), M(probes_out), M(probe_lost), (unsigned long long)thrown, (unsigned long long)waited);
 }

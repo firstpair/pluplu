@@ -11,7 +11,7 @@
 // rejects the file at once. One that could not be decided declines the file,
 // unless another one is rejected.
 #include "check.h"
-#include "fast.h"
+#include "kernel.h"
 #include "order.h"
 #include "prelude.h"
 #include "ref.h"
@@ -57,7 +57,7 @@ struct WorkerState {
   u64 early_blocks = 0;              // of those that it accepted
   u64 records = 0, record_sum = 0;   // how many it has checked, and the sum of their numbers
   RK* K = nullptr;
-  FK* F = nullptr;
+  FastKernel* F = nullptr;
   bool ready = false;                // both are, for the records that are left when all has been read
   // -v: CPU time and number of records by kind of declaration (7: blocks)
   u64 kind_ns[8] = {}, kind_n[8] = {};
@@ -131,7 +131,7 @@ static const u64 ALONE_STEPS = 1u << 13;   // in one record
 static void fetch_help();
 
 // What f finds with the fast kernel. All is well if it is `good`.
-template <class T, class F> static T fast_try(FK& K, T good, F&& f) {
+template <class T, class F> static T fast_try(FastKernel& K, T good, F&& f) {
   if (LIKELY(!g_alone)) return f();
   K.first_try = ALONE_STEPS;
   const T r = f();
@@ -296,7 +296,7 @@ static bool stands_on_rejected(u32 t, bool direct) {
 }
 
 static void new_fast_kernel(WorkerState& W) {
-  W.F = new FK();
+  W.F = make_fast_kernel(W.index);
   W.F->init();
   W.F->format = G.format;
   W.F->quot_init = g_quot_init;
@@ -609,6 +609,7 @@ static void print_totals(WorkerState* ws, int n) {
   u64 kind_ns[8] = {}, kind_n[8] = {};
   WorkerState sum;
   FastStats f;
+  int kernels = 0, wide = 0;
   for (int i = 0; i < n; i++) {
     const WorkerState& W = ws[i];
     for (int k = 0; k < 8; k++) {
@@ -626,7 +627,10 @@ static void print_totals(WorkerState* ws, int n) {
     sum.ref_only_ns += W.ref_only_ns;
     sum.typed_n += W.typed_n;
     sum.typed_ns += W.typed_ns;
-    if (W.F) f.add(W.F->totals());
+    if (!W.F) continue;
+    f.add(W.F->totals());
+    kernels++;
+    wide += W.F->wide;
   }
   fprintf(stderr, "cpu by kind:");
   for (int k = 0; k < 8; k++)
@@ -639,6 +643,7 @@ static void print_totals(WorkerState* ws, int n) {
     fprintf(stderr, "fast kernel: %llu accepted, %llu given up after %.2fs (then %.2fs in the reference kernel)\n",
             (unsigned long long)f.accepted, (unsigned long long)f.fallbacks, (double)sum.gave_up_ns * 1e-9,
             (double)sum.retry_ns * 1e-9);
+    if (wide) fprintf(stderr, "  %d of %d with AVX-512\n", wide, kernels);
     for (u32 i = 0; i < sum.nwhy; i++)
       fprintf(stderr, "  given up: %llu in %.2fs: %s\n", (unsigned long long)sum.why[i].n,
               (double)sum.why[i].ns * 1e-9, sum.why[i].why);

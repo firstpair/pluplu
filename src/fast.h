@@ -34,7 +34,11 @@
 // that same type were open before it. So the same term under the same types
 // is the same value wherever it is met, and what was found out about it
 // holds there too: a fact about a value depends on nothing but the value.
+//
+// This header and the files fast_eval, fast_tc, fast_whnf and closed.cpp are
+// compiled twice: see fast_wide.cpp. What both copies share is in kernel.h.
 #pragma once
+#include "kernel.h"
 #include "level.h"
 #include "wk.h"
 #include "prelude.h"
@@ -42,6 +46,13 @@
 #include "vec.h"
 
 typedef u32 V;      // a value: where its record begins, in units of 8 bytes; 0 is none
+
+static FORCE_INLINE u32 row_tag(size_t row) { return G.nodes[row].w & 15u; }
+static const u64 NAT_MAX_SIZE = 128ull * 1024 * 1024;   // LEAN_NAT_MAX_SIZE's default
+static FORCE_INLINE u64 nat_size_in_bytes(const BN* b) { return (u64)(b->n ? b->n : 1) * 8; }
+// Fields a stored declaration claims are not trusted before its own check
+// has passed: a count beyond this is given up rather than followed.
+static const u32 MAX_FIELDS = 1u << 20;
 
 enum : u32 {
   V_NONE = 0,
@@ -111,24 +122,6 @@ struct Val {
 };
 static_assert(sizeof(Val) == 32, "a record's head and first word");
 
-// What a constant's declaration tells about its applications (fast_info.cpp).
-static const u32 CI_ARGS = 48;                        // bit i below: argument i need not be the same in two
-static const u64 CI_SKIP = (1ull << CI_ARGS) - 1;     // applications for them to be equal, given that there
-static const u32 CI_ARITY_SHIFT = 48;                 // are as many as the seven bits from here say
-static const u64 CI_PROOF = 1ull << 56;               // applications are proofs
-static const u64 CI_DATA = 1ull << 57;                // applications are no proofs
-static const u64 CI_PROP = 1ull << 58;                // applications that are types are propositions
-static const u64 CI_TYPE = 1ull << 59;                // applications that are types are no propositions
-static const u64 CI_NATIVE = 1ull << 60;              // without universe levels it may be a native function
-static const u64 CI_KNOWN = 1ull << 63;
-u64 const_info(const Decl* d);
-void fetch_const_info(u32 decl);   // it will be asked for
-void forget_const_info(const Decl* d);   // since what the kernel knows by name has changed
-void forget_const_infos();               // since the declarations are others
-// The same of a type as the file wrote it: 1 if it is a proposition, 0 if not, 2 if that does not show.
-int row_is_prop(u32 row);
-bool may_be_native(u32 name);
-
 // The fast kernel gives the declaration up.
 [[noreturn]] NOINLINE void fast_fail(const char* why) noexcept;
 
@@ -160,7 +153,7 @@ struct alignas(64) NearLine {
   static const u32 PLACES = 12;
   u8 tag[PLACES];      // bits of the hash
   u32 n;               // places in use; above bit 4 the block: log2 of its lines, above bit 9 its first
-  u32 id[PLACES];      // the value, and five more bits of the hash
+  u32 id[PLACES];      // the value
 };
 static_assert(sizeof(NearLine) == 64);
 static const u32 LINE_SHIFT = 5;
@@ -179,47 +172,9 @@ struct Tier {
   u32 used() const { return n - first; }
 };
 
-// What only `-v` shows and what would be counted all the time is counted in
-// builds with PLU_COUNT.
-#ifdef PLU_COUNT
-#define COUNT(what) ((void)(what)++)
-#else
-#define COUNT(what) ((void)0)
-#endif
-
-struct FastStats {
-  u64 decls = 0, accepted = 0, fallbacks = 0, resets = 0, open_resets = 0;
-  u64 values = 0, opens = 0, units = 0, evals = 0, types = 0, checks = 0, hits = 0, steps = 0;
-  u64 probes = 0, probes_out = 0, probe_lost = 0, thrown = 0, waited = 0;
-  void add(const FastStats& o) {
-    decls += o.decls;
-    accepted += o.accepted;
-    fallbacks += o.fallbacks;
-    resets += o.resets;
-    open_resets += o.open_resets;
-    values += o.values;
-    opens += o.opens;
-    units += o.units;
-    evals += o.evals;
-    types += o.types;
-    checks += o.checks;
-    hits += o.hits;
-    steps += o.steps;
-    probes += o.probes;
-    probes_out += o.probes_out;
-    probe_lost += o.probe_lost;
-    thrown += o.thrown;
-    waited += o.waited;
-  }
-  void print() const;
-};
-
 enum : int { Q_FALSE = 0, Q_TRUE = 1, Q_UNDEF = 2 };
 
-struct FK {
-  int format = 32;
-  bool quot_init = false;
-
+struct FK final : FastKernel {
   // ---- values, in reserved address space: a record never moves
   char* mem = nullptr;
   NearLine* near_lines = nullptr;   // by id >> LINE_SHIFT
@@ -322,12 +277,7 @@ struct FK {
   // Where a closure is put together before it is looked up. Not on the stack:
   // it would lie there once for every level of a deep recursion.
   alignas(64) u32 gathered[64 + 2 * SPARE];
-  u32 hidden_at = 0;          // the declarations of a block that are not there yet (check_block)
-  u32 hidden_n = 0;
   u32 tasks_seen = 0;         // the last record that this session has looked at, plus one
-  u64 steps = 0;              // work done on this declaration
-  u64 step_limit = 0;         // give up beyond this
-  u64 first_try = ~0ull;      // and beyond this, which changes nothing before
   u64 steps_in_all() const { return step_limit < first_try ? step_limit : first_try; }
   u64 step_stop = 0;          // where the comparison in progress stops, as far as it is a guess
   u64 step_hard = 0;          // where a reduction is broken off: steps_in_all() unless on a budget
@@ -341,32 +291,25 @@ struct FK {
   u32 closed_limit = 0;       // at a declaration boundary past this many units of closed values all is
   u32 open_limit = 0;         // dropped, past this many of open ones those
   u32 large = 0;              // a store of more units than this gives its memory back then
-  const char* why = nullptr;
   FastStats st;
 
-  void init();
-  // As if it were new: on another thread, and after what is known of the export
-  // as a whole has changed.
-  void start_over();
+  void init() override;
+  void start_over() override;
   void reset_open();
   void reset_session();
   void set_places(u32 most);
   void full_caches();
   void clear_open_caches();
   void clear_closed_caches();
-  FastStats totals() const {
+  FastStats totals() const override {
     FastStats t = st;
     t.values += tier[0].made + tier[1].made;
     t.opens += tier[1].made;
     t.units += tier[0].used() + tier[1].used();
     return t;
   }
-  // True: the declaration is accepted. False: not decided here. Of a type, a
-  // constructor or a recursor only that the type it states is well typed.
-  bool check_decl(const Decl* d);
-  // Types what the file states for an inductive block, in three steps: its
-  // types, its constructors, its recursors. Returns how many of them went well.
-  u32 check_block(u32 task, bool early = false);
+  bool check_decl(const Decl* d) override;
+  u32 check_block(u32 task, bool early) override;
 
   // ---- values (fast_eval.cpp)
   // The checking build looks at every number before it is used: is it one of a
@@ -427,6 +370,14 @@ struct FK {
   V intern_block(Tier& T, NearLine& L, u32 h, u32 w, const u64* q, u32 k);
   V find_near(const NearLine& L, u32 h, u32 w, const u64* q, u32 k) const;
   static void put_near(NearLine& L, u32 h, V id);
+#if VEC_WIDE
+  // The same for a content of n <= 16 cells in a register.
+  V intern_cells(u32 w, __m512i r, u32 n, V newest);
+  NOINLINE V intern_cells_block(NearLine& L, u32 h, u32 w, __m512i r, u32 n, V newest);
+  NOINLINE V intern_cells_far(u32 w, __m512i r, u32 n, V newest);
+  V find_cells(const NearLine& L, u32 h, u32 w, __m512i r, u32 n) const;
+  V add_cells(Tier& T, u32 w, __m512i r, u32 n);
+#endif
   bool larger_block(Tier& T, NearLine& L);
   V put_far(Tier& T, u32 place, u32 hbits, V id);
   u32 hash_of(V v);
@@ -455,7 +406,7 @@ struct FK {
     if (LIKELY(s.key == key)) return s.val;
     return mk_const_miss(name, list);
   }
-  V mk_const_miss(u32 name, u32 list);
+  NOINLINE V mk_const_miss(u32 name, u32 list);
   V mk_app(V h, const V* as, u32 n);       // as: the arguments, last first, and SPARE cells that may be read
   V mk_app_value(V h, const V* as, u32 n);
   V mk_app_fwd(V h, const V* as, u32 n);   // first first
@@ -933,6 +884,8 @@ struct FK {
   bool is_nat_succ(V v, V* pred);
 };
 
+// A constant without levels that the kernel knows by name.
+#define WKV(id) wk(WKI_##id, WK.id)
 #define FK_CHECK_STACK() \
   do { if (UNLIKELY(stack_below(stack_limit))) stack_exhausted(); } while (0)
 

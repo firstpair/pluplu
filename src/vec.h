@@ -9,8 +9,12 @@
 #include "base.h"
 
 // No AES on x86-64: compilers that build for Haswell do not take it for granted.
+// With PLU_WIDE this is compiled for processors with AVX-512 (fast_wide.cpp).
 #if defined(__AVX2__) && defined(__SSE4_2__)
 #define VEC_AVX2 1
+#ifdef PLU_WIDE
+#define VEC_WIDE 1
+#endif
 #include <immintrin.h>
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_AES) && defined(__ARM_FEATURE_CRC32)
 #if __has_include(<arm_neon.h>)
@@ -104,10 +108,35 @@ FORCE_INLINE void collect8(const u32* src, u32 m, u32* dst) {
 #endif
 }
 
+// So many words are written at once: a run of cells that is spread to has room
+// for a multiple of them.
+#if VEC_WIDE
+static const u32 BLOCK = 16;
+// Those of 16 words that m selects, in order, then zeros. No other is read.
+FORCE_INLINE __m512i pick16(const u32* src, u32 m) {
+  const __mmask16 b = (__mmask16)m;
+  return _mm512_maskz_compress_epi32(b, _mm512_maskz_loadu_epi32(b, src));
+}
+#else
+static const u32 BLOCK = 8;
+#endif
+
 // The words of src that m selects go to dst, in order; their number is
 // returned. After them come zeros up to a multiple of eight words, at the least.
 FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst) {
-#if VEC_AVX2 || VEC_NEON
+#if VEC_WIDE
+  if (!m) return 0;
+  const u32 z = (u32)__builtin_ctzll(m);
+  m >>= z;
+  src += z;
+  u32 k = 0;
+  for (;; src += 16) {
+    _mm512_storeu_si512(dst + k, pick16(src, (u32)m));
+    k += count(m & 0xFFFFu);
+    m >>= 16;
+    if (LIKELY(!m)) return k;
+  }
+#elif VEC_AVX2 || VEC_NEON
   if (!m) return 0;
   const u32 z = (u32)__builtin_ctzll(m);
   m >>= z;
@@ -130,7 +159,27 @@ FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst) {
 
 // The same, and *most becomes the largest of these words; there is at least one.
 FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst, u32* most) {
-#if VEC_AVX2
+#if VEC_WIDE
+  const u32 z = (u32)__builtin_ctzll(m);
+  m >>= z;
+  src += z;
+  u32 k = 0;
+  __m512i top = _mm512_setzero_si512();
+  for (;; src += 16) {
+    const __m512i x = pick16(src, (u32)m);
+    _mm512_storeu_si512(dst + k, x);
+    top = _mm512_max_epu32(top, x);
+    k += count(m & 0xFFFFu);
+    m >>= 16;
+    if (LIKELY(!m)) break;
+  }
+  const __m256i h = _mm256_max_epu32(_mm512_castsi512_si256(top), _mm512_extracti64x4_epi64(top, 1));
+  __m128i t = _mm_max_epu32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+  t = _mm_max_epu32(t, _mm_unpackhi_epi64(t, t));
+  t = _mm_max_epu32(t, _mm_shuffle_epi32(t, 1));
+  *most = (u32)_mm_cvtsi128_si32(t);
+  return k;
+#elif VEC_AVX2
   const u32 z = (u32)__builtin_ctzll(m);
   m >>= z;
   src += z;
@@ -161,11 +210,16 @@ FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst, u32* most) {
 }
 
 // The way back: the first word of src goes where m has its first bit, and so
-// on. dst has room for the bits of m rounded up to a multiple of eight. What
+// on. dst has room for the bits of m rounded up to a multiple of BLOCK. What
 // goes to the other places means nothing. Returns how many words were taken.
 FORCE_INLINE u32 spread(u64 m, const u32* src, u32* dst) {
   u32 k = 0;
-#if VEC_AVX2
+#if VEC_WIDE
+  for (; m; m >>= 16, dst += 16) {
+    _mm512_storeu_si512(dst, _mm512_maskz_expandloadu_epi32((__mmask16)m, src + k));
+    k += count(m & 0xFFFFu);
+  }
+#elif VEC_AVX2
   for (; m; m >>= 8, dst += 8) {
     const __m256i ix = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)SPREAD.v[m & 255u]));
     _mm256_storeu_si256((__m256i*)dst,
@@ -200,6 +254,52 @@ FORCE_INLINE u64 step(u64 h, u64 x) {
 // words, but how many a record has cannot be foretold: so for up to four no
 // branch depends on it.
 static const u32 AT_ONCE = 4;
+#if VEC_WIDE
+// What a record is made of can also be put together in a register: up to 16
+// cells of four bytes, and zeros behind them. The sum of the products has each
+// cell in its upper half, and the last step mixes all of its bits.
+alignas(64) static const u64 ODD[8] = {0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full, 0x1D8E4E27C47D124Full, 0x589965CC75374CC3ull,
+                                       0x8EBC6AF09C88C6E3ull, 0xE7037ED1A0B428DBull, 0xA0761D6478BD642Full, 0xD6E8FEB86659FD93ull};
+FORCE_INLINE u32 hash_cells(u64 h, __m512i r) {
+  const __m512i p = _mm512_mullo_epi64(r, _mm512_load_si512(ODD));
+  const __m256i a = _mm256_add_epi64(_mm512_castsi512_si256(p), _mm512_extracti64x4_epi64(p, 1));
+  const __m128i b = _mm_add_epi64(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+  return (u32)_mm_crc32_u64(h, (u64)_mm_cvtsi128_si64(_mm_add_epi64(b, _mm_unpackhi_epi64(b, b))));
+}
+// The first n <= 16 cells from there on. No other is read.
+FORCE_INLINE __mmask16 first_cells(u32 n) { return (__mmask16)_bzhi_u32(0xFFFFu, n); }
+FORCE_INLINE __m512i load_cells(const void* p, u32 n) { return _mm512_maskz_loadu_epi32(first_cells(n), p); }
+// The greatest of the sixteen.
+FORCE_INLINE u32 greatest(__m512i r) {
+  const __m256i a = _mm256_max_epu32(_mm512_castsi512_si256(r), _mm512_extracti64x4_epi64(r, 1));
+  __m128i b = _mm_max_epu32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+  b = _mm_max_epu32(b, _mm_unpackhi_epi64(b, b));
+  return (u32)_mm_cvtsi128_si32(_mm_max_epu32(b, _mm_shuffle_epi32(b, 1)));
+}
+// x, and the first 15 cells of r behind it.
+FORCE_INLINE __m512i in_front(u32 x, __m512i r) { return _mm512_alignr_epi32(r, _mm512_set1_epi32((int)x), 15); }
+// The words of src that m selects, in order: the first sixteen of them.
+FORCE_INLINE __m512i collect_cells(u64 m, const u32* src) {
+  const u64 z = _tzcnt_u64(m) & 63;   // 0 if there are none: then src may be null
+  m >>= z;
+  src += z;
+  __m512i r = pick16(src, (u32)m);
+  if (LIKELY(!(m >> 16))) return r;
+  u32 k = count(m & 0xFFFFu);
+  while (m >>= 16) {
+    src += 16;
+    r = _mm512_mask_expand_epi32(r, (__mmask16)(0xFFFFu << k), pick16(src, (u32)m));
+    k += count(m & 0xFFFFu);
+    if (k >= 16) break;
+  }
+  return r;
+}
+FORCE_INLINE u32 hash_words(u32 w, const u64* q, u32 k) {
+  u32 h = hash_cells(w, load_cells(q, 2 * (k < 8 ? k : 8)));
+  for (u32 i = 8; UNLIKELY(i < k); i += 8) h = hash_cells(h, load_cells(q + i, 2 * (k - i < 8 ? k - i : 8)));
+  return h;
+}
+#else
 FORCE_INLINE u32 hash_words(u32 w, const u64* q, u32 k) {
 #if VEC_AVX2 || VEC_NEON
 #if VEC_AVX2
@@ -219,9 +319,13 @@ FORCE_INLINE u32 hash_words(u32 w, const u64* q, u32 k) {
   return (u32)(h >> 32);
 #endif
 }
+#endif
 // Are the k <= 4 words at r those at q? What is behind r's may be anything.
 FORCE_INLINE bool same_words(const void* r, const u64* q, u32 k) {
-#if VEC_AVX2
+#if VEC_WIDE
+  const __mmask8 differ = _mm256_cmpneq_epi64_mask(_mm256_loadu_si256((const __m256i*)r), _mm256_loadu_si256((const __m256i*)q));
+  return _bzhi_u32((u32)differ, k) == 0;
+#elif VEC_AVX2
   const __m256i e = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i*)r), _mm256_loadu_si256((const __m256i*)q));
   return _bzhi_u32(~(u32)_mm256_movemask_epi8(e), 8 * k) == 0;
 #else
@@ -248,34 +352,75 @@ FORCE_INLINE void copy_words(void* to, const u64* q) {
 // no two inlined functions share a place on the stack. So a function with many
 // lookups in it has one Kept, and hands it to all: only one of them can wait.
 struct Kept { u32 w[16]; };
+// A key's place in the cache is worked out from the first four of its values, its
+// first copy and its substitution. The values of the innermost variables come
+// first, and these change most: the others hardly ever tell two keys apart that
+// are in use at the same time.
 // near: the values are within twelve places of each other, which needs no
 // memory to put them together, and there are no more than twelve.
 FORCE_INLINE bool near(u64 m) { return !(m >> __builtin_ctzll(m) >> 12); }
 
-#if VEC_AVX2
+#if VEC_WIDE
+struct Key {
+  __m512i values;   // zeros behind them
+  u64 own;
+};
+FORCE_INLINE Key near_key(u64 m, const u32* src, u32 x, u32 y) {
+  const u32 z = (u32)__builtin_ctzll(m);
+  return Key{pick16(src + z, (u32)(m >> z)), (u64)y << 32 | x};
+}
+FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
+  __m512i v = _mm512_setzero_si512();
+  for (u32 k = 0; m; m >>= 16, src += 16) {
+    v = _mm512_mask_expand_epi32(v, (__mmask16)(0xFFFFu << k), pick16(src, (u32)m));
+    k += count(m & 0xFFFFu);
+  }
+  return Key{v, (u64)y << 32 | x};
+}
+// Where the entry of a key is: its bits from the sixth on may be used.
+FORCE_INLINE u64 place(const Key& k) {
+  const __m128i a = _mm512_castsi512_si128(k.values);
+  return _mm_crc32_u64(_mm_crc32_u64((u32)k.own, (u64)_mm_cvtsi128_si64(a)), (u64)_mm_extract_epi64(a, 1) ^ k.own);
+}
+FORCE_INLINE bool is_key(const u32* e, const Key& k) {
+  // The last four words are no values.
+  const u32 differ = (u32)_mm512_cmpneq_epi32_mask(k.values, _mm512_load_si512(e)) & 0xFFFu;
+  return !differ && load64(e + 12) == k.own;
+}
+FORCE_INLINE void put_key(u32* e, const Key& k) {   // the entry's own words become 0
+  _mm512_store_si512(e, k.values);
+  memcpy(e + 12, &k.own, 8);
+}
+FORCE_INLINE void keep(const Key& k, Kept& r) {
+  _mm512_storeu_si512(r.w, k.values);
+  memcpy(r.w + 12, &k.own, 8);
+}
+FORCE_INLINE Key kept(const Kept& k) { return Key{_mm512_maskz_loadu_epi32((__mmask16)0xFFFu, k.w), load64(k.w + 12)}; }
+#elif VEC_AVX2
 typedef __m256i Half;
 struct Key {
   Half lo, hi;
+  u64 own;   // the two words more, which are in hi as well
 };
 FORCE_INLINE __m256i pick(const u32* src, u32 m) {
   const __m256i ix = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)COLLECT.v[m]));
   const __m256i x = _mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i*)src), ix);
   return _mm256_andnot_si256(_mm256_srai_epi32(ix, 31), x);
 }
-FORCE_INLINE __m128i own(u32 x, u32 y) { return _mm_cvtsi64_si128((long long)((u64)y << 32 | x)); }
 FORCE_INLINE Key near_key(u64 m, const u32* src, u32 x, u32 y) {
   const u32 z = (u32)__builtin_ctzll(m);
   m >>= z;
   src += z;
   const __m256i lo = pick(src, (u32)m & 255u);
-  const __m128i o = own(x, y);
+  const u64 own = (u64)y << 32 | x;
+  const __m128i o = _mm_cvtsi64_si128((long long)own);
   // This makes the other half zero by itself. FTLC would keep a zero for it in memory.
-  if (LIKELY(!(m >> 8))) return Key{lo, _mm256_permute2x128_si256(_mm256_castsi128_si256(o), _mm256_castsi128_si256(o), 0x08)};
+  if (LIKELY(!(m >> 8))) return Key{lo, _mm256_permute2x128_si256(_mm256_castsi128_si256(o), _mm256_castsi128_si256(o), 0x08), own};
   const u32 k = count(m & 255u);
   const __m256i up = _mm256_permutevar8x32_epi32(pick(src + 8, (u32)(m >> 8)),
                                                  _mm256_load_si256((const __m256i*)SHIFT.from[k]));
   const __m256i stay = _mm256_load_si256((const __m256i*)SHIFT.stay[k]);
-  return Key{_mm256_or_si256(lo, _mm256_and_si256(up, stay)), _mm256_inserti128_si256(_mm256_andnot_si256(stay, up), o, 1)};
+  return Key{_mm256_or_si256(lo, _mm256_and_si256(up, stay)), _mm256_inserti128_si256(_mm256_andnot_si256(stay, up), o, 1), own};
 }
 FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
   u32 b[24];
@@ -284,19 +429,12 @@ FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
   b[12] = x;
   b[13] = y;
   b[14] = b[15] = 0;
-  return Key{_mm256_loadu_si256((const __m256i*)b), _mm256_loadu_si256((const __m256i*)(b + 8))};
+  return Key{_mm256_loadu_si256((const __m256i*)b), _mm256_loadu_si256((const __m256i*)(b + 8)), (u64)y << 32 | x};
 }
-// Where the entry of a key is: its bits from the sixth on may be used. The two
-// halves are put together, each word times its neighbour, and the sum of these.
-// Values and rows have fewer than 32 bits, so that with the constants no factor
-// is 0, which would hide the other.
+// Where the entry of a key is: its bits from the sixth on may be used.
 FORCE_INLINE u64 place(const Key& k) {
-  const __m256i a = _mm256_xor_si256(_mm256_xor_si256(k.lo, k.hi),
-                                     _mm256_setr_epi32((int)0x9E3779B1, (int)0xC2B2AE3D, (int)0xD6E8FEB9, (int)0x85EBCA77,
-                                                       (int)0xFF51AFD7, (int)0xC4CEB9FE, (int)0xA0761D65, (int)0xE7037ED1));
-  const __m256i s = _mm256_mul_epu32(a, _mm256_srli_epi64(a, 32));
-  const __m128i t = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
-  return (u64)_mm_cvtsi128_si64(_mm_add_epi64(t, _mm_unpackhi_epi64(t, t))) >> 20;
+  const __m128i a = _mm256_castsi256_si128(k.lo);
+  return _mm_crc32_u64(_mm_crc32_u64((u32)k.own, (u64)_mm_cvtsi128_si64(a)), (u64)_mm_extract_epi64(a, 1) ^ k.own);
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   const u32 a = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_load_si256((const __m256i*)e), k.lo));
@@ -312,7 +450,7 @@ FORCE_INLINE void keep(const Key& k, Kept& r) {
   _mm256_storeu_si256((__m256i*)(r.w + 8), k.hi);
 }
 FORCE_INLINE Key kept(const Kept& k) {
-  return Key{_mm256_loadu_si256((const __m256i*)k.w), _mm256_loadu_si256((const __m256i*)(k.w + 8))};
+  return Key{_mm256_loadu_si256((const __m256i*)k.w), _mm256_loadu_si256((const __m256i*)(k.w + 8)), load64(k.w + 12)};
 }
 #elif VEC_NEON
 typedef uint8x16x2_t Half;
@@ -367,12 +505,9 @@ FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
   return r;
 }
 FORCE_INLINE u64 place(const Key& k) {
-  const uint8x16_t none = vdupq_n_u8(0);
-  uint8x16_t h = vaesmcq_u8(vaeseq_u8(k.lo.val[0], k.hi.val[1]));
-  h = vaesmcq_u8(vaeseq_u8(h, k.lo.val[1]));
-  h = vaesmcq_u8(vaeseq_u8(h, k.hi.val[0]));
-  h = vaesmcq_u8(vaeseq_u8(h, none));
-  return vgetq_lane_u64(vreinterpretq_u64_u8(h), 0);
+  const uint64x2_t a = vreinterpretq_u64_u8(k.lo.val[0]);
+  const u64 own = vgetq_lane_u64(vreinterpretq_u64_u8(k.hi.val[1]), 0);
+  return __crc32cd(__crc32cd((u32)own, vgetq_lane_u64(a, 0)), vgetq_lane_u64(a, 1) ^ own);
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   const u8* p = (const u8*)e;
@@ -407,10 +542,7 @@ FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
 }
 FORCE_INLINE Key near_key(u64 m, const u32* src, u32 x, u32 y) { return far_key(m, src, x, y); }
 FORCE_INLINE u64 place(const Key& k) {
-  u64 h = mum(k.lo.q[0] ^ k.hi.q[2] ^ 0x243F6A8885A308D3ull, k.lo.q[1] ^ 0x13198A2E03707344ull);
-  h ^= mum(k.lo.q[2] ^ 0xA4093822299F31D0ull, k.lo.q[3] ^ 0x082EFA98EC4E6C89ull);
-  if (k.hi.q[0] | k.hi.q[1]) h ^= mum(k.hi.q[0] ^ 0x452821E638D01377ull, k.hi.q[1] ^ 0xBE5466CF34E90C6Cull);
-  return h * 0x9E3779B97F4A7C15ull >> 32;
+  return mum(k.lo.q[0] ^ k.hi.q[2] ^ 0x243F6A8885A308D3ull, k.lo.q[1] ^ 0x13198A2E03707344ull) * 0x9E3779B97F4A7C15ull >> 32;
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
   u64 d = 0;

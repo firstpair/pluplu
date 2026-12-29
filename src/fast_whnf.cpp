@@ -4,15 +4,6 @@
 #include "fast.h"
 #include "ref.h"
 
-static const u64 NAT_MAX_SIZE = 128ull * 1024 * 1024;   // LEAN_NAT_MAX_SIZE's default
-static FORCE_INLINE u64 nat_size_in_bytes(const BN* b) { return (u64)(b->n ? b->n : 1) * 8; }
-
-// Fields a stored declaration claims are not trusted before its own check
-// has passed: a count beyond this is given up rather than followed.
-static const u32 MAX_FIELDS = 1u << 20;
-
-#define WKV(id) wk(WKI_##id, WK.id)
-
 // ---------------------------------------------------------------------------
 // Literals as constructor applications.
 

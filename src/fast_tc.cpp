@@ -16,20 +16,14 @@
 #include "fast.h"
 #include "ref.h"
 
-static const u64 NAT_MAX_SIZE = 128ull * 1024 * 1024;   // LEAN_NAT_MAX_SIZE's default
-static FORCE_INLINE u64 nat_size_in_bytes(const BN* b) { return (u64)(b->n ? b->n : 1) * 8; }
-static const u32 MAX_FIELDS = 1u << 20;
 // A reduction may go on this far beyond the budget of the guess it is part of
 // (its result is kept, so the work is not lost), and one side of a comparison
 // this far before the other gets its turn.
 static const u64 WHNF_SLACK = 4096, WHNF_WAIT = 8192;
 
-#define WKV(id) wk(WKI_##id, WK.id)
-
 static FORCE_INLINE u64 pair_key(u32 a, u32 b) {
   return a < b ? ((u64)a << 32) | b : ((u64)b << 32) | a;
 }
-static FORCE_INLINE u32 row_tag(size_t row) { return G.nodes[row].w & 15u; }
 
 // ---------------------------------------------------------------------------
 // Types of values that are known to be well typed.
