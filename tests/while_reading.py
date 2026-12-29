@@ -197,7 +197,7 @@ def shuffled(path, seed):
 def run(binary, path, threads, env):
     r = subprocess.run([binary, "-v", "-j", str(threads), "--stack-mb", "60", path], capture_output=True, text=True,
                        env={**os.environ, **env})
-    m = re.search(r"while reading: (\d+) records accepted, \d+ given up; (\d+) have to be checked again", r.stderr)
+    m = re.search(r"while reading: (\d+) records accepted, \d+ given up;.* (\d+) have to be checked again", r.stderr)
     return r.returncode, (int(m[1]), int(m[2])) if m else (0, 0), r.stderr
 
 
