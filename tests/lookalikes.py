@@ -27,19 +27,74 @@ from left_out import Export, app, c, lam, pi, proj, v
 from renamed import SPECIAL, verdicts
 
 PROP, TYPE, KIND, SORTU, TYPEU = ("sort", 0), ("sort", 1), ("sort", 2), ("sort", 3), ("sort", 4)
-LEVEL0, LEVEL1, LEVEL2, U = 0, 1, 2, 3
+LEVEL0, LEVEL1, LEVEL2, U, V = 0, 1, 2, 3, 5
 
 
 def cl(name, *levels):
     return ("cl", name, levels)
 
 
+def put(t, env):
+    """t with other terms for some of its variables."""
+    if t[0] == "v":
+        return env.get(t[1], t)
+    if t[0] in ("lam", "forallE"):
+        return (t[0], t[1], put(t[2], env), put(t[3], {x: y for x, y in env.items() if x != t[1]}))
+    return ("app", put(t[1], env), put(t[2], env)) if t[0] == "app" else t
+
+
+def peel(t, x, n=None):
+    """The first n binders or all, now called x0, x1, ..., and what they are before."""
+    out = []
+    while t[0] == "forallE" and len(out) != n:
+        y = x + str(len(out))
+        out.append((y, t[2]))
+        t = put(t[3], {t[1]: v(y)})
+    return out, t
+
+
+def spine(t):
+    args = []
+    while t[0] == "app":
+        t, args = t[1], [t[2]] + args
+    return t[1], args
+
+
+def over(binders, kind, t):
+    for x, ty in reversed(binders):
+        t = (kind, x, ty, t)
+    return t
+
+
+def recursor(name, ty, ctors, params, levels, large):
+    """Its type, and for each constructor how many fields it has and what the recursor makes of it."""
+    own = (U,) if levels else ()
+    to = (V if levels else U,) if large else ()
+    names = lambda binders: [v(x) for x, _ in binders]
+    ps, rest = peel(ty, "p", params)
+    ix, _ = peel(rest, "i")
+    itself = app(cl(name, *own), *names(ps + ix))
+    head = ps + [("M", over(ix + [("t", itself)], "forallE", ("sort", to[0]) if large else PROP))]
+    made = []
+    for j, (ctor, t) in enumerate(ctors):
+        fs, result = peel(peel(t, "p", params)[1], "f")
+        again = [(x, spine(ft)[1][params:]) for x, ft in fs if spine(ft)[0] == name]
+        head.append(("m%d" % j, over(fs + [("h" + x, app(v("M"), *ix_, v(x))) for x, ix_ in again], "forallE",
+                                     app(v("M"), *spine(result)[1][params:], app(cl(ctor, *own), *names(ps + fs))))))
+        made.append((j, fs, again))
+    rec = app(cl(name + ".rec", *to, *own), *names(head))
+    rules = [(len(fs), over(head + fs, "lam", app(v("m%d" % j), *names(fs), *(app(rec, *ix_, v(x)) for x, ix_ in again))))
+             for j, fs, again in made]
+    return over(head + ix + [("t", itself)], "forallE", app(v("M"), *names(ix), v("t"))), rules
+
+
 class File(Export):
-    def __init__(self, version, called):
+    def __init__(self, version, called, stated=True):
+        """stated: with the recursors, or they are left to the checker."""
         super().__init__()
         self.rows[0]["meta"]["format"]["version"] = version
-        self.new, self.called = version >= "3.2", called
-        self.rows += [{"il": 2, "succ": 1}, {"il": 3, "param": self.name("u")}, {"il": 4, "succ": 3}]
+        self.new, self.called, self.stated = version >= "3.2", called, stated
+        self.rows += [{"il": 2, "succ": 1}, {"il": 3, "param": self.name("u")}, {"il": 4, "succ": 3}, {"il": 5, "param": self.name("u_1")}]
 
     def real(self, s):
         """The name of a constant or of what is below it."""
@@ -70,7 +125,7 @@ class File(Export):
         self.rows.append({kind: d})
 
     def block(self, name, ty, ctors, params=0, indices=0, levels=False, large=True, k=False, one=False, rec=False):
-        """An inductive type, its recursor left to the checker."""
+        """An inductive type."""
         def fields(t):
             n = 0
             while t[0] == "forallE":
@@ -84,7 +139,16 @@ class File(Export):
                       numIndices=indices, numNested=0, type=self.term(ty), **more)]
         made = [dict(base, cidx=i, induct=n, name=self.name(self.real(x)), numFields=fields(t), type=self.term(t))
                 for i, (x, t) in enumerate(ctors)]
-        self.rows.append({"inductive": {"types": types, "ctors": made, "recs": []}})
+        recs = []
+        if self.stated:
+            rec, rules = recursor(name, ty, ctors, params, levels, large)
+            if self.new and not large:
+                rules = []     # Lean 4.38 makes none for a recursor that proves only propositions
+            to = [self.name("u_1" if levels else "u")] if large else []
+            recs = [dict(all=[n], isUnsafe=False, k=k, levelParams=to + lps, name=self.name(self.real(name + ".rec")), numIndices=indices,
+                         numMinors=len(ctors), numMotives=1, numParams=params, type=self.term(rec),
+                         rules=[dict(ctor=self.name(self.real(x)), nfields=m, rhs=self.term(r)) for (x, _), (m, r) in zip(ctors, rules)])]
+        self.rows.append({"inductive": {"types": types, "ctors": made, "recs": recs}})
 
 
 N, B, S, L = c("N"), c("B"), c("S"), c("L")
@@ -206,7 +270,7 @@ def refusable(version, called):
 
 def answer(job):
     binary, folder, version, called, i, (ty, l, x, y) = job
-    f = File(version, called)
+    f = File(version, called, stated=i % 8 != 7)
     everything(f)
     f.define("claim", app(cl("Same", l), ty, x, y), app(cl("Same.refl", l), ty, x), kind="thm")
     return version, called, i, verdicts(binary, f.text(), folder, 20)
@@ -239,7 +303,7 @@ def main():
                 seen[a] = seen.get(a, 0) + 1
             if not called:
                 plain[version, i] = r
-                if r[0] != r[1] or r[0] not in (0, 1):
+                if len(set(r)) != 1 or r[0] not in (0, 1):
                     wrong += 1
                     print("WRONG with neutral names, %s: %s and %s: %s" % (version, x, y, r))
                 continue

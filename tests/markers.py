@@ -128,18 +128,15 @@ def declare(f, name, meaning):
         f.block(name, pi("A", PROP, rest(TYPE)), [(name + ".mk", make)], params=len(args), one=True,
                 stated=(rec, [(name + ".mk", 1, rule)]))
         return lambda t: app(c(name), t) if name in ONE else app(c(name), t, TT)
-    body = {"Lean's": v("A"), "Lean's in two steps": app(c("same"), v("A")), "another": pi("x", v("A"), v("A"))}[meaning]
+    body = {"Lean's": v("A"), "Lean's in two steps": app(c("same"), v("A")), "another": pi("x", v("A"), v("A")), "always True": T}[meaning]
     if meaning == "Lean's in two steps":
         f.define("same", pi("A", PROP, PROP), lam("A", PROP, v("A")))
     f.define(name, pi("A", PROP, rest(PROP)), lam("A", PROP, body if name in ONE else lam("x", T, body)))
     return lambda t: app(c(name), t) if name in ONE else app(c(name), t, TT)
 
 
-def in_another(f, name, meaning, place, off):
-    """A type W with a parameter, index, field or argument of a field of the type `name True`. off: as the
-    recursor states it, the mark is taken off."""
-    marked = declare(f, name, meaning)(T)
-    seen = T if off else marked
+def make_type(f, marked, seen, place):
+    """A type W with a parameter, index, field or argument of a field of the type `marked`, which is `seen` in the recursor."""
     W, M, m = c("W"), v("M"), v("m")
     if place == "field":
         ctor = pi("a", marked, W)
@@ -172,10 +169,30 @@ def in_another(f, name, meaning, place, off):
         f.block("W", TYPE, [("W.z", W), ("W.mk", pi("g", g, W))], rec="function",
                 stated=(rec, [("W.z", 0, over(v("n"))),
                               ("W.mk", 1, over(lam("g", g, app(m, v("g"), lam("a", seen, again)))))]))
+
+
+def in_another(f, name, meaning, place, off):
+    """The type `name True`. off: as the recursor states it, the mark is taken off."""
+    marked = declare(f, name, meaning)(T)
+    make_type(f, marked, T if off else marked, place)
     if meaning.startswith("Lean's"):
         # Lean compares term by term: what is equal by definition only will not do.
         return (RIGHT, RIGHT) if off else (WRONG, WRONG)
     return (WRONG, WRONG) if off else (RIGHT, WRONG)
+
+
+# How many of two marks we take off: both, if that changes nothing, although
+# without the outer one alone it may be another type; or else the outer one, if
+# that changes nothing, or none. Lean always takes off both, and then checks the
+# types in the recursor. So it refuses every file where that changes something.
+BOTH = {("Lean's", "Lean's"): 2, ("always True", "another"): 2, ("Lean's", "another"): 1, ("another", "Lean's"): 0}
+
+
+def two_marks(f, outer, inner, meanings, place, off):
+    """The type `outer (inner True)`. off: how many marks are taken off in the recursor."""
+    put, one = declare(f, outer, meanings[0]), declare(f, inner, meanings[1])(T)
+    make_type(f, put(one), (put(one), one, T)[off], place)
+    return RIGHT if off == BOTH[meanings] else WRONG, RIGHT if off == BOTH[meanings] == 2 else WRONG
 
 
 def cases():
@@ -186,6 +203,11 @@ def cases():
             for place in ("field", "parameter", "index", "function"):
                 for off in (True, False):
                     yield (name, "means " + meaning, place, "taken off" if off else "left on"), in_another, (name, meaning, place, off)
+    for outer, inner in (ONE, TWO[::-1], (ONE[1], TWO[0]), (TWO[1], ONE[0])):
+        for meanings in BOTH:
+            for place in ("field", "index"):
+                for off in range(3):
+                    yield (outer + " of " + inner, " and ".join(meanings), place, "%d off" % off), two_marks, (outer, inner, meanings, place, off)
 
 
 def main():

@@ -43,7 +43,9 @@ FAMILIES = {1: ["String String.mk", "String String.ofList", "Array Array.mk", "E
                 "List List.nil List.cons", "List List.cons List.nil"]}
 ONE = ("name", "param", "induct", "ctor", "typeName")
 MANY = ("levelParams", "all", "ctors")
-RUNS = ({}, {"PLU_FAST": "0"})
+# With the fast kernel, with the reference kernel alone, and as from a very slow
+# disk, so that a record is checked before anything after it has been read.
+RUNS = ({}, {"PLU_FAST": "0"}, {"PLU_COLD": "2", "PLU_CHUNK": "300"})
 # Its Nat is Lean's but for the names of the constructors, and it has a numeral.
 MENDED = {("nat-wrong-ctor-names-lit", "Nat Nat.zero Nat.succ for Nat")}
 
@@ -144,7 +146,7 @@ def show(t):
 
 
 def verdicts(binary, text, folder, seconds=5):
-    """The answers of both kernels; "time" if one takes too long."""
+    """The answers of all runs; "time" if one takes too long."""
     path = "%s/%d.ndjson" % (folder, os.getpid())
     # half a surrogate pair can only be written as the escape that it was
     with open(path, "w", encoding="utf-8", errors="backslashreplace") as f:
