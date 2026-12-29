@@ -17,6 +17,7 @@
 #include "ref.h"
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -462,11 +463,15 @@ static void share_out(u32 threads, u32 seen) {
   const u32 large = large_rows();
   g_backwards = !large;
   if (!g_backwards && (threads == 1 || (g_both && !s))) return;
-  for (u32 t = 0; t < G.ntasks; t++) {
-    if (LIKELY(rows_of(t) < large)) continue;
-    G.tasks[t].large = 1;
-    g_large.push(t);
-  }
+  std::mutex listing;
+  in_parallel((int)threads, G.ntasks, 1u << 14, [&](u64 lo, u64 hi) {
+    for (u32 t = (u32)lo; t < (u32)hi; t++) {
+      if (LIKELY(rows_of(t) < large)) continue;
+      G.tasks[t].large = 1;
+      std::lock_guard<std::mutex> lock(listing);
+      g_large.push(t);
+    }
+  });
   std::sort(g_large.d, g_large.d + g_large.n, [](u32 a, u32 b) {
     const u32 x = rows_of(a), y = rows_of(b);
     return g_backwards ? a > b : x != y ? x > y : a < b;
@@ -964,14 +969,25 @@ static void first_thread(void* p) {
   }
   supply_recursors(g_quot_init, g_verbose);
   CHECK(!G.decl_cap || G.ndecls <= G.decl_cap);   // see const_info
-  // What this export's prelude lets the kernel compute natively.
-  prelude_admit(g_verbose);
-
-  // Could the declarations be replayed one after the other? Settled first:
-  // definitions that unfold into each other would keep a kernel busy for ever.
-  double t0 = now_seconds();
-  const bool ordered = g_ordered = file_order_is_replayable(F.threads);
-  double t1 = now_seconds();
+  // What does this export's prelude let the kernel compute natively? And could the
+  // declarations be replayed one after the other? Settled first: definitions that
+  // unfold into each other would keep a kernel busy for ever. In a large file
+  // both at the same time.
+  double t0 = now_seconds(), t1 = 0;
+  auto look_at_order = [&](int threads) {
+    g_ordered = file_order_is_replayable(threads);
+    t1 = now_seconds();
+  };
+  if (F.threads > 1 && G.nnodes >= SMALL_FILE) {
+    std::thread other(look_at_order, F.threads - 1);
+    prelude_admit(g_verbose);
+    other.join();
+  } else {
+    prelude_admit(g_verbose);
+    t0 = now_seconds();
+    look_at_order(F.threads);
+  }
+  const bool ordered = g_ordered;
   confirm_early(F.ws, F.threads);
   if (!ordered || getenv("PLU_SEARCH")) {
     F.searched = true;

@@ -3512,6 +3512,7 @@ struct Reader {
   Feed feed;
   const Meanwhile* meanwhile = nullptr;
   bool in_table = false;              // G.decl_of_name has room for every name so far
+  bool declared_twice = false;        // some name in it is
   std::atomic<u64> nplaced{0};        // chunks whose declarations are in their places
   std::atomic_flag placing = ATOMIC_FLAG_INIT;
   u32 ndecls = 0, ntasks = 0;         // of these chunks
@@ -3552,8 +3553,9 @@ struct Reader {
       d = ck.decls[i];
       d.task += ntasks;
       if (G.format < 32) derive_classic_flags(d);
-      if (!in_table || G.decl_of_name[d.name] != NONE) continue;
-      __atomic_store_n(&G.decl_of_name[d.name], ndecls + i, __ATOMIC_RELEASE);
+      if (!in_table) continue;
+      if (G.decl_of_name[d.name] != NONE) declared_twice = true;
+      else __atomic_store_n(&G.decl_of_name[d.name], ndecls + i, __ATOMIC_RELEASE);
     }
     for (u32 i = 0; i < ck.tasks.n; i++) {
       Task& t = G.tasks[ntasks + i];
@@ -3982,43 +3984,29 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
     });
   }
 
-  // Binder names of lets, in order of expression id.
+  // The lists of all chunks together, in order of expression id: the binder
+  // names of lets, and the rows that name a constant or are a literal.
   {
-    u64 total = 0;
-    for (u64 i = 0; i < R.nchunks; i++) total += R.chunks[i].lets.n;
-    if (total >= 0xFFFFFFF0ull) decline("too many lets");
-    G.lets = (u64*)xmalloc((size_t)(total + 1) * 8);
-    u64 at = 0;
+    std::vector<u64> lets((size_t)R.nchunks + 1), crefs((size_t)R.nchunks + 1);
     for (u64 i = 0; i < R.nchunks; i++) {
-      Chunk& ck = R.chunks[i];
-      if (ck.lets.n) memcpy(G.lets + at, ck.lets.d, (size_t)ck.lets.n * 8);
-      at += ck.lets.n;
-      ck.lets.release();
+      lets[i + 1] = lets[i] + R.chunks[i].lets.n;
+      crefs[i + 1] = crefs[i] + R.chunks[i].crefs.n;
     }
-    G.nlets = (u32)total;
-  }
-  // Rows that name a constant or are a literal, in order of expression id.
-  {
-    u64 total = 0;
-    for (u64 i = 0; i < R.nchunks; i++) total += R.chunks[i].crefs.n;
-    G.crefs = (u64*)spare.take((size_t)total * 8);
-    std::vector<u64> base(R.nchunks + 1);
-    u64 at = 0;
-    for (u64 i = 0; i < R.nchunks; i++) {
-      base[i] = at;
-      at += R.chunks[i].crefs.n;
-    }
+    if (lets[R.nchunks] >= 0xFFFFFFF0ull) decline("too many lets");
+    G.nlets = (u32)lets[R.nchunks];
+    G.ncrefs = crefs[R.nchunks];
+    G.lets = (u64*)spare.take(((size_t)G.nlets + 1) * 8);
+    G.crefs = (u64*)spare.take(((size_t)G.ncrefs + 1) * 8);
     std::atomic<u64> nextc{0};
     run_parallel(threads, [&](int) {
-      for (;;) {
-        u64 i = nextc.fetch_add(1);
-        if (i >= R.nchunks) break;
+      for (u64 i; (i = nextc.fetch_add(1)) < R.nchunks;) {
         Chunk& ck = R.chunks[i];
-        if (ck.crefs.n) memcpy(G.crefs + base[i], ck.crefs.d, (size_t)ck.crefs.n * 8);
+        if (ck.lets.n) memcpy(G.lets + lets[i], ck.lets.d, (size_t)ck.lets.n * 8);
+        if (ck.crefs.n) memcpy(G.crefs + crefs[i], ck.crefs.d, (size_t)ck.crefs.n * 8);
+        ck.lets.release();
         ck.crefs.release();
       }
     });
-    G.ncrefs = total;
   }
 
   // Do two ids have one spelling?
@@ -4104,10 +4092,26 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   // Names the kernel refers to by spelling get ids of their own.
   add_wellknown_names();
 
-  // Declarations by name; a name may be declared once.
-  G.decl_of_name = (u32*)spare.take((size_t)G.nnames * 4);
-  memset(G.decl_of_name, 0xFF, (size_t)G.nnames * 4);
-  {
+  // Declarations by name; a name may be declared once. While the file was read
+  // this was noted already, unless there was nothing to check it for.
+  if (R.in_table && !G.dup_names) {
+    for (u32 i = run[0]; i < G.nnames; i++) G.decl_of_name[i] = NONE;
+    if (R.declared_twice) {
+      if (verbose) fprintf(stderr, "rejected: a name is declared twice\n");
+      return EXIT_REJECT;
+    }
+#ifdef PLU_DEBUG
+    u32 n = 0;
+    for (u32 i = 0; i < G.nnames; i++)
+      if (G.decl_of_name[i] != NONE) {
+        CHECK(G.decls[G.decl_of_name[i]].name == i);
+        n++;
+      }
+    CHECK(n == G.ndecls);
+#endif
+  } else {
+    G.decl_of_name = (u32*)spare.take((size_t)G.nnames * 4);
+    memset(G.decl_of_name, 0xFF, (size_t)G.nnames * 4);
     std::atomic<u32> nexti{0};
     std::atomic<bool> dup{false};
     run_parallel(threads, [&](int) {

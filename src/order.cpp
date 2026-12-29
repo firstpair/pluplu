@@ -41,12 +41,9 @@ u32 rep_of(const Decl* d) {
 // ---------------------------------------------------------------------------
 // The order of the file.
 
-// The record of the declaration of this name, plus one; 0 if there is none.
-static u32 task_p1(u32 name) {
-  if (name >= G.nnames) return 0;
-  u32 di = G.decl_of_name[name];
-  return di == NONE ? 0 : G.decls[di].task + 1;
-}
+// The declaration of this name, plus one; 0 if there is none.
+static u32 decl_p1(u32 name) { return name < G.nnames ? G.decl_of_name[name] + 1 : 0; }
+static_assert(NONE + 1 == 0);
 
 static u32 max_of(std::initializer_list<u32> xs) {
   u32 m = 0;
@@ -55,79 +52,120 @@ static u32 max_of(std::initializer_list<u32> xs) {
   return m;
 }
 
+static FORCE_INLINE u32 decls_in(const Task& T) { return T.kind == TK_INDUCT ? T.ntypes + T.nctors + T.nrecs : 1; }
 
+// The declarations stand in the order of their records. So a record comes after
+// all that it names if the last declaration that is named there stands before its
+// own ones.
 bool file_order_is_replayable(int threads) {
   // A literal counts as naming its type and all that the kernel makes of it.
-  u32 nat_t = max_of({task_p1(WK.Nat), task_p1(WK.Nat_zero), task_p1(WK.Nat_succ)});
-  u32 list_t = max_of({task_p1(WK.List), task_p1(WK.List_cons), task_p1(WK.List_nil)});
-  u32 bytes_t = max_of({task_p1(WK.ByteArray), task_p1(WK.Array), task_p1(WK.Array_mk), task_p1(WK.UInt8),
-                        task_p1(WK.UInt8_ofNat), list_t, nat_t});
-  u32 str_t;
-  if (G.format < 32)
-    str_t = max_of({task_p1(WK.String), task_p1(WK.String_ofList), task_p1(WK.Char), task_p1(WK.Char_ofNat),
-                    list_t, nat_t});
-  else
-    str_t = max_of({task_p1(WK.String), bytes_t});
+  const u32 nat = max_of({decl_p1(WK.Nat), decl_p1(WK.Nat_zero), decl_p1(WK.Nat_succ)});
+  const u32 list = max_of({decl_p1(WK.List), decl_p1(WK.List_cons), decl_p1(WK.List_nil)});
+  const u32 bytes = max_of({decl_p1(WK.ByteArray), decl_p1(WK.Array), decl_p1(WK.Array_mk), decl_p1(WK.UInt8),
+                            decl_p1(WK.UInt8_ofNat), list, nat});
+  const u32 str = G.format < 32 ? max_of({decl_p1(WK.String), decl_p1(WK.String_ofList), decl_p1(WK.Char),
+                                          decl_p1(WK.Char_ofNat), list, nat})
+                                : max_of({decl_p1(WK.String), bytes});
 
   // The reader noted every row that names a constant or is a literal: the
-  // name gives way to its declaration's record, plus one.
-  in_parallel(threads, G.ncrefs, 1u << 16, [&](u64 lo, u64 hi) {
+  // name gives way to its declaration, plus one. Of each piece of the list the
+  // last such declaration is wanted below.
+  const u64 PIECE = 1u << 16;
+  std::vector<u32> furthest((size_t)(G.ncrefs / PIECE) + 2);   // in the pieces before this one
+  in_parallel(threads, G.ncrefs, PIECE, [&](u64 lo, u64 hi) {
+    u32 run = 0;
     for (u64 i = lo; i < hi; i++) {
-      u32 nm = (u32)G.crefs[i];
-      u32 t;
-      if (nm == CREF_NAT) t = nat_t;
-      else if (nm == CREF_STR) t = str_t;
-      else if (nm == CREF_BYTES) t = bytes_t;
-      else t = task_p1(nm);
-      G.crefs[i] = (G.crefs[i] & 0xFFFFFFFF00000000ull) | t;
+      const u32 name = (u32)G.crefs[i];
+      const u32 d = name == CREF_NAT ? nat : name == CREF_STR ? str : name == CREF_BYTES ? bytes : decl_p1(name);
+      G.crefs[i] = (G.crefs[i] & 0xFFFFFFFF00000000ull) | d;
+      if (d > run) run = d;
     }
+    furthest[(size_t)(lo / PIECE) + 1] = run;
   });
-
-  // Is every block within one record, and alone there? Of two in one record
-  // neither would come before the other.
-  std::atomic<bool> spread{false};
-  in_parallel(threads, G.ntasks, 1u << 12, [&](u64 lo, u64 hi) {
-    for (u64 t = lo; t < hi; t++) {
-      const Task& T = G.tasks[t];
-      if (T.kind != TK_INDUCT) continue;
-      u32 n = T.ntypes + T.nctors + T.nrecs, block = NONE;
-      for (u32 i = 0; i < n; i++) {
-        const Decl* d = &G.decls[T.first + i];
-        if (d->safety != SAFE) continue;
-        const u32 rep = rep_of(d);
-        if (G.decls[rep].task != (u32)t || (block != NONE && rep != block)) spread.store(true, std::memory_order_relaxed);
-        block = rep;
-      }
-    }
-  });
-  bool ok = !spread.load();
+  for (size_t i = 1; i < furthest.size(); i++)
+    if (furthest[i] < furthest[i - 1]) furthest[i] = furthest[i - 1];
 
   // Rows only name rows before them, and a record only rows before it. So
-  // what a record can reach is named before it in the file; `run` is the
-  // furthest record any of that names, plus one.
-  u32 eq_t = task_p1(WK.Eq);
-  u64 j = 0;
-  u32 run = 0;
-  for (u32 t = 0; t < G.ntasks; t++) {
-    Task& T = G.tasks[t];
-    while (j < G.ncrefs && (u32)(G.crefs[j] >> 32) < T.rows_end) {
-      u32 x = (u32)G.crefs[j];
-      if (x > run) run = x;
-      j++;
+  // what a record can reach is named before it in the file; `run` is the last
+  // declaration that any of that names, plus one.
+  const u32 eq = decl_p1(WK.Eq);
+  std::atomic<bool> in_order{true};
+  in_parallel(threads, G.ntasks, 1u << 12, [&](u64 lo, u64 hi) {
+    // Where the rows of the first of these records begin.
+    const u32 row = lo ? G.tasks[lo - 1].rows_end : 0;
+    u64 j = 0;
+    for (u64 n = G.ncrefs; n;) {
+      const u64 half = n / 2;
+      if ((u32)(G.crefs[j + half] >> 32) < row) j += half + 1, n -= half + 1;
+      else n = half;
     }
-    if (T.kind == TK_INDUCT) {
-      T.careful = 1;
-      if (run > t + 1) ok = false;
-    } else {
-      const Decl& d = G.decls[T.first];
-      // The quotient's constants stand on `Eq`, which their types need not name.
-      T.careful = run > t || (d.kind == DK_QUOT && eq_t > t) ? 1 : 0;
-      if (T.careful && d.safety == SAFE) ok = false;
+    u32 run = furthest[(size_t)(j / PIECE)];
+    for (u64 i = j / PIECE * PIECE; i < j; i++)
+      if ((u32)G.crefs[i] > run) run = (u32)G.crefs[i];
+    bool ok = true;
+    for (u32 t = (u32)lo; t < (u32)hi; t++) {
+      Task& T = G.tasks[t];
+      for (; j < G.ncrefs && (u32)(G.crefs[j] >> 32) < T.rows_end; j++)
+        if ((u32)G.crefs[j] > run) run = (u32)G.crefs[j];
+      if (T.kind == TK_INDUCT) {
+        T.careful = 1;
+        const u32 n = decls_in(T);
+        if (run > T.first + n) ok = false;
+        // Is every block within one record, and alone there? Of two in one
+        // record neither would come before the other.
+        u32 block = NONE;
+        for (u32 i = T.first; i < T.first + n; i++) {
+          const Decl* d = &G.decls[i];
+          if (d->safety != SAFE) continue;
+          const u32 rep = rep_of(d);
+          if (rep - T.first >= n || (block != NONE && rep != block)) ok = false;
+          block = rep;
+        }
+      } else {
+        const Decl& d = G.decls[T.first];
+        // The quotient's constants stand on `Eq`, which their types need not name.
+        T.careful = run > T.first || (d.kind == DK_QUOT && eq > T.first) ? 1 : 0;
+        if (T.careful && d.safety == SAFE) ok = false;
+      }
     }
+    if (!ok) in_order.store(false, std::memory_order_relaxed);
+  });
+#ifdef PLU_DEBUG
+  // The same, one after the other, and by records.
+  {
+    const auto record_p1 = [](u32 d) { return d ? G.decls[d - 1].task + 1 : 0; };
+    u64 j = 0;
+    u32 run = 0;
+    bool ok = true;
+    for (u64 i = 1; i < G.ncrefs; i++) CHECK(G.crefs[i - 1] >> 32 < G.crefs[i] >> 32);
+    for (u32 t = 0; t < G.ntasks; t++) {
+      const Task& T = G.tasks[t];
+      CHECK(!t || G.tasks[t - 1].rows_end <= T.rows_end);
+      CHECK(T.first == (t ? G.tasks[t - 1].first + decls_in(G.tasks[t - 1]) : 0));
+      for (; j < G.ncrefs && (u32)(G.crefs[j] >> 32) < T.rows_end; j++) run = max_of({run, record_p1((u32)G.crefs[j])});
+      u32 block = NONE;
+      for (u32 i = 0; i < decls_in(T); i++) {
+        const Decl* d = &G.decls[T.first + i];
+        CHECK(d->task == t);
+        if (d->safety != SAFE) continue;
+        if (T.kind != TK_INDUCT) {
+          const bool far = run > t || (d->kind == DK_QUOT && record_p1(eq) > t);
+          CHECK(T.careful == far);
+          if (far) ok = false;
+          continue;
+        }
+        const u32 rep = rep_of(d);
+        if (G.decls[rep].task != t || (block != NONE && rep != block)) ok = false;
+        block = rep;
+      }
+      if (T.kind == TK_INDUCT && run > t + 1) ok = false;
+    }
+    CHECK(ok == in_order.load());
   }
+#endif
   G.crefs = nullptr;   // the memory is not the array's own: see Spare in reader.cpp
   G.ncrefs = 0;
-  return ok;
+  return in_order.load();
 }
 
 // ---------------------------------------------------------------------------
