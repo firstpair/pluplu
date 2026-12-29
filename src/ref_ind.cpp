@@ -31,6 +31,7 @@ struct Ind {
     u32* slot = K.c_visit.slot(e, &found);
     if (found) return false;
     *slot = 1;
+    K.tick();
     switch (t) {
       case T_APP: return any_rec(x.a, pred) || any_rec(x.b, pred);
       case T_LAM: case T_PI: return any_rec(x.a, pred) || any_rec(x.b, pred);
@@ -49,6 +50,7 @@ struct Ind {
     CHECK_STACK();
     u64 key = MEMO_KEY(e, offset);
     if (u32* m = K.c_replace.find(key)) return *m;
+    K.tick();
     E r;
     if (!f(e, offset, &r)) {
       Node x = S.n[e];
@@ -98,26 +100,31 @@ struct Ind {
   // them: Lean's kernel takes off whatever has the name. But a file can give the
   // name to anything, even to the very type that it declares, and without the mark
   // that type's recursor takes any element of the parameter for one of the type,
-  // which proves False. So a mark is taken off only where that changes nothing:
-  // what is left has to be equal by definition.
+  // which proves False. So marks are taken off only where that changes nothing:
+  // what is left has to be equal by definition. All of them at once, as Lean does
+  // it, or else as many as can be from the outside in.
+  E without_mark(E e) {
+    if (S.tag(e) != T_APP) return e;
+    const E f = S.app_fn(e);
+    if (S.tag(f) == T_CONST) {
+      const u32 c = S.const_name(f);
+      return c == WK.outParam || c == WK.semiOutParam ? S.app_arg(e) : e;
+    }
+    if (S.tag(f) != T_APP || S.tag(S.app_fn(f)) != T_CONST) return e;
+    const u32 c = S.const_name(S.app_fn(f));
+    return c == WK.optParam || c == WK.autoParam ? S.app_arg(f) : e;
+  }
   E consume_type_annotations(E e) {
-    for (;;) {
-      if (S.tag(e) != T_APP) return e;
-      const E f = S.app_fn(e);
-      E left;
-      if (S.tag(f) == T_CONST) {
-        const u32 c = S.const_name(f);
-        if (c != WK.outParam && c != WK.semiOutParam) return e;
-        left = S.app_arg(e);
-      } else {
-        if (S.tag(f) != T_APP || S.tag(S.app_fn(f)) != T_CONST) return e;
-        const u32 c = S.const_name(S.app_fn(f));
-        if (c != WK.optParam && c != WK.autoParam) return e;
-        left = S.app_arg(f);
-      }
-      if (!is_def_eq(e, left)) return e;
+    E bare = e;
+    u32 marks = 0;
+    for (E next; (next = without_mark(bare)) != bare; bare = next) marks++;
+    if (!marks || is_def_eq(e, bare)) return bare;
+    while (marks-- > 1) {
+      const E left = without_mark(e);
+      if (!is_def_eq(e, left)) break;
       e = left;
     }
+    return e;
   }
 
   // ------------------------------------------------------------------------
@@ -151,6 +158,7 @@ struct Ind {
     u32* slot = K.c_visit.slot(MEMO_KEY(t, offset), &found);
     if (found) return;
     *slot = 1;
+    K.tick();
     Node x = S.n[t];
     u32 tg = x.w & 15u;
     E fn = S.get_app_fn(t);
@@ -1323,11 +1331,12 @@ struct Ind {
       const u32* ctors = ind_info->ext + 1 + ind_info->ext[0];
       for (u32 c = 0; c < ctors[0] && K.typed < 2; c++) K.check(K.get(ctors[1 + c])->type, D.lps, D.nlp);
     }
+    RK::Lambdas first;   // the rules of all recursors begin with the same binders
     for (u32 i = 0; i < new_rec_names.n; i++) {
       const Decl* rec_info = K.get(new_rec_names[i]);
       if (!typed_recursor(new_rec_names[i])) K.check(rec_info->type, rec_info->lps, rec_info->nlp);
       const u32* rules = rec_info->ext + 1 + rec_info->ext[0];
-      for (u32 r = 0; r < rules[0]; r++) K.check(rules[1 + 3 * r + 2], rec_info->lps, rec_info->nlp);
+      for (u32 r = 0; r < rules[0]; r++) K.check_next(rules[1 + 3 * r + 2], rec_info->lps, rec_info->nlp, first);
     }
   }
 };

@@ -380,6 +380,45 @@ E RK::check(E e, const u32* lps, u32 nlps) {
   return r;
 }
 
+// As `check`, for one of many terms that begin with the same lambdas, and
+// nobody asks for its type. What the term before has in the same place, under
+// the same binders, has been checked, and its variable will do for this term.
+void RK::check_next(E e, const u32* lps, u32 nlps, Lambdas& before) {
+#ifdef PLU_DEBUG
+  const E whole = e;
+#endif
+  const bool s_check = check_lparams;
+  const u32* const s_lps = lparams;
+  const u32 s_n = nlparams;
+  check_lparams = true;
+  lparams = lps;
+  nlparams = nlps;
+  Vec<E>&doms = before.doms, &fvs = before.fvs;
+  if (nlps != before.nlps || (nlps && memcmp(lps, before.lps, (size_t)nlps * 4) != 0)) doms.n = fvs.n = 0;
+  before.lps = lps;
+  before.nlps = nlps;
+  u32 same = 0;
+  while (same < doms.n && S.tag(e) == T_LAM && S.bind_dom(e) == doms[same]) {
+    e = S.bind_body(e);
+    same++;
+  }
+  doms.n = fvs.n = same;
+  while (S.tag(e) == T_LAM) {
+    const E dom = S.bind_dom(e), d = S.instantiate_rev(dom, fvs.d, fvs.n);
+    ensure_sort_core(infer_type_core(d, false));
+    doms.push(dom);
+    fvs.push(S.new_local(S.bind_ni(e), d));
+    e = S.bind_body(e);
+  }
+  infer_type_core(S.instantiate_rev(e, fvs.d, fvs.n), false);
+  check_lparams = s_check;
+  lparams = s_lps;
+  nlparams = s_n;
+#ifdef PLU_DEBUG
+  check(whole, lps, nlps);
+#endif
+}
+
 E RK::check_ignore_undefined_universes(E e) {
   bool s_check = check_lparams;
   check_lparams = false;

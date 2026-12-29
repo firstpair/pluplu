@@ -298,6 +298,11 @@ struct RK {
   void new_tc();                             // a fresh type_checker: empty caches
   E infer(E e) { return infer_type_core(e, true); }
   E check(E e, const u32* lps, u32 nlps);
+  // Terms that begin with the same lambdas: their types, as they stand in the
+  // term, and the variables made for them; and the universe parameters that these
+  // may mention.
+  struct Lambdas { Vec<E> doms, fvs; const u32* lps = nullptr; u32 nlps = 0; };
+  void check_next(E e, const u32* lps, u32 nlps, Lambdas& before);
   E check_ignore_undefined_universes(E e);
   E whnf(E e);
   E whnf_core(E e, bool cheap_rec = false, bool cheap_proj = false) {
