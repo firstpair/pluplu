@@ -3,10 +3,9 @@
 # For an offline build with a different toolchain, set FTLC=/path/to/ftlc.
 PINNED_FTLC := build/ftlc-$(shell uname -s)-$(shell uname -m)
 FTLC ?= $(firstword $(wildcard .tools/ftlc/bin/ftlc) $(PINNED_FTLC))
-SRC = src/main.cpp src/reader.cpp src/bignum.cpp src/base.cpp src/level.cpp src/ref_term.cpp \
-      src/ref_tc.cpp src/ref_ind.cpp src/ref_decl.cpp src/implicit.cpp src/check.cpp src/ref_dbg.cpp \
-      src/prelude.cpp src/sha256.cpp src/fast_eval.cpp src/fast_whnf.cpp src/fast_tc.cpp \
-      src/fast_info.cpp src/order.cpp src/closed.cpp
+# In the order of their names: functions lie in the program in this order, and
+# that is how it is timed.
+SRC = $(sort $(wildcard src/*.cpp))
 HDR = $(wildcard src/*.h) src/pins.inc
 CXXSTD = -std=c++23
 
