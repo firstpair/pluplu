@@ -61,6 +61,7 @@ bool FK::is_prop(V type) {
       break;
     }
     case V_PI: {
+      if (h != type) break;   // applied to something, in a declaration that is wrong
       const int k = row_is_prop(at(type).a);
       if (k == 2) break;
       r = k == 1;
@@ -527,7 +528,7 @@ template <bool CHK> FORCE_INLINE V FK::type_app(u32 row, const V* top, u64 cx) {
       V* t = open_frame(T, i, &tcx);
       do {
         const Row& b = G.nodes[row_t];
-        __builtin_prefetch(&G.nodes[b.a]);
+        G.nodes.fetch(b.a);
         const V x = check_arg(ar[i - 1], top, cx, b.a, t, tcx, reads0(b.b), vals ? vals[i - 1] : 0);
         *--t = x;
         tcx += CELL;
@@ -1493,7 +1494,7 @@ bool FK::try_eta_struct(V t, V s) {
   u32 ns = nargs(s);
   // Fields that are proofs prove the same: t and s have the same type, and the
   // fields before, which the proposition may mention, are equal by then.
-  const u64 skip = skip_args(s);
+  const u64 skip = ns ? skip_args(s) : 0;
   for (u32 i = nparams; i < ns; i++) {
     if (skipped(skip, ns, ns - 1 - i)) continue;
     V proj = mk_proj(induct, i - nparams, t);

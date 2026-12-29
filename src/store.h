@@ -180,9 +180,17 @@ static_assert(sizeof(Row) == 24);
 FORCE_INLINE u32 row_at(u32 number) { return number * 3; }
 FORCE_INLINE u32 row_number(u32 row) { return row / 3; }
 static const u32 ROWS_MAX = 0x7FFFFFFFu / 3 - 1;   // the reader takes places for signed numbers
+#ifdef PLU_DEBUG
+bool is_row(size_t row);   // does a row begin there?
+#endif
 struct Rows {
   Row* p = nullptr;
-  FORCE_INLINE Row& operator[](size_t row) const { return *(Row*)((char*)p + 8 * row); }
+  FORCE_INLINE Row& operator[](size_t row) const {
+    DCHECK(is_row(row));
+    return *(Row*)((char*)p + 8 * row);
+  }
+  // This one will be read, if it is one.
+  FORCE_INLINE void fetch(size_t row) const { __builtin_prefetch((char*)p + 8 * row); }
 };
 
 // Store::level_flags. While the file is read, LV_READY says that LV_PARAM is known.

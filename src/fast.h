@@ -361,7 +361,17 @@ struct FK {
   u32 check_block(u32 task);
 
   // ---- values (fast_eval.cpp)
-  FORCE_INLINE Val& at(V v) const { return *(Val*)(mem + (size_t)v * 8); }
+  // The checking build looks at every number before it is used: is it one of a
+  // value, and of the kind that the use supposes? What is wrong there mostly does
+  // no harm, and shows only once in a while.
+  bool is_id(V v) const {
+    const Tier& T = tier[is_open(v)];
+    return v == PH || (v >= T.first && v <= T.n);
+  }
+  FORCE_INLINE Val& at(V v) const {
+    DCHECK(is_id(v));
+    return *(Val*)(mem + (size_t)v * 8);
+  }
   FORCE_INLINE u32 tag(V v) const { return at(v).w & 15u; }
   FORCE_INLINE static bool is_open(V v) { return v & OPEN; }
   FORCE_INLINE bool is_const(V v, u32 name) const { return tag(v) == V_CONST && at(v).a == name; }
@@ -374,10 +384,21 @@ struct FK {
   // What follows the first word: an application's arguments, last first, or
   // what a closure keeps.
   FORCE_INLINE const V* rest(V v) const { return (const V*)(mem + (size_t)v * 8 + 28); }
-  FORCE_INLINE V arg(V v, u32 i) const { return rest(v)[(at(v).w >> VSUB_SHIFT) - 1 - i]; }
-  FORCE_INLINE const u32* lvls(V c) const { return LP.d + at(c).b; }   // [n, l1..ln]
-  FORCE_INLINE u64 info(V c) const { return load64(rest(c) + 1); }     // of a constant
+  FORCE_INLINE V arg(V v, u32 i) const {
+    DCHECK(i < nargs(v));
+    return rest(v)[(at(v).w >> VSUB_SHIFT) - 1 - i];
+  }
+  // Of a constant: its levels [n, l1..ln], what const_info says, its declaration.
+  FORCE_INLINE const u32* lvls(V c) const {
+    DCHECK(tag(c) == V_CONST);
+    return LP.d + at(c).b;
+  }
+  FORCE_INLINE u64 info(V c) const {
+    DCHECK(tag(c) == V_CONST);
+    return load64(rest(c) + 1);
+  }
   FORCE_INLINE const Decl* decl_of(V c) const {
+    DCHECK(tag(c) == V_CONST);
     u32 di = at(c).decl;
     return di ? &G.decls[di - 1] : nullptr;
   }
@@ -468,10 +489,19 @@ struct FK {
   V mk_nat(u64 v) { return intern1(V_NAT, (u32)v, (u32)(v >> 32), 0); }
   V mk_nat_bn(const BN* b);                // b must outlive the session
   V mk_lit(u32 t, const Str* s);
-  bool nat_small(V v) const { return !(at(v).w & VF_BIG); }
-  u64 nat_u64(V v) const { return (u64)at(v).a | ((u64)at(v).b << 32); }
+  bool nat_small(V v) const {
+    DCHECK(tag(v) == V_NAT);
+    return !(at(v).w & VF_BIG);
+  }
+  u64 nat_u64(V v) const {
+    DCHECK(nat_small(v));
+    return (u64)at(v).a | ((u64)at(v).b << 32);
+  }
   const BN* nat_bn(V v);                   // as a big number, in the arena when small
-  const Str* lit(V v) const { return strs[at(v).a]; }
+  const Str* lit(V v) const {
+    DCHECK(tag(v) == V_STR || tag(v) == V_BYTES);
+    return strs[at(v).a];
+  }
   V wk(u32 which, u32 name) {
     if (UNLIKELY(!wkv[which])) wkv[which] = mk_const(name, 0);
     return wkv[which];
@@ -633,9 +663,16 @@ struct FK {
     return K == VALUE ? (left_out != before ? PART : 0) : K == TYPE ? UNCHECKED : 0;
   }
 
-  FORCE_INLINE V dom(V b) { return LIKELY(at(b).dom) ? at(b).dom : dom_miss(b); }
+  bool is_binder(V b) const { return tag(b) == V_LAM || is_pi(b); }
+  FORCE_INLINE V dom(V b) {
+    DCHECK(is_binder(b));
+    return LIKELY(at(b).dom) ? at(b).dom : dom_miss(b);
+  }
   V dom_miss(V b);
-  FORCE_INLINE u32 body_row(V b) const { return G.nodes[at(b).a].b; }
+  FORCE_INLINE u32 body_row(V b) const {
+    DCHECK(is_binder(b));
+    return G.nodes[at(b).a].b;
+  }
   FORCE_INLINE bool body_reads0(V b) const { return reads0(body_row(b)); }
   // What a binder value gives for x: a function's body, a function type's
   // codomain, or for the type of a function the type of its body.

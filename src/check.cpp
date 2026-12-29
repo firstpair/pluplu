@@ -550,8 +550,8 @@ static void fetch_parts(u32 t, u32 ntasks) {
   const Rows nodes = G.nodes;
   for (u32 i = to; i-- > from;) {
     const Row& r = nodes[row_at(i)];
-    __builtin_prefetch(&nodes[r.a]);   // no matter if these are no rows
-    __builtin_prefetch(&nodes[r.b]);
+    nodes.fetch(r.a);   // no matter if these are no rows
+    nodes.fetch(r.b);
   }
 }
 

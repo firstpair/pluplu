@@ -667,11 +667,11 @@ template <bool LATE> FORCE_INLINE bool finish(const Rows nodes, u32 id) {
 template <class F> void finish_list(const u32* list, u32 n, F&& rest) {
   const Rows nodes = G.nodes;
   for (u32 i = 0; i < n; i++) {
-    if (i + 24 < n) __builtin_prefetch(&nodes[list[i + 24]]);
+    if (i + 24 < n) nodes.fetch(list[i + 24]);
     if (i + 12 < n) {
       const Row& r = nodes[list[i + 12]];
-      __builtin_prefetch(&nodes[r.a]);
-      __builtin_prefetch(&nodes[r.b]);
+      nodes.fetch(r.a);
+      nodes.fetch(r.b);
     }
     if (UNLIKELY(!finish<true>(nodes, list[i]))) rest(list[i]);
   }
@@ -925,8 +925,8 @@ struct Worker {
     put_field(n.w, w);
     const u32 tag = w & 15u;
     if (tag == T_APP || tag == T_LAM || tag == T_PI) {
-      __builtin_prefetch(&G.nodes[a]);
-      __builtin_prefetch(&G.nodes[b]);
+      G.nodes.fetch(a);
+      G.nodes.fetch(b);
     }
   }
   void finish_rows() {
@@ -2523,8 +2523,8 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
     put_field(r->a, a);
     put_field(r->b, b);
     put_field(r->w, (u32)T_APP);
-    __builtin_prefetch(&nodes[a]);
-    __builtin_prefetch(&nodes[b]);
+    nodes.fetch(a);
+    nodes.fetch(b);
     r++;
     x = y + between.len + START;
     if (UNLIKELY(!left)) {
@@ -2599,8 +2599,8 @@ FORCE_INLINE bool Worker::binder_line(const u8*& q) {
   put_field(r.b, b);
   put_field(r.c, name | (u32)info.info << 30);
   put_field(r.w, (u32)(lam ? T_LAM : T_PI));
-  __builtin_prefetch(&nodes[a]);
-  __builtin_prefetch(&nodes[b]);
+  nodes.fetch(a);
+  nodes.fetch(b);
   ck->next[2] = id + 1;
   q = y + (lam ? 3 : between.len);
   return true;
@@ -2640,8 +2640,8 @@ u32 Worker::app_lines(const u8*& q, const u8* limit, u32 most) {
     put_field(r.a, a);
     put_field(r.b, b);
     put_field(r.w, (u32)T_APP);
-    __builtin_prefetch(&G.nodes[a]);
-    __builtin_prefetch(&G.nodes[b]);
+    G.nodes.fetch(a);
+    G.nodes.fetch(b);
     p = y + t.len;
     t.next();
     if ((same & t.all) != t.all || t.id == stop || p >= limit) break;
@@ -4142,6 +4142,10 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   }
   return 0;
 }
+
+#ifdef PLU_DEBUG
+bool is_row(size_t row) { return row % 3 == 0 && row / 3 < G.node_cap; }
+#endif
 
 // ---------------------------------------------------------------------------
 // For tests.

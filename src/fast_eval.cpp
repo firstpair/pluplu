@@ -111,8 +111,9 @@ void FK::grow_tab(Tier& T) {
   T.count = count;
   for (u64 j = 0; j <= cap; j++) {
     // The values lie anywhere, and so do the rows that some of them name.
-    if (j + 24 <= cap) __builtin_prefetch(&at(old[j + 24] & ID_MASK));
-    if (j + 12 <= cap) __builtin_prefetch(&G.nodes[at(old[j + 12] & ID_MASK).a]);
+    const auto ahead = [&](u32 i) { return (const Val*)(mem + (size_t)(old[j + i] & ID_MASK) * 8); };
+    if (j + 24 <= cap) __builtin_prefetch(ahead(24));
+    if (j + 12 <= cap) G.nodes.fetch(ahead(12)->a);
     if (!old[j]) continue;
     u32 i = hash_of(old[j] & ID_MASK) >> T.shift;
     while (T.tab[i]) i = (i + 1) & T.mask;
@@ -597,6 +598,7 @@ NOINLINE u32 FK::lvl_list_miss(const u32* gl, u32 sub) {
 }
 
 u32 FK::sub_of(V c) {
+  DCHECK(tag(c) == V_CONST);
   if (u32 s = at(c).sub) return s - 1;
   const Decl* d = decl_of(c);
   if (!d) fast_fail("unknown constant");
@@ -853,7 +855,7 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
   V newest = 0;
   const Row* x = &G.nodes[row];
   for (;;) {
-    __builtin_prefetch(&G.nodes[x->a]);
+    G.nodes.fetch(x->a);
     const V a = eval(x->b, top, cx);
     q[n >> 1] = half | (u64)a << 32;
     newest = a > newest ? a : newest;
@@ -861,7 +863,7 @@ FORCE_INLINE V FK::eval_app(u32 row, const V* top, u64 cx) {
     fn = x->a;
     x = &G.nodes[fn];
     if ((x->w & 15u) != T_APP) break;
-    __builtin_prefetch(&G.nodes[x->a]);
+    G.nodes.fetch(x->a);
     const V b = eval(x->b, top, cx);
     half = b;
     newest = b > newest ? b : newest;

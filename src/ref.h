@@ -76,23 +76,37 @@ struct RStore {
   void reset(bool keep_names_apart);
 
   // ---- reading terms
-  FORCE_INLINE u32 tag(E e) const { return n[e].w & 15u; }
-  FORCE_INLINE u32 lbr(E e) const { return n[e].w >> LBR_SHIFT; }
+  // The checking build looks at each number first: is it one of a term, and of the
+  // kind that the use supposes?
+  FORCE_INLINE u32 word(E e) const {
+    DCHECK(e < n.n);
+    return n[e].w;
+  }
+  FORCE_INLINE u32 tag(E e) const { return word(e) & 15u; }
+  FORCE_INLINE u32 lbr(E e) const { return word(e) >> LBR_SHIFT; }
   FORCE_INLINE bool has_loose_bvars(E e) const { return lbr(e) != 0; }
-  FORCE_INLINE bool has_lparam(E e) const { return n[e].w & F_LPARAM; }
-  FORCE_INLINE bool has_fvar(E e) const { return n[e].w & F_FVAR; }
+  FORCE_INLINE bool has_lparam(E e) const { return word(e) & F_LPARAM; }
+  FORCE_INLINE bool has_fvar(E e) const { return word(e) & F_FVAR; }
+  FORCE_INLINE const Node& of(E e, [[maybe_unused]] u32 t) const {
+    DCHECK(tag(e) == t);
+    return n[e];
+  }
+  FORCE_INLINE const Node& of_binder(E e) const {
+    DCHECK(tag(e) == T_LAM || tag(e) == T_PI);
+    return n[e];
+  }
   // The key under which Lean's own tables would file e.
   FORCE_INLINE u32 key(E e) const { return names_matter ? cls[e] : e; }
   FORCE_INLINE bool eq(E a, E b) const { return a == b || (names_matter && cls[a] == cls[b]); }
   FORCE_INLINE bool is_app(E e) const { return tag(e) == T_APP; }
-  FORCE_INLINE E app_fn(E e) const { return n[e].a; }
-  FORCE_INLINE E app_arg(E e) const { return n[e].b; }
-  FORCE_INLINE E bind_dom(E e) const { return n[e].a; }
-  FORCE_INLINE E bind_body(E e) const { return n[e].b; }
-  FORCE_INLINE u32 bind_ni(E e) const { return n[e].c; }
-  FORCE_INLINE u32 const_name(E e) const { return n[e].a; }
-  FORCE_INLINE const u32* const_lvls(E e) const { return lpool.d + n[e].b; }   // [n, l1..ln]
-  FORCE_INLINE Lv sort_level(E e) const { return n[e].a; }
+  FORCE_INLINE E app_fn(E e) const { return of(e, T_APP).a; }
+  FORCE_INLINE E app_arg(E e) const { return of(e, T_APP).b; }
+  FORCE_INLINE E bind_dom(E e) const { return of_binder(e).a; }
+  FORCE_INLINE E bind_body(E e) const { return of_binder(e).b; }
+  FORCE_INLINE u32 bind_ni(E e) const { return of_binder(e).c; }
+  FORCE_INLINE u32 const_name(E e) const { return of(e, T_CONST).a; }
+  FORCE_INLINE const u32* const_lvls(E e) const { return lpool.d + of(e, T_CONST).b; }   // [n, l1..ln]
+  FORCE_INLINE Lv sort_level(E e) const { return of(e, T_SORT).a; }
   FORCE_INLINE bool is_const(E e, u32 name) const { return tag(e) == T_CONST && n[e].a == name; }
   FORCE_INLINE bool is_const0(E e, u32 name) const { return is_const(e, name) && const_lvls(e)[0] == 0; }   // without universe levels
   E get_app_fn(E e) const {
@@ -110,12 +124,21 @@ struct RStore {
   E get_app_rev_args(E e, Vec<E>& args) const;
   // Literals
   bool is_nat_lit(E e) const { return tag(e) == T_NAT; }
-  bool nat_is_small(E e) const { return !(n[e].w & F_X); }
-  u64 nat_small(E e) const { return (u64)n[e].a | ((u64)n[e].b << 32); }
-  const BN* nat_big(E e) const { return (const BN*)lits[n[e].a].p; }
+  bool nat_is_small(E e) const { return !(of(e, T_NAT).w & F_X); }
+  u64 nat_small(E e) const {
+    DCHECK(nat_is_small(e));
+    return (u64)n[e].a | ((u64)n[e].b << 32);
+  }
+  const BN* nat_big(E e) const {
+    DCHECK(!nat_is_small(e));
+    return (const BN*)lits[n[e].a].p;
+  }
   // The literal as a big number (allocated in `a` when small).
   const BN* nat_value(E e, Arena& a) const;
-  const Str* str_value(E e) const { return (const Str*)lits[n[e].a].p; }
+  const Str* str_value(E e) const {
+    DCHECK(tag(e) == T_STR || tag(e) == T_BYTES);
+    return (const Str*)lits[n[e].a].p;
+  }
 
   // ---- making terms
   E mk_bvar(u32 i);
