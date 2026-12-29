@@ -8,10 +8,25 @@ Store G;
 u32 find_name_str(u32, const u8*, size_t) { return NONE; }
 u32 find_name_num(u32, u64) { return NONE; }
 u32 export_let_name(u32) { return 0; }
+void out_of_fuel() { throw OutOfFuel{}; }
+#ifdef PLU_DEBUG
+bool is_row(size_t) { return true; }
+#endif
 
 int main() {
   RStore s;
   s.init();
+  // Not more terms than allowed, and as many as ever when the limit is gone.
+  s.most = s.n.n + 100;
+  u32 made = 0;
+  try {
+    for (;; made++) s.mk_bvar(made);
+  } catch (OutOfFuel&) {
+  }
+  assert(made == 100 && s.n.n == s.most);
+  s.most = RStore::ALL;
+  for (u32 i = 0; i < 1000; i++) assert(s.mk_bvar(i) == s.mk_bvar(i));
+  assert(s.n.n == s.mk_bvar(999) + 1);
   for (u32 round = 0; round < 5; round++) {
     const bool apart = round & 1;
     s.reset(apart);
