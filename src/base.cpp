@@ -5,9 +5,13 @@
 #include <mutex>
 #include <pthread.h>
 #include <sys/mman.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 
 thread_local Escape* g_escape = nullptr;
 thread_local char g_decline_msg[160];
@@ -118,6 +122,8 @@ void expect_large_file() {
 #endif
 }
 
+Range pool_range() { return Range{g_pool.room, g_pool.used}; }
+
 void* xmalloc(size_t n) {
   void* p = g_pool.is_for(n) ? g_pool.take(n) : nullptr;
   if (!p) p = malloc(n ? n : 1);
@@ -193,18 +199,23 @@ static bool small_file(const char* path, char* text, size_t room) {
   text[n] = 0;
   return n != 0;
 }
+// What Linux says for the whole machine.
+static bool counts_of_machine(MemoryCounts& c) {
+  char text[1 << 14];
+  if (!small_file("/proc/vmstat", text, sizeof text)) return false;
+  c.given = number_after(text, "thp_fault_alloc ");
+  c.refused = number_after(text, "thp_fault_fallback ");
+  c.searches = number_after(text, "compact_stall ");
+  c.reclaims = number_after(text, "allocstall_normal ") + number_after(text, "allocstall_movable ");
+  return true;
+}
 MemoryCounts memory_counts() {
   MemoryCounts c;
   struct rusage u;
   getrusage(RUSAGE_SELF, &u);
   c.user = (double)u.ru_utime.tv_sec + (double)u.ru_utime.tv_usec * 1e-6;
   c.system = (double)u.ru_stime.tv_sec + (double)u.ru_stime.tv_usec * 1e-6;
-  static char text[1 << 15];   // for one thread
-  if (!small_file("/proc/vmstat", text, sizeof text)) return c;
-  c.given = number_after(text, "thp_fault_alloc ");
-  c.refused = number_after(text, "thp_fault_fallback ");
-  c.searches = number_after(text, "compact_stall ");
-  c.reclaims = number_after(text, "allocstall_normal ") + number_after(text, "allocstall_movable ");
+  counts_of_machine(c);
   return c;
 }
 u64 memory_free() {
@@ -230,6 +241,41 @@ size_t large_pages_to_spare(size_t others) {
   if (ready < 0) return ~(size_t)0;
   const size_t there = (size_t)ready << 21;
   return there > others ? there - others : 0;
+}
+
+u32 g_large_pages_off = 0;
+#ifdef __linux__
+#ifndef PR_SET_THP_DISABLE
+#define PR_SET_THP_DISABLE 41   // since Linux 3.15
+#endif
+#endif
+void mind_large_pages(bool given_back) {
+#ifdef __linux__
+  static std::atomic_flag busy = ATOMIC_FLAG_INIT;
+  static bool off = false, looked = false;
+  static MemoryCounts last;   // when it looked before
+  static long left = 0;       // so many were ready when it stopped: Linux keeps some to itself
+  if (!g_large_file || busy.test_and_set(std::memory_order_acquire)) return;
+  MemoryCounts c;
+  const bool known = counts_of_machine(c);
+  const long ready = large_pages_ready();
+  // It tries in vain, and more often than it gives one.
+  const bool in_vain = known && looked && c.searches - last.searches >= 4 && c.refused - last.refused >= c.given - last.given;
+  bool turn = off ? given_back || ready >= left + 64 : in_vain && !given_back;
+  last = c;
+  looked = known;
+#ifdef PLU_DEBUG
+  turn = true;   // so that both happen
+#endif
+  if (turn && prctl(PR_SET_THP_DISABLE, (unsigned long)!off, 0ul, 0ul, 0ul) == 0) {
+    off = !off;
+    left = ready;
+    g_large_pages_off += off;
+  }
+  busy.clear(std::memory_order_release);
+#else
+  (void)given_back;
+#endif
 }
 
 static size_t page_size() {
@@ -306,35 +352,46 @@ void populate_pages(void* p, size_t bytes) {
 
 // When a process ends, one thread gives all its memory back. Small pages are so
 // many that this takes a while.
-void give_back_pages(void* p, size_t bytes, int threads) {
+static uintptr_t first_page(Range r) { return ((uintptr_t)r.p + page_size() - 1) & ~(uintptr_t)(page_size() - 1); }
+static uintptr_t end_of_pages(Range r) { return ((uintptr_t)r.p + r.bytes) & ~(uintptr_t)(page_size() - 1); }
+void give_back_pages(const Range* ranges, size_t n, int threads) {
 #ifdef __linux__
-  struct Job { std::atomic<uintptr_t> next; uintptr_t end; } job;
-  const uintptr_t page = page_size();
-  job.next = ((uintptr_t)p + page - 1) & ~(page - 1);   // only whole pages
-  job.end = ((uintptr_t)p + bytes) & ~(page - 1);
+  std::vector<Range> pieces;
+  const uintptr_t STEP = (uintptr_t)32 << 20;
+  for (size_t i = 0; i < n; i++) {
+    const uintptr_t end = end_of_pages(ranges[i]);
+    for (uintptr_t at = first_page(ranges[i]), to; at < end; at = to) {
+      to = (at / STEP + 1) * STEP;   // where a large page would end, too
+      if (to > end) to = end;
+      pieces.push_back(Range{(void*)at, to - at});
+    }
+  }
+  struct Job { std::atomic<size_t> next; size_t n; const Range* pieces; } job;
+  job.next = 0;
+  job.n = pieces.size();
+  job.pieces = pieces.data();
   const auto work = [](void* arg) -> void* {
     Job& j = *(Job*)arg;
-    const uintptr_t STEP = (uintptr_t)32 << 20;
-    for (uintptr_t at = j.next.load(); at < j.end;) {
-      const uintptr_t large = (at / STEP + 1) * STEP;   // where a large page would end, too
-      const uintptr_t to = large < j.end ? large : j.end;
-      if (!j.next.compare_exchange_weak(at, to)) continue;
-      madvise((void*)at, to - at, MADV_DONTNEED);
-      at = j.next.load();
-    }
+    for (size_t i; (i = j.next.fetch_add(1)) < j.n;) madvise(j.pieces[i].p, j.pieces[i].bytes, MADV_DONTNEED);
     return nullptr;
   };
   pthread_t others[64];
-  int n = 0;
-  while (n + 1 < threads && n < 64 && pthread_create(&others[n], nullptr, work, &job) == 0) n++;
+  size_t started = 0;
+  while (started + 1 < (size_t)threads && started + 1 < job.n && started < 64 && pthread_create(&others[started], nullptr, work, &job) == 0) started++;
   work(&job);
-  for (int i = 0; i < n; i++) pthread_join(others[i], nullptr);
+  for (size_t i = 0; i < started; i++) pthread_join(others[i], nullptr);
 #else
-  (void)p;
-  (void)bytes;
+  (void)ranges;
+  (void)n;
   (void)threads;
 #endif
 }
+#ifdef PLU_DEBUG
+void lock_pages(Range r) {
+  const uintptr_t from = first_page(r), to = end_of_pages(r);
+  if (from < to) CHECK(mprotect((void*)from, to - from, PROT_NONE) == 0);
+}
+#endif
 
 double now_seconds() {
   struct timespec ts;

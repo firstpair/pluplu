@@ -15,6 +15,7 @@
 // lean4export writes them take a fast path; any other shape takes the general
 // parser below, which decides the same way. (Lean 4.37 read format 3.1 with a
 // general JSON reader, which lets more pass: see odd().)
+#include "meter.h"
 #include "store.h"
 #include "vec.h"
 #include "wk.h"
@@ -185,7 +186,7 @@ struct CopyTable {
 
   void open(u64 file_size) {
     u64 n = 1024;
-    while (n < file_size / 240) n <<= 1;
+    while (n < file_size / 480) n <<= 1;   // in Mathlib a third of them is used in the end
     mask = n - 1;
     bytes = (size_t)n * 8;
     slot = (std::atomic<u64>*)reserve_pages(bytes);
@@ -2902,7 +2903,7 @@ u32 name_index_insert(u32 id) { return name_index_insert(id, name_ent_hash(G.nam
 
 // An index with room for n names and more, all of it free.
 void make_name_index(u64 n) {
-  const u64 want = (n + 128) * 2 + 16;   // the well-known names may come on top
+  const u64 want = (n + 128) / 3 * 4 + 16;   // the well-known names may come on top
   u64 cap = 64;
   while (cap < want) cap <<= 1;
   G.name_index = (u64*)reserve_pages((size_t)cap * 8);
@@ -3133,6 +3134,11 @@ const size_t FRONT = 64;   // bytes that may be looked at before the text
 struct Spare {
   u8 *at, *end;
   Spare(u8* p, size_t bytes) : at(p), end(p + bytes) {}
+  // What is unused, from where a large page begins.
+  Range rest() const {
+    const uintptr_t LARGE = (uintptr_t)2 << 20, from = ((uintptr_t)at + LARGE - 1) & ~(LARGE - 1);
+    return from < (uintptr_t)end ? Range{(void*)from, (uintptr_t)end - from} : Range{};
+  }
   void* take(size_t bytes) {
     bytes = (bytes + 63) & ~(size_t)63;
 #ifndef PLU_DEBUG   // reserve_pages sees to it that nobody writes past the end
@@ -3176,6 +3182,7 @@ struct Feed {
   std::atomic<u64> next_read{0}, next_take{0};
   pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
   pthread_cond_t news = PTHREAD_COND_INITIALIZER;
+  Range mem = {};                   // where the slots' texts are
   u32 waiting = 0;
   double waited = 0, no_room = 0;   // seconds, all threads together
   std::atomic<u64> nhere{0};
@@ -3202,8 +3209,9 @@ struct Feed {
 #endif
     // One block more before each text, which may be looked at, and one after.
     const size_t each = (CHUNK + EDGE - 1) / EDGE * EDGE + 4 * EDGE;
-    u8* const mem = (u8*)reserve_pages(each * nslots + EDGE);
-    u8* const first = (u8*)(((uintptr_t)mem + EDGE - 1) & ~(uintptr_t)(EDGE - 1));
+    mem.bytes = each * nslots + EDGE;
+    mem.p = reserve_pages(mem.bytes);
+    u8* const first = (u8*)(((uintptr_t)mem.p + EDGE - 1) & ~(uintptr_t)(EDGE - 1));
     slots = new Slot[nslots];
     for (u32 i = 0; i < nslots; i++) {
       slots[i].text = first + each * i + EDGE;
@@ -3531,15 +3539,16 @@ struct Reader {
     tables.add((void*)g_lists.slot, (size_t)(g_lists.mask + 1) * 8);
     tables.add((void*)g_params.slot, (size_t)(g_params.mask + 1) * 8);
     // Large pages are worth most where one looks all over the place. The rows are
-    // most of the memory, but a thread mostly reads them where it has just been. If
-    // Linux has no large page ready, it makes one by moving other pages out of the
-    // way, and that takes many times as long as to hand out small ones. So the rows
-    // get what the tables, the names and the threads leave.
+    // most of the memory, but a thread mostly reads them where it has just been. So
+    // where there are few, the rows get what the texts, the tables, the names and the
+    // threads leave. But the first ones, one of 21, always have some: they are what
+    // the rest of the file is made of. In Mathlib five of eight reads of a row whose
+    // page is not known to the processor go there.
     const size_t all = (size_t)rows_there * sizeof(Row);
     if (all >= ((size_t)4 << 20)) {
-      const size_t others = g_copies.bytes + (size_t)(size / 24) + workers.size() * ((size_t)100 << 20);
-      const size_t spare = large_pages_to_spare(others);
-      g_times.rows_large = spare < all ? spare : all;
+      const size_t others = g_copies.bytes + feed.mem.bytes + (size_t)(size / 24) + workers.size() * ((size_t)50 << 20);
+      const size_t spare = large_pages_to_spare(others), first = all / 64 * 3, most = spare > first ? spare : first;
+      g_times.rows_large = most < all ? most : all;
       want_large_pages((void*)G.nodes.p, (size_t)g_times.rows_large);
     }
     g_times.rows = all;
@@ -3713,6 +3722,7 @@ struct Reader {
   }
 
   void work_cold(u32 t) {
+    meter::begin(t, meter::READING, meter::REST);
     Worker& w = *workers[t];
     while (tables.make_one()) {}
     Vec<u32> stack;
@@ -3728,12 +3738,15 @@ struct Reader {
         nparsing.fetch_add(parsing ? 1 : ~0u);
       }
       if (ci < nchunks) {
+        meter::change(meter::TEXT);
+        if (ci % 8 == 0) mind_large_pages();
         // The pages must be there when somebody comes: so well ahead of the parsing.
         while (rows.next.load(std::memory_order_relaxed) < pieces_for(ci, 64) && rows.make_one()) {}
         if (ci + 1 == nchunks && size >= HUGE_FILE) look_at_machine();
         const double t0 = now_seconds();
         parse_chunk(w, ci, &feed.slot(ci));
         w.parsed_for += now_seconds() - t0;
+        meter::change(meter::REST);
         feed.give_back(ci);
       } else if (nplaced.load() == nchunks) {
         break;
@@ -3742,9 +3755,11 @@ struct Reader {
       }
     }
     feed.wake();
+    meter::end();
   }
 
   void work(u32 t) {
+    meter::begin(t, meter::READING, meter::TEXT);
     Worker& w = *workers[t];
     while (tables.make_one()) {}
     while (rows.make_one()) {}
@@ -3753,8 +3768,10 @@ struct Reader {
       settle(stack);
       const u64 ci = next_chunk.fetch_add(1);
       if (ci >= nchunks || failed.load(std::memory_order_relaxed)) break;
+      if (ci % 8 == 0) mind_large_pages();
       parse_chunk(w, ci, nullptr);
     }
+    meter::end();
   }
 
   // The lines that start in the chunk. `held`: where its text is, if it is there already.
@@ -3927,6 +3944,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
   if (threads < 1) threads = 1;
   if (R.size >= LARGE_FILE || getenv("PLU_POOL")) expect_large_file();   // PLU_POOL: testing
   if (R.size >= LARGE_FILE) {
+    meter::expect(R.size >= HUGE_FILE);
     g_times.at_first = memory_counts();
     g_times.free_at_first = memory_free();
     g_times.ready_at_first = large_pages_ready();
@@ -4239,6 +4257,16 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
       if (verbose) fprintf(stderr, "rejected: a name is declared twice\n");
       return EXIT_REJECT;
     }
+  }
+  // Nobody needs the texts from the disk any more, or what is left of the table of
+  // copies. Those who check will soon want new memory.
+  if (R.size >= LARGE_FILE || R.cold) {
+    const Range done[] = {R.feed.mem, spare.rest()};
+    give_back_pages(done, 2, threads);
+#ifdef PLU_DEBUG
+    for (const Range& r : done) lock_pages(r);
+#endif
+    mind_large_pages(true);
   }
   double t2 = now_seconds();
   if (verbose) {

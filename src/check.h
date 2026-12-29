@@ -1,6 +1,7 @@
 // Checking a whole export.
 #pragma once
 #include "base.h"
+#include <vector>
 
 struct CheckOptions {
   int threads = 1;
@@ -19,3 +20,6 @@ const Meanwhile* check_meanwhile(const CheckOptions& opt);
 
 // Returns the exit code: EXIT_ACCEPT, EXIT_REJECT or EXIT_DECLINE.
 int check_export(const CheckOptions& opt);
+
+// After that: the large arrays of the kernels that did it.
+void kernel_stores(std::vector<Range>& all);

@@ -1219,6 +1219,13 @@ void FK::large_pages() {
   for (Tier& T : tier) want_large_pages(T.blocks, BLOCK_BYTES);
 }
 
+void FK::stores(std::vector<Range>& all) const {
+  all.push_back(Range{mem, VALUE_BYTES});
+  all.push_back(Range{near_lines, LINE_BYTES});
+  for (const Tier& T : tier) all.push_back(Range{T.blocks, BLOCK_BYTES});
+  all.push_back(Range{fbase, (size_t)(fend - fbase) * sizeof(V)});
+}
+
 #ifndef PLU_WIDE
 FastKernel* make_fast_kernel(u32 thread) {
   FastKernel* const wide = make_wide_kernel(thread);

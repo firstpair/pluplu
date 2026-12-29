@@ -2,6 +2,7 @@
 // not depend on the processor that it is compiled for.
 #pragma once
 #include "store.h"
+#include <vector>
 
 // What a constant's declaration tells about its applications (fast_info.cpp).
 static const u32 CI_ARGS = 48;                        // bit i below: argument i need not be the same in two
@@ -78,6 +79,8 @@ struct FastKernel {
   // types, its constructors, its recursors. Returns how many of them went well.
   virtual u32 check_block(u32 task, bool early = false) = 0;
   virtual FastStats totals() const = 0;
+  // Its largest arrays, when it is not needed any more.
+  virtual void stores(std::vector<Range>& all) const = 0;
 
  protected:
   ~FastKernel() = default;    // a worker keeps its kernel to the end

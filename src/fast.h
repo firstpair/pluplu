@@ -301,6 +301,7 @@ struct FK final : FastKernel {
   void full_caches();
   void clear_open_caches();
   void clear_closed_caches();
+  void stores(std::vector<Range>& all) const override;
   FastStats totals() const override {
     FastStats t = st;
     t.values += tier[0].made + tier[1].made;

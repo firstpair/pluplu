@@ -1,5 +1,6 @@
 // pluplu: checks a lean4export file. Exit 0 accept, 1 reject, 2 decline.
 #include "check.h"
+#include "meter.h"
 #include "prelude.h"
 #include "ref.h"
 #include "store.h"
@@ -73,6 +74,7 @@ static void tell_times(double begun, int threads) {
   if (counted) fprintf(stderr, "; at first %.0f MB of memory were free and %ld large pages ready", (double)T.free_at_first * 1e-6, T.ready_at_first);
   if (T.looks) fprintf(stderr, ", and %u of %u places in the file in memory", T.there, T.looks);
   fprintf(stderr, "; large pages wanted for %.0f of %.0f MB of rows", (double)T.rows_large * 1e-6, (double)T.rows * 1e-6);
+  if (counted) fprintf(stderr, ", and none at all from %u times on, %ld ready at the end", g_large_pages_off, large_pages_ready());
   const auto tell = [=](const char* when, const MemoryCounts& a, const MemoryCounts& b) {
     fprintf(stderr, "; %s: CPU %.2f s and %.2f s in the system", when, b.user - a.user, b.system - a.system);
     if (counted) fprintf(stderr, ", %llu large pages given and %llu refused after %llu searches, %llu reclaims",
@@ -81,13 +83,19 @@ static void tell_times(double begun, int threads) {
   };
   tell("reading", T.at_first, T.when_read);
   tell("afterwards", T.when_read, now);
-  // A lone read within 2 MB, and among all rows, which are on many more pages.
-  const u64 lines = (u64)G.nnodes * sizeof(Row) / 64, some = 1u << 15;
+  // A lone read within 2 MB, and among all rows, which are on many more pages. And
+  // among as many rows on large pages as on small ones.
+  const u64 lines = (u64)G.nnodes * sizeof(Row) / 64, some = 1u << 15, half = T.rows_large / 64 / 2;
   if (T.bytes >= HUGE_FILE && lines > 2 * some && !(lines >> 32)) {
-    fprintf(stderr, "; a lone read takes %.0f and %.0f ns, clock %.2f GHz", lone_read((char*)G.nodes.p + lines / 2 / some * some * 64, some),
-            lone_read(G.nodes.p, lines), clock_rate());
+    const char* const rows = (const char*)G.nodes.p;
+    fprintf(stderr, "; a lone read takes %.0f and %.0f ns, clock %.2f GHz", lone_read(rows + lines / 2 / some * some * 64, some),
+            lone_read(rows, lines), clock_rate());
+    if (half > some && 3 * half < lines)
+      fprintf(stderr, "; %.0f ns within %.0f MB on large pages, %.0f ns on small ones", lone_read(rows + half * 64, half),
+              (double)half * 64e-6, lone_read(rows + 2 * half * 64, half));
     if (T.lone != 0) fprintf(stderr, "; %.0f ns and %.2f GHz while all threads were at work", T.lone, T.clock);
   }
+  meter::tell();
   fprintf(stderr, "\n");
 }
 
@@ -163,11 +171,27 @@ int main(int argc, char** argv) {
   rc = check_export(opt);
   if (verbose) fprintf(stderr, "check %.3fs: %s\n", now_seconds() - t0, rc == 0 ? "accepted" : rc == 1 ? "rejected" : "declined");
   tell_times(begun, threads);
+  // When a process ends, one thread gives its memory back, page by page. If there
+  // are many, all of them do it first.
 #ifdef PLU_DEBUG
-  const u64 MANY = 1;
+  const long MANY = 1;
 #else
-  const u64 MANY = (u64)256 << 20;
+  const long MANY = 1 << 14;
 #endif
-  if (g_times.rows - g_times.rows_large >= MANY) give_back_pages(G.nodes.p, (size_t)G.nnodes * sizeof(Row), threads);
+  struct rusage u;
+  getrusage(RUSAGE_SELF, &u);
+  if (u.ru_minflt >= MANY) {
+    std::vector<Range> all = {{G.nodes.p, (size_t)G.nnodes * sizeof(Row)},
+                              {G.name_index, ((size_t)G.name_index_mask + 1) * 8},
+                              {G.names, (size_t)G.nnames * sizeof(NameEnt)},
+                              {G.decls, (size_t)G.ndecls * sizeof(Decl)},
+                              {G.tasks, (size_t)G.ntasks * sizeof(Task)},
+                              {G.decl_of_name, (size_t)G.nnames * 4},
+                              {G.crefs, (size_t)G.ncrefs * 8},
+                              {G.lets, (size_t)G.nlets * 8},
+                              pool_range()};
+    kernel_stores(all);
+    give_back_pages(all.data(), all.size(), threads);
+  }
   return rc;
 }

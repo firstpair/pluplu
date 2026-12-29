@@ -12,6 +12,7 @@
 // unless another one is rejected.
 #include "check.h"
 #include "kernel.h"
+#include "meter.h"
 #include "order.h"
 #include "prelude.h"
 #include "ref.h"
@@ -577,8 +578,7 @@ static bool work_left() {
   return g_next.load() < g_front || (u32)r < (u32)(r >> 32);
 }
 
-static void worker(void* arg) {
-  WorkerState& W = *(WorkerState*)arg;
+static void check_share(WorkerState& W) {
   auto run = [&](u32 t) {
     W.records++;
     W.record_sum += t;
@@ -596,12 +596,22 @@ static void worker(void* arg) {
     for (u32 i; (i = g_next_large.fetch_add(1)) < g_large.n;)
       if (begin_large(g_large[i])) run(g_large[i]);
   Run& mine = g_runs[W.index];
+  u32 n = 0;
   for (u32 t; (t = next_record(mine)) != NONE;) {
+    if (UNLIKELY(++n % 256 == 0) && !W.index) mind_large_pages();
     fetch_rows(t + 2, G.ntasks);
     fetch_parts(t + 1, G.ntasks);
     if (UNLIKELY(G.tasks[t].large) && !begin_large(t)) continue;
     run(t);
   }
+}
+
+static void worker(void* arg) {
+  WorkerState& W = *(WorkerState*)arg;
+  meter::begin(W.index, meter::AFTERWARDS, meter::REST);
+  check_share(W);
+  if (W.F) meter::checked(W.index, W.F->totals().steps, W.F->wide);
+  meter::end();
 }
 
 static void print_totals(WorkerState* ws, int n) {
@@ -1043,6 +1053,11 @@ const Meanwhile* check_meanwhile(const CheckOptions& opt) {
   m.run = run_deep;
   m.step = early_step;
   return &m;
+}
+
+void kernel_stores(std::vector<Range>& all) {
+  for (int i = 0; i < g_others.threads; i++)
+    if (const FastKernel* const F = g_others.ws[i].F) F->stores(all);
 }
 
 int check_export(const CheckOptions& opt) {

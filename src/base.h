@@ -118,8 +118,21 @@ void want_large_pages(void* p, size_t bytes);
 // How many bytes Linux can give in large pages that it has ready, after `others`
 // have got theirs. No end of them if it does not say.
 size_t large_pages_to_spare(size_t others);
-// So many threads give back what nobody will look at again.
-void give_back_pages(void* p, size_t bytes, int threads);
+// If Linux has no large page ready it makes one, by moving other pages out of the
+// way. That takes about as long as to hand out 512 small ones, but often it finds
+// none, and tries again for the next. So the threads look now and then whether it
+// has come to that. Then this program goes on without large pages, until there are
+// more again. `given_back`: there should be now.
+void mind_large_pages(bool given_back = false);
+extern u32 g_large_pages_off;   // how many times it has come to that
+// So many threads give back what nobody will look at again: the whole pages in
+// each of the ranges.
+struct Range { void* p = nullptr; size_t bytes = 0; };
+void give_back_pages(const Range* ranges, size_t n, int threads);
+#ifdef PLU_DEBUG
+void lock_pages(Range r);   // and see to it that nobody does
+#endif
+Range pool_range();   // where large blocks of xmalloc are
 void release_pages(void* p, size_t bytes);
 void renew_pages(void* p, size_t bytes);   // all zeros again, and the memory given back
 void populate_pages(void* p, size_t bytes);   // have the memory now; what is there stays
