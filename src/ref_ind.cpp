@@ -1211,6 +1211,7 @@ struct Ind {
   // environment::add_inductive. On return K.env holds the block's constants.
 
   void run() {
+    S.lv.exact = true;
     u32 orig_ntypes = D.types.n;
     Vec<u32> orig_names;
     for (u32 i = 0; i < orig_ntypes; i++) orig_names.push(D.types[i].name);

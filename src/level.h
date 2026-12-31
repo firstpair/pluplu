@@ -55,7 +55,12 @@ typedef u32 Lv;
 struct LEnt {
   u32 kind;   // L_ZERO .. L_PARAM
   u32 a, b;   // children, or a = name id of a parameter
-  u32 info;   // bit 0: mentions a parameter; bits 8..31: depth
+  u32 info;   // bit 0: mentions a parameter; LI_*; bits 8..31: depth
+};
+enum : u32 {
+  LI_ROW = 2,     // a row of the export says it,
+  LI_TWICE = 4,   // or more than one
+  LI_MADE = 8,    // a substitution has made it anew
 };
 
 struct Levels {
@@ -72,10 +77,15 @@ struct Levels {
   Answer answers[256];
   // substitution in progress
   Vec<u32> sub_gen, sub_val;
+  Vec<u8> sub_obj;
   u32 gen = 0;
   const u32* sub_names = nullptr;
   const Lv* sub_vals = nullptr;
   u32 sub_n = 0;
+  bool sub_rows = true;
+  // Does it matter how a level is written? It does in what a recursor is made of,
+  // which is compared as written. Then what cannot be known is declined.
+  bool exact = false;
 
   Lv zero = 0, one = 1;
 
@@ -111,9 +121,13 @@ struct Levels {
   }
 
   // Substitute parameters names[i] := vals[i]. begin_subst starts a new
-  // substitution; subst may then be called for any number of levels.
-  void begin_subst(const u32* names_, const Lv* vals, u32 n);
-  Lv subst(Lv l);
+  // substitution; subst may then be called for any number of levels. `rows`: they
+  // are written in the export like that, and not made by the kernel.
+  void begin_subst(const u32* names_, const Lv* vals, u32 n, bool rows = true);
+  Lv subst(Lv l) {
+    Obj obj;
+    return subst(l, &obj);
+  }
   Lv instantiate(Lv l, const u32* names_, const Lv* vals, u32 n) {
     if (!has_param(l)) return l;
     begin_subst(names_, vals, n);
@@ -127,6 +141,13 @@ struct Levels {
   bool geq(Lv a, Lv b);
 
  private:
+  // Which object Lean has where subst gives a level: the one that was there, one of
+  // `vals`, or a new one.
+  enum Obj : u8 { OWN, GIVEN, MADE };
+  enum Same { YES, NO, MAYBE };
+  Same same(Lv was, Lv is, Obj obj) const;
+  Lv subst(Lv l, Obj* obj);
+
   void grow();
   bool norm_lt(Lv a, u64 ka, Lv b, u64 kb) const;
   void max_args(Lv l, bool normalized, Vec<Lv>& out);

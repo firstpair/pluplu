@@ -710,9 +710,9 @@ E RStore::lp_rec(E e) {
   return r;
 }
 
-E RStore::instantiate_lparams(E e, const u32* ps, const Lv* ls, u32 k) {
+E RStore::instantiate_lparams(E e, const u32* ps, const Lv* ls, u32 k, bool rows) {
   if (!has_lparam(e)) return e;
-  lv.begin_subst(ps, ls, k);
+  lv.begin_subst(ps, ls, k, rows);
   memo_lp.clear();
   return lp_rec(e);
 }

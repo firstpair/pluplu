@@ -194,7 +194,9 @@ void Levels::reset() {
   norm.clear();
   sub_gen.clear();
   sub_val.clear();
+  sub_obj.clear();
   gen = 0;
+  exact = false;
   if (tab.n) memset(tab.d, 0, (size_t)tab.n * 4);
   else {
     tab.resize(1024);
@@ -276,6 +278,7 @@ Lv Levels::import(u32 gid) {
     }
     default: r = mk(L_PARAM, g.a, 0); break;
   }
+  v[r].info |= v[r].info & LI_ROW ? LI_TWICE : LI_ROW;
   imp[gid] = r + 1;
   imp_touched.push(gid);
   return r;
@@ -326,10 +329,11 @@ Lv Levels::mk_imax(Lv l1, Lv l2) {
 // ---------------------------------------------------------------------------
 // Substitution.
 
-void Levels::begin_subst(const u32* names_, const Lv* vals, u32 n) {
+void Levels::begin_subst(const u32* names_, const Lv* vals, u32 n, bool rows) {
   sub_names = names_;
   sub_vals = vals;
   sub_n = n;
+  sub_rows = rows;
   gen++;
   if (gen == 0) {
     memset(sub_gen.d, 0, (size_t)sub_gen.n * 4);
@@ -337,31 +341,69 @@ void Levels::begin_subst(const u32* names_, const Lv* vals, u32 n) {
   }
 }
 
-Lv Levels::subst(Lv l) {
+// Lean keeps a level if its parts are the very objects that they were, and otherwise
+// builds it again with mk_max or mk_imax, which may write it shorter: `max c c` stays
+// if c does, but it becomes c if c is a new object that says the same. Here two levels
+// that say the same are one. So this follows which object Lean has. An object of the
+// export is known by what it says, unless two rows say the same, or a new object does.
+Levels::Same Levels::same(Lv was, Lv is, Obj obj) const {
+  if (is != was || obj == MADE) return NO;
+  if (obj == OWN) return YES;
+  return sub_rows && !(v[is].info & (LI_TWICE | LI_MADE)) ? YES : MAYBE;
+}
+
+Lv Levels::subst(Lv l, Obj* obj) {
+  *obj = OWN;
   if (!has_param(l)) return l;
-  if (l < sub_gen.n && sub_gen[l] == gen) return sub_val[l];
+  if (l < sub_gen.n && sub_gen[l] == gen) {
+    *obj = (Obj)sub_obj[l];
+    return sub_val[l];
+  }
   CHECK_STACK();
-  LEnt e = v[l];
-  Lv r;
+  const LEnt e = v[l];
+  Lv r = l;
   switch (e.kind) {
-    case L_PARAM: {
-      r = l;
+    case L_PARAM:
       for (u32 i = 0; i < sub_n; i++) {
-        if (sub_names[i] == e.a) { r = sub_vals[i]; break; }
+        if (sub_names[i] != e.a) continue;
+        r = sub_vals[i];
+        // A parameter for itself is the row that names it: the kernel's own are
+        // never put where a recursor is made from.
+        if (r != l || (e.info & LI_TWICE)) *obj = GIVEN;
+        break;
       }
       break;
-    }
     case L_SUCC: {
-      Lv a = subst(e.a);
-      r = a == e.a ? l : succ(a);
+      Obj oa;
+      const Lv a = subst(e.a, &oa);
+      const Same sa = same(e.a, a, oa);
+      if (sa == YES) break;
+      r = succ(a);
+      *obj = sa == NO ? MADE : GIVEN;
+      v[r].info |= LI_MADE;
       break;
     }
     default: {
-      Lv a = subst(e.a);
-      Lv b = subst(e.b);
-      if (a == e.a && b == e.b) r = l;
-      else if (e.kind == L_MAX) r = mk_max(a, b);
-      else r = mk_imax(a, b);
+      Obj oa, ob;
+      const Lv a = subst(e.a, &oa);
+      const Lv b = subst(e.b, &ob);
+      const Same sa = same(e.a, a, oa), sb = same(e.b, b, ob);
+      if (sa == YES && sb == YES) break;
+      r = e.kind == L_MAX ? mk_max(a, b) : mk_imax(a, b);
+      if (sa != NO && sb != NO) {
+        // It says what it did. Is it still the same object?
+        if (r != l && exact) decline("a universe level that Lean may or may not write shorter");
+        r = l;
+        *obj = GIVEN;
+        v[r].info |= LI_MADE;
+      } else if (r == a) {
+        *obj = oa;
+      } else if (r == b) {
+        *obj = ob;
+      } else {
+        *obj = MADE;
+        v[r].info |= LI_MADE;
+      }
       break;
     }
   }
@@ -369,9 +411,11 @@ Lv Levels::subst(Lv l) {
     u32 want = v.n > l + 1 ? v.n : l + 1;
     sub_gen.resize_zero(want);
     sub_val.resize(want);
+    sub_obj.resize(want);
   }
   sub_gen[l] = gen;
   sub_val[l] = r;
+  sub_obj[l] = *obj;
   return r;
 }
 

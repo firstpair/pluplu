@@ -181,7 +181,7 @@ struct RStore {
   struct Binders { Vec<E> fv, types; };
   void share_binders(Binders& b);           // from b.fv, which are no lets
   E mk_binding(bool is_lambda, Binders& b, const E* fv, u32 k, E body);   // b's, then these
-  E instantiate_lparams(E e, const u32* ps, const Lv* ls, u32 k);
+  E instantiate_lparams(E e, const u32* ps, const Lv* ls, u32 k, bool rows = true);
   // e with these children instead of its own; e itself when they are the same.
   E update(E e, u32 a, u32 b, u32 c) {
     Node x = n[e];

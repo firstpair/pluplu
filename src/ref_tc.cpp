@@ -663,7 +663,7 @@ bool RK::inductive_reduce_rec(E e, bool cheap_rec, bool cheap_proj, E* out) {
       lv = big.d;
     }
     for (u32 i = 0; i < nls; i++) lv[i] = S.const_lvls(rec_fn)[1 + i];
-    return S.instantiate_lparams(r, rec->lps, lv, nls);
+    return S.instantiate_lparams(r, rec->lps, lv, nls, false);
   };
   E fixed = e;
   for (u32 i = nfixed; i < nargs; i++) fixed = S.app_fn(fixed);
