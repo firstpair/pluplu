@@ -60,6 +60,8 @@ struct WorkerState {
   RK* K = nullptr;
   FastKernel* F = nullptr;
   bool ready = false;                // both are, for the records that are left when all has been read
+  bool begun = false;                // a thread has begun to work through the records with it
+  bool busy = false;                 // a thread is at its kernels
   // -v: CPU time and number of records by kind of declaration (7: blocks)
   u64 kind_ns[8] = {}, kind_n[8] = {};
   u64 slowest_ns = 0;
@@ -73,6 +75,18 @@ struct WorkerState {
   // whose types the fast kernel saw to
   u64 ref_only_n = 0, ref_only_ns = 0;
   u64 typed_n = 0, typed_ns = 0;
+};
+
+// A worker's kernels are for one thread at a time: a second one would reset
+// what the first is in the middle of, and then no verdict of either holds. So
+// who is about to use them says so, and where another is at them already the
+// run ends without a verdict.
+struct AtWork {
+  WorkerState& W;
+  explicit AtWork(WorkerState& w) : W(w) {
+    if (UNLIKELY(__atomic_exchange_n(&W.busy, true, __ATOMIC_ACQ_REL))) decline("two threads at one worker's kernels");
+  }
+  ~AtWork() { __atomic_store_n(&W.busy, false, __ATOMIC_RELEASE); }
 };
 
 static u64 cpu_ns() {
@@ -608,6 +622,8 @@ static void check_share(WorkerState& W) {
 
 static void worker(void* arg) {
   WorkerState& W = *(WorkerState*)arg;
+  if (__atomic_exchange_n(&W.begun, true, __ATOMIC_ACQ_REL)) decline("a worker was started twice");
+  const AtWork here(W);
   meter::begin(W.index, meter::AFTERWARDS, meter::REST);
   check_share(W);
   if (W.F) meter::checked(W.index, W.F->totals().steps, W.F->wide);
@@ -706,11 +722,20 @@ static void all_done() {
 // The other workers.
 struct Others { const pthread_attr_t* attr; WorkerState* ws; int threads; };
 static Others g_others;
+// Once, whoever asks and however often: a second thread for a worker would
+// share that worker's kernels with the first.
 static void start_others() {
+  static std::atomic<bool> begun{false};
+  if (begun.exchange(true)) return;
   for (int i = 1; i < g_others.threads; i++)
     if (!start_thread(g_others.attr, worker, &g_others.ws[i])) break;
 }
+// A record can ask more than once: the fast kernel when its first try is long,
+// and the reference kernel each time its terms become many, which is once for
+// each block of a record and once more when a record is begun again. Only the
+// first worker asks, and only the first time counts.
 static void fetch_help() {
+  if (!g_alone) return;
   g_alone = false;
   if (work_left()) start_others();
 }
@@ -889,6 +914,7 @@ static bool early_step(u32 thread, u32 records, u64 chunks_left) {
   const u32 state = g_early.load(std::memory_order_acquire);
   if (state != EARLY_ON) return state == EARLY_NOT_YET && early_begin(records);
   WorkerState& W = g_early_ws[thread];
+  const AtWork here(W);
   if (W.at == W.to) {
     // Here too records that stand together are for one thread, as far as there
     // are enough for all.
