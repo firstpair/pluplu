@@ -121,6 +121,10 @@ r R  quotient: another name without Eq
 a R  quotient: another name and all four
 a R  quotient: another name and Quot.mk
 R a  quotient: Quot.mk is an unsafe def, and used
+A A  theorem: an element of a quotient is a def
+A -  theorem: the major premise of a recursor is a def
+A R  theorem: an element of a quotient is a thm
+A -  theorem: the major premise of a recursor is a thm
 A A  block: a type: as it is
 A A  block: a type: as it is, used
 a R  block: a type: numIndices

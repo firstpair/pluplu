@@ -154,6 +154,34 @@ def quotients():
         f.define("after", app(("cl", "Quot", [1]), A, related), app(("cl", "Quot.mk", [1]), A, related, a)))
 
 
+def theorems():
+    """Lean 4.37 unfolds them, and Lean 4.38 does not."""
+    H, p, W, E = c("H"), c("p"), c("W"), lambda x: app(("cl", "Eq", [1]), A, x, a)
+    refl = app(("cl", "Eq.refl", [1]), A, a)
+    related = lam("x", H, lam("y", H, H))
+    Q, f_ = app(("cl", "Quot", [0]), H, related), lam("x", H, a)
+    respects = lam("x", H, lam("y", H, lam("h", app(related, v("x"), v("y")), refl)))
+    for kind in ("def", "thm"):
+        yield "an element of a quotient is a " + kind, lambda f, kind=kind: (
+            f.eq(), f.quot(), f.plain(kind, "q", Q, app(("cl", "Quot.mk", [0]), H, related, p)),
+            f.plain("thm", "same", E(app(("cl", "Quot.lift", [0, 1]), H, related, A, f_, respects, c("q"))), refl))
+
+        def major(f, kind=kind):
+            if f.version >= "3.2": return False      # there W has no elimination into types
+            f.eq()
+            f.block([("W", PROP, [("W.mk", pi("h", H, W))])])
+            block = f.rows.pop()                     # the terms of its recursor go before it
+            first = lambda make, body: make("M", pi("t", W, ("sort", 3)), make("m", pi("h", H, app(v("M"), app(c("W.mk"), v("h")))), body))
+            block["inductive"]["recs"] = [dict(
+                all=[f.name("W")], isUnsafe=False, k=False, levelParams=[f.name("u")], name=f.name("W.rec"), numIndices=0, numMinors=1,
+                numMotives=1, numParams=0, type=f.term(first(pi, pi("t", W, app(v("M"), v("t"))))),
+                rules=[dict(ctor=f.name("W.mk"), nfields=1, rhs=f.term(first(lam, lam("h", H, app(v("m"), v("h"))))))])]
+            f.rows.append(block)
+            f.plain(kind, "w", W, app(c("W.mk"), p))
+            f.plain("thm", "same", E(app(("cl", "W.rec", [1]), lam("t", W, A), lam("h", H, a), c("w"))), refl)
+        yield "the major premise of a recursor is a " + kind, major
+
+
 def fields():
     """One field of one record of a block. A change is a value or takes the file and the old value."""
     def changed(make, part, i, key, change, use):
@@ -319,7 +347,7 @@ def rows():
 
 
 def cases():
-    for title, part in (("quotient", quotients), ("block", fields), ("row", rows)):
+    for title, part in (("quotient", quotients), ("theorem", theorems), ("block", fields), ("row", rows)):
         for name, make in part():
             yield title + ": " + name, make
 

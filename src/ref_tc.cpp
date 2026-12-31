@@ -931,7 +931,9 @@ const Decl* RK::is_delta(E e) {
   E f = S.get_app_fn(e);
   if (S.tag(f) == T_CONST) {
     const Decl* info = find(S.const_name(f));
-    if (info && info->kind == DK_DEF && S.const_lvls(f)[0] == info->nlp) return info;
+    // Lean 4.37 unfolds theorems as well.
+    const bool has_value = info && (info->kind == DK_DEF || (info->kind == DK_THM && format < 32));
+    if (has_value && S.const_lvls(f)[0] == info->nlp) return info;
   }
   return nullptr;
 }
