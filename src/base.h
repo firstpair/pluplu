@@ -125,6 +125,29 @@ extern u32 g_large_pages_off;   // how many times it has come to that
 // So many threads give back what nobody will look at again: the whole pages in
 // each of the ranges.
 struct Range { void* p = nullptr; size_t bytes = 0; };
+
+// Steps that are taken in order, each as soon as it can be, by whichever thread
+// is there, one thread at a time. Who finds another at it leaves, since that one
+// looks again after it has given the flag back. The look has to come after the
+// flag is free for all to see, and only the strong order says so: with a weaker
+// one the processor may look while the flag is still on its way. Then both leave,
+// and a step that nothing else follows is never taken.
+struct InOrder {
+  std::atomic_flag taken = ATOMIC_FLAG_INIT;
+  // more: can the next step be taken? Whoever makes it possible says so in the
+  // strong order, too, and then comes here. step: take it; false if it cannot go
+  // on, now and for good.
+  template <class More, class Step> FORCE_INLINE bool run(More&& more, Step&& step) {
+    while (more()) {
+      if (taken.test_and_set(std::memory_order_seq_cst)) return true;
+      bool good = true;
+      while (good && more()) good = step();
+      taken.clear(std::memory_order_seq_cst);
+      if (!good) return false;
+    }
+    return true;
+  }
+};
 void give_back_pages(const Range* ranges, size_t n, int threads);
 #ifdef PLU_DEBUG
 void lock_pages(Range r);   // and see to it that nobody does

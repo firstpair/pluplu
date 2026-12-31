@@ -3441,7 +3441,7 @@ struct Reader {
   }
   std::atomic<u64> nfit{0};           // chunks fitted
   std::atomic<u64> next_settle{0};    // the next chunk whose late rows nobody has taken
-  std::atomic_flag fitting = ATOMIC_FLAG_INIT;
+  InOrder fitting;
   u32 run[3] = {1, 1, 0};             // ids defined by the chunks fitted
   const char* misfit = nullptr;
   std::atomic<u64> nlate{0};
@@ -3449,43 +3449,37 @@ struct Reader {
   std::atomic<u32> starts{0};         // how many chunks have claimed their first rows
 
   void fit() {
-    while (is_next(nfit, PARSED)) {
-      if (fitting.test_and_set(std::memory_order_acquire)) return;   // whoever is at it looks again
-      while (is_next(nfit, PARSED) && !misfit) {
-        Chunk& ck = chunks[nfit.load()];
-        ck.row_base = run[2];
-        for (int k = 0; k < 3; k++) {
-          if (ck.known[k]) {
-            if (ck.first[k] != run[k]) misfit = "ids out of order";
-            run[k] = ck.next[k];
-          } else if (ck.pend[k] > run[k]) {
-            misfit = "reference to a later row";
-          }
-        }
-        for (int k = 0; k < 3; k++) g_fitted[k].store(run[k]);
-        for (u64 i = nfit.load() + 1; i < begun.load(); i++) {
-          for (int k = 0; k < 3; k++) {
-            const u32 from = chunks[i].from[k].load();
-            if (from && from <= run[k]) misfit = "ids out of order";
-          }
-        }
-        if (misfit) break;
-        if (ck.known[1]) {
-          for (u32 i = ck.first[1]; i < ck.next[1]; i++) {
-            const LevelEnt& l = G.levels[i];
-            if (!(get_field(G.level_flags[i]) & LV_READY))
-              put_field(G.level_flags[i], Worker::level_attrs(l.kind, l.a, l.b));
-          }
-        }
-        nfit.fetch_add(1);
-      }
-      const bool stop = misfit != nullptr;
-      fitting.clear(std::memory_order_release);
-      if (stop) {
-        failed.store(true);
-        return;
+    if (!fitting.run([&] { return is_next(nfit, PARSED); }, [&] { return fit_next(); })) failed.store(true);
+  }
+  bool fit_next() {
+    if (misfit) return false;
+    Chunk& ck = chunks[nfit.load()];
+    ck.row_base = run[2];
+    for (int k = 0; k < 3; k++) {
+      if (ck.known[k]) {
+        if (ck.first[k] != run[k]) misfit = "ids out of order";
+        run[k] = ck.next[k];
+      } else if (ck.pend[k] > run[k]) {
+        misfit = "reference to a later row";
       }
     }
+    for (int k = 0; k < 3; k++) g_fitted[k].store(run[k]);
+    for (u64 i = nfit.load() + 1; i < begun.load(); i++) {
+      for (int k = 0; k < 3; k++) {
+        const u32 from = chunks[i].from[k].load();
+        if (from && from <= run[k]) misfit = "ids out of order";
+      }
+    }
+    if (misfit) return false;
+    if (ck.known[1]) {
+      for (u32 i = ck.first[1]; i < ck.next[1]; i++) {
+        const LevelEnt& l = G.levels[i];
+        if (!(get_field(G.level_flags[i]) & LV_READY))
+          put_field(G.level_flags[i], Worker::level_attrs(l.kind, l.a, l.b));
+      }
+    }
+    nfit.fetch_add(1);
+    return true;
   }
   // Finish the late rows of chunks that are fitted, if there are any.
   void settle(Vec<u32>& stack) {
@@ -3679,7 +3673,7 @@ struct Reader {
   bool in_table = false;              // G.decl_of_name has room for every name so far
   bool declared_twice = false;        // some name in it is
   std::atomic<u64> nplaced{0};        // chunks whose declarations are in their places
-  std::atomic_flag placing = ATOMIC_FLAG_INIT;
+  InOrder placing;
   u32 ndecls = 0, ntasks = 0;         // of these chunks
   u64 nlets = 0, ncrefs = 0;          // as well
   std::atomic<u32> ready{0};          // records that may be checked
@@ -3751,15 +3745,13 @@ struct Reader {
   // Put what the chunks declare in its place, in order, as soon as all rows
   // before are finished.
   void place() {
-    while (is_next(nplaced, SETTLED)) {
-      if (placing.test_and_set(std::memory_order_acquire)) return;   // whoever is at it looks again
-      while (is_next(nplaced, SETTLED)) {
-        place(chunks[nplaced.load()]);
-        nplaced.fetch_add(1);
-      }
-      placing.clear(std::memory_order_release);
-      feed.wake();
-    }
+    bool some = false;
+    placing.run([&] { return is_next(nplaced, SETTLED); }, [&] {
+      place(chunks[nplaced.load()]);
+      nplaced.fetch_add(1);
+      return some = true;
+    });
+    if (some) feed.wake();
   }
   bool check_some(u32 t) {
     const u32 n = ready.load(std::memory_order_acquire);
@@ -4190,6 +4182,7 @@ int read_export(const char* path, int threads, bool verbose, const Meanwhile* me
     if (verbose) fprintf(stderr, "rejected: %s\n", R.misfit ? R.misfit : "malformed export");
     return EXIT_REJECT;
   }
+  CHECK(R.nfit.load() == R.nchunks);   // nothing is known of a chunk that is not fitted
   const u32* run = R.run;
   u64 ndecls = 0, ntasks = 0, lines = 0;
   for (u64 i = 0; i < R.nchunks; i++) {
