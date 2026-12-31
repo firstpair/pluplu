@@ -88,6 +88,11 @@ struct AtWork {
   }
   ~AtWork() { __atomic_store_n(&W.busy, false, __ATOMIC_RELEASE); }
 };
+// What all kernels share is about to be settled or changed: nobody may be at one.
+static void nobody_at_work(const WorkerState* ws, int threads) {
+  for (int i = 0; ws && i < threads; i++)
+    if (__atomic_load_n(&ws[i].busy, __ATOMIC_ACQUIRE)) decline("a kernel is at work while what all of them share changes");
+}
 
 static u64 cpu_ns() {
   struct timespec ts;
@@ -839,6 +844,7 @@ static bool early_begin(u32 records) {
   g_early_names = WK;
   g_quot_init = G.has_quot.load();
   if (g_verbose) fprintf(stderr, "checking while reading, from record %u on; ", records);
+  nobody_at_work(g_early_ws, (int)g_early_threads);
   prelude_admit(g_verbose);
   g_early.store(EARLY_ON, std::memory_order_release);
   return true;
@@ -1004,6 +1010,7 @@ struct First {
 };
 static void first_thread(void* p) {
   First& F = *(First*)p;
+  nobody_at_work(F.ws, F.threads);
   if (g_only_task == NONE && !quot_comes_out()) {
     F.wrong = "a quotient constant would not come out of Lean's kernel as the file states it";
     return;
