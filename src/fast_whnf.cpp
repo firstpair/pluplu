@@ -134,6 +134,7 @@ V FK::to_ctor_when_structure(const Decl* induct, const Decl* rec, V e) {
   const u32 base = stk.n;
   for (u32 i = ctor->n4; i-- > 0;) stk.push(mk_proj(induct->name, i, e));
   for (u32 i = na - np; i < na; i++) stk.push(rest(e_type)[i]);
+  stk.reserve((size_t)stk.n + SPARE);
   V r = mk_app(mk_const(ctors[1], at(I).b), stk.d + base, stk.n - base);
   stk.n = base;
   return r;
@@ -220,16 +221,10 @@ bool FK::ind_reduce(V v, bool cheap_proj, V* out) {
   // The rule's arguments: params, motives, minors, then the constructor's
   // fields. A frame has the last first.
   const u32 nfixed = rec->n1 + rec->n3 + rec->n4, nrhs = nfixed + nfields;
-  need_cells(nrhs);
   V* const save = fsp;
-  V* t = fsp - nrhs;
-  const V* fields = rest(major);
-  const V* fixed = rest(v) + (na - nfixed);
-  for (u32 i = 0; i < nfields; i++) t[i] = fields[i];
-  for (u32 i = 0; i < nfixed; i++) t[nfields + i] = fixed[i];
-  fsp = t;
+  const V* const t = vec::put_front(grow_frame(rest(v) + (na - nfixed), nfixed * CELL, nfields), rest(major), nfields);
   u32 used = 0;
-  V rhs = eval_call(rule[2], sub_of(rec_fn), t, nrhs, &used);
+  V rhs = AS(FOR_RULE, eval_call(rule[2], sub_of(rec_fn), t, nrhs, &used));
   fsp = save;
   if (used != nrhs) fast_fail("recursor rule is not a function of its arguments");
   if (na == major_idx + 2 && tag(rhs) == V_LAM && !cheap_proj && nat_translation(rhs, arg(v, major_idx + 1), out))
@@ -364,13 +359,11 @@ V FK::apply(V f, const V* as, u32 n) {
   u64 cx;
   const V* top;
   if (closed_row(at(f).a)) {
-    top = as + (n - k);
+    top = args_frame(as + (n - k), k);
     cx = (u64)k << 32 | at(f).w >> VSUB_SHIFT;
   } else {
-    V* t = open_frame(f, k, &cx) - k;
-    for (u32 i = 0; i < k; i++) t[i] = as[n - k + i];
+    top = vec::put_front(open_frame(f, k, &cx), as + (n - k), k);
     cx += k * CELL;
-    top = t;
   }
   // Keep extending the frame while the next beta step is visible in
   // the body. Closing over the entire prefix at each step is quadratic.
@@ -379,14 +372,12 @@ V FK::apply(V f, const V* as, u32 n) {
     const Row& fn = G.nodes[app.a];
     if (node_tag(fn.w) != T_LAM) break;
     tick();
-    const V arg = reads0(fn.b) ? value(app.b, top, cx) : PH;
-    V* t = grow_frame(top, cx, 1) - 1;
-    *t = arg;
-    top = t;
+    const V arg = AS(FOR_BODY, reads0(fn.b) ? value(app.b, top, cx) : PH);
+    top = vec::put_front(grow_frame(top, cx, 1), arg);
     cx += CELL;
     row = fn.b;
   }
-  V r = eval(row, top, cx);
+  V r = AS(FOR_BODY, eval(row, top, cx));
   fsp = save;
   return mk_app(r, as, n - k);
 }
@@ -481,7 +472,7 @@ bool FK::unfold(V v, V* out) {
   const Decl* d = is_delta(v);
   V r;
   if (tag(v) == V_CONST) {
-    r = eval_decl(d->value, sub_of(v));
+    r = AS(FOR_DECL, eval_decl(d->value, sub_of(v)));
   } else if (is_field_call(v)) {
     // Instances are found inside one another, by a chain of such calls. The
     // projection in between would be made only to be reduced.
@@ -498,7 +489,7 @@ bool FK::unfold(V v, V* out) {
     const u32 n = nargs(v);
     u32 used = 0;
     fetch_decl(d->value);
-    r = eval_call(d->value, sub_of(at(v).a), rest(v), n, &used);
+    r = AS(FOR_BODY, eval_call(d->value, sub_of(at(v).a), rest(v), n, &used));
     r = mk_app(r, rest(v), n - used);
   }
   at(v).unf = keep(v, r);
@@ -707,8 +698,13 @@ V FK::read_field(V s, u32 sname, u32 idx) {
       continue;
     }
     u64 cx = (u64)n << 32 | sub_of(head(s));
-    const V* as = n ? rest(s) : nullptr;
-    if (LIKELY(!f.lets)) return keep(s, value(f.row, as, cx));
+    V* const save = fsp;
+    const V* const as = args_frame(rest(s), n);
+    if (LIKELY(!f.lets)) {
+      r = AS(FOR_FIELD, value(f.row, as, cx));
+      fsp = save;
+      return keep(s, r);
+    }
     // Of the lets only those that the field mentions, or another of these.
     // Bit i: the i-th let from inside.
     u32 row = d->value, lr[60];
@@ -718,14 +714,12 @@ V FK::read_field(V s, u32 sname, u32 idx) {
     u64 need = reads(f.row) & all;
     for (u32 i = 0; i < f.lets; i++)
       if ((need >> i) & 1u) need |= (reads(lr[i]) << (i + 1)) & all;
-    V* const save = fsp;
     V* t = grow_frame(as, cx, f.lets);
     for (u32 i = f.lets; i-- > 0;) {
-      const V x = (need >> i) & 1u ? value(lr[i], t, cx) : PH;
-      *--t = x;
+      t = vec::put_front(t, AS(FOR_FIELD, (need >> i) & 1u ? value(lr[i], t, cx) : PH));
       cx += CELL;
     }
-    r = value(f.row, t, cx);
+    r = AS(FOR_FIELD, value(f.row, t, cx));
     fsp = save;
     return keep(s, r);
   }
@@ -810,7 +804,7 @@ bool FK::reduce_list(V v, V* out) {
   if (name == P.list_length) return reduce_length(v, out);
   V alpha = arg(v, 0);
   auto cons = [&](V h, V t) {
-    V args[] = {t, h, alpha};
+    V args[3 + SPARE] = {t, h, alpha};
     return mk_app(mk_const(WK.List_cons, at(f).b), args, 3);
   };
   if (name == P.list_concat) {
@@ -843,7 +837,7 @@ bool FK::reduce_list(V v, V* out) {
       // Push each concat past the same head, leaving the tail alone.
       V tail = arg(xs, 2);
       while (stk.n > base) {
-        V args[] = {stk.pop(), tail, alpha};
+        V args[3 + SPARE] = {stk.pop(), tail, alpha};
         tail = mk_app(f, args, 3);
       }
       *out = cons(arg(xs, 1), tail);
@@ -874,7 +868,7 @@ bool FK::reduce_list(V v, V* out) {
     *out = arg(xs, 1);
   } else if (!n) *out = cons(arg(v, 3), tail);
   else {
-    V args[] = {arg(v, 3), mk_nat(n - 1), tail, alpha};
+    V args[4 + SPARE] = {arg(v, 3), mk_nat(n - 1), tail, alpha};
     *out = cons(arg(xs, 1), mk_app(f, args, 4));
   }
   return true;

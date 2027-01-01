@@ -25,16 +25,85 @@ bool may_be_native(u32 name);
 // What only `-v` shows and what would be counted all the time is counted in
 // builds with PLU_COUNT.
 #ifdef PLU_COUNT
+#define PLU_TRACE
 #define COUNT(what) ((void)(what)++)
+// How many declarations took 2^k steps, and how many steps these took in all.
+extern std::atomic<u64> g_by_steps[2][64];
+FORCE_INLINE void tell_steps(u64 steps) {
+  const int k = 63 - __builtin_clzll(steps | 1);
+  g_by_steps[0][k]++;
+  g_by_steps[1][k] += steps;
+}
 #else
 #define COUNT(what) ((void)0)
+FORCE_INLINE void tell_steps(u64) {}
+#endif
+
+// PLU_TRACE: for a program that follows the loads and stores of one thread: where the tables
+// lie, and which record is being checked (check.cpp).
+#ifdef PLU_TRACE
+FORCE_INLINE void tell_area(const char* name, const void* p, size_t bytes) {
+  fprintf(stderr, "area %s %llx %llx\n", name, (unsigned long long)(uintptr_t)p, (unsigned long long)((uintptr_t)p + bytes));
+}
+#else
+FORCE_INLINE void tell_area(const char*, const void*, size_t) {}
+#endif
+
+// What a row is evaluated for.
+enum Purpose : u8 { FOR_OTHER, FOR_ARG, FOR_DOMAIN, FOR_RESULT, FOR_BINDER, FOR_LET, FOR_INFER, FOR_DECL, FOR_BODY, FOR_RULE,
+                    FOR_FIELD, FOR_OPEN, FOR_SIDES, PURPOSES };
+#ifdef PLU_COUNT
+struct Purposes {
+  u8 now = FOR_OTHER;
+  u32 in_proof = 0;           // the arguments under way that are proofs
+  u64 evals[PURPOSES] = {}, old[PURPOSES] = {}, proofs[PURPOSES + 1] = {}, args[PURPOSES] = {};   // proofs: the last for what is in none
+  // For a jump out of evaluations under way, which skips what For does at its end.
+  struct State { u8 now; u32 in_proof; };
+  State state() const { return State{now, in_proof}; }
+  void back_to(State s) { now = s.now, in_proof = s.in_proof; }
+  void add(const Purposes& o) {
+    for (u32 i = 0; i < PURPOSES; i++) {
+      evals[i] += o.evals[i];
+      old[i] += o.old[i];
+      proofs[i] += o.proofs[i];
+      args[i] += o.args[i];
+    }
+  }
+};
+struct For {
+  Purposes& p;
+  const u8 before;
+  const bool proof;
+  For(Purposes& p, u8 what) : p(p), before(p.now), proof(false) { p.now = what; }
+  For(Purposes& p, bool is_proof) : p(p), before(p.now), proof(is_proof) {
+    p.in_proof += proof;
+    p.args[p.now] += proof && p.in_proof == 1;
+  }
+  ~For() {
+    p.now = before;
+    p.in_proof -= proof;
+  }
+};
+u64 proof_binders(const Decl* d);   // bit i: the type of argument i is a proposition, as far as that shows
+#define AS(what, ...) ([&] { const For for_(st.why, what); return __VA_ARGS__; }())
+#define COUNTING(...) __VA_ARGS__
+#else
+#define AS(what, ...) (__VA_ARGS__)
+#define COUNTING(...)
 #endif
 
 struct FastStats {
+#ifdef PLU_COUNT
+  Purposes why;
+#endif
   u64 decls = 0, accepted = 0, fallbacks = 0, resets = 0, open_resets = 0;
   u64 values = 0, opens = 0, units = 0, evals = 0, types = 0, checks = 0, hits = 0, steps = 0;
+  u64 rows = 0;               // of the declarations
   u64 probes = 0, probes_out = 0, probe_lost = 0, thrown = 0, waited = 0;
   void add(const FastStats& o) {
+#ifdef PLU_COUNT
+    why.add(o.why);
+#endif
     decls += o.decls;
     accepted += o.accepted;
     fallbacks += o.fallbacks;
@@ -48,6 +117,7 @@ struct FastStats {
     checks += o.checks;
     hits += o.hits;
     steps += o.steps;
+    rows += o.rows;
     probes += o.probes;
     probes_out += o.probes_out;
     probe_lost += o.probe_lost;
@@ -67,6 +137,13 @@ struct FastKernel {
   u64 step_limit = 0;         // give up beyond this
   u64 first_try = ~0ull;      // and beyond this, which changes nothing before
   const char* why = nullptr;  // it gave up
+  u32 soon = 64;              // so many units before it is written, new memory is asked for
+  // Sizes of the store of open values that one run tries, by turns that are drawn each
+  // time when it is emptied: in units of 8 bytes, the largest one first (Trial in check.cpp).
+  static const u32 LIMITS = 4;
+  u32 limit[LIMITS] = {}, nlimits = 0;
+  u32 limit_now = 0, limit_before = 0, emptied = 0;
+  u64 limit_lot = 0, emptying = 0;   // nanoseconds, for the trial to take
 
   virtual void init() = 0;
   // As if it were new: on another thread, and after what is known of the export

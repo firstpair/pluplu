@@ -99,8 +99,10 @@ void set_stack_limit(size_t stack_size);
 #define CHECK(c) do { if (UNLIKELY(!(c))) bug(__FILE__, __LINE__, #c); } while (0)
 #ifdef PLU_DEBUG
 #define DCHECK(c) CHECK(c)
+static const bool IN_DEBUG = true;
 #else
 #define DCHECK(c) do { } while (0)
+static const bool IN_DEBUG = false;
 #endif
 
 void* xmalloc(size_t n);
@@ -155,6 +157,8 @@ void lock_pages(Range r);   // and see to it that nobody does
 Range pool_range();   // where large blocks of xmalloc are
 void release_pages(void* p, size_t bytes);
 void renew_pages(void* p, size_t bytes);   // all zeros again, and the memory given back
+extern std::atomic<u64> g_made_bytes, g_made_ns;   // what populate_pages did, all threads together
+bool small_file(const char* path, char* text, size_t room);   // all of it, with a zero behind it
 void populate_pages(void* p, size_t bytes);   // have the memory now; what is there stays
 // The same for memory where nothing is yet. Returns how much of it came in large pages.
 size_t populate_new_pages(void* p, size_t bytes);
@@ -308,13 +312,19 @@ struct Str {
 
 // ---------------------------------------------------------------------------
 // Tables that are emptied in constant time: a slot counts only while its
-// stamp equals the table's current one.
+// stamp equals the table's current one. One that was large for a while uses less of
+// its memory each time that it is emptied: few entries among very many places would
+// each be in no cache.
+FORCE_INLINE u32 mask_when_empty(u32 mask, u32 count, u32 least) {
+  return mask > least && count < mask / 16 ? mask >> 1 : mask;
+}
 
 // Map from a u64 key to a u32 value.
 struct GenMap {
   struct Slot { u64 k; u32 gen; u32 v; };
   Slot* t = nullptr;
   u32 mask = 0;
+  u32 room = 0;      // the mask for all places that there are
   u32 count = 0;
   u32 gen = 1;
   GenMap() {}
@@ -361,6 +371,7 @@ struct IdTable {
   struct Slot { u32 gen; u32 v; };
   Slot* t = nullptr;
   u32 mask = 0;
+  u32 room = 0;
   u32 count = 0;
   u32 gen = 1;
   IdTable() {}
@@ -369,6 +380,8 @@ struct IdTable {
   ~IdTable() { xfree(t); }
   void clear();
   void init(u32 cap_pow2);
+  // Twice as many places, all of them empty, and the old ones for the caller to free.
+  Slot* twice(u32* old_gen);
   // The id whose entry satisfies eq, or NONE. *where is the slot to give to
   // add() if it is absent.
   template <class Eq> FORCE_INLINE u32 find(u64 h, Eq&& eq, u32* where) const {
@@ -386,13 +399,9 @@ struct IdTable {
     t[where].gen = gen;
     t[where].v = id;
     if (UNLIKELY((u64)(++count) * 2 > (u64)mask)) {
-      u32 old_cap = mask + 1;
-      Slot* old = t;
-      u32 g = gen;
-      t = (Slot*)xmalloc((size_t)old_cap * 2 * sizeof(Slot));
-      memset((void*)t, 0, (size_t)old_cap * 2 * sizeof(Slot));
-      mask = old_cap * 2 - 1;
-      gen = 1;
+      const u32 old_cap = mask + 1;
+      u32 g;
+      Slot* const old = twice(&g);
       for (u32 i = 0; i < old_cap; i++) {
         if (old[i].gen != g) continue;
         u32 j = (u32)rehash(old[i].v) & mask;

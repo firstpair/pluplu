@@ -264,6 +264,7 @@ struct Times {
   u64 bytes = 0;
   bool from_disk = false;
   double last_chunk = 0, read = 0;      // the last chunk was in memory, all rows were there
+  double went_on = 0;                   // the first worker began with the records that were left
   double disk = 0, room = 0;            // waited for the disk to deliver, for a place to read to
   double parse = 0;                     // parsed
   double lone = 0, clock = 0;           // lone_read and clock_rate while all threads were at work

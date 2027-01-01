@@ -112,13 +112,113 @@ FORCE_INLINE void collect8(const u32* src, u32 m, u32* dst) {
 // for a multiple of them.
 #if VEC_WIDE
 static const u32 BLOCK = 16;
-// Those of 16 words that m selects, in order, then zeros. No other is read.
-FORCE_INLINE __m512i pick16(const u32* src, u32 m) {
-  const __mmask16 b = (__mmask16)m;
-  return _mm512_maskz_compress_epi32(b, _mm512_maskz_loadu_epi32(b, src));
+// A load can have what a store on its way to the cache brings, if that one store
+// brings all of it. If two bring a part each, it waits until both are there: that is
+// some twenty cycles, and Zen 4 has two stores for the two halves of 64 bytes. A
+// record is shorter than 64 bytes and a variable has four, so with loads of 64 bytes
+// this kernel would wait at every step. Hence
+//
+//  - the first sixteen cells of a frame are written as one block whenever one is put
+//    in front (put_front), and read by halves from where the block begins;
+//  - of a record that may be new the words of eight bytes are read one by one: they
+//    lie in one store each, whether it is the record's own or that of the next one;
+//  - what is read by halves is written by halves, though only one word is new.
+//
+// Compilers put loads of neighbours together. These they have to leave alone.
+typedef long long Half32 __attribute__((vector_size(32), aligned(4), may_alias));
+FORCE_INLINE __m256i half(const void* p) { return (__m256i)*(const volatile Half32*)p; }
+FORCE_INLINE __m512i join(__m256i lo, __m256i hi) { return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1); }
+FORCE_INLINE __m512i block(const void* p) { return join(half(p), half((const char*)p + 32)); }
+FORCE_INLINE __m128i two_words(const char* p) {
+  __m128i r;
+  __asm__("vmovq %1, %0\n\tvpinsrq $1, %2, %0, %0" : "=&x"(r) : "m"(*(const u64*)p), "m"(*(const u64*)(p + 8)));
+  return r;
 }
+FORCE_INLINE __m256i four_words(const char* p) {
+  return _mm256_inserti128_si256(_mm256_castsi128_si256(two_words(p)), two_words(p + 16), 1);
+}
+// The cells of r that m selects, in order, then zeros; and the way back.
+FORCE_INLINE __m512i pack(u32 m, __m512i r) { return _mm512_maskz_compress_epi32((__mmask16)m, r); }
+FORCE_INLINE __m512i unpack(u32 m, __m512i r) { return _mm512_maskz_expand_epi32((__mmask16)m, r); }
+// The first n <= 16 cells from there on. No other is read.
+FORCE_INLINE __mmask16 first_cells(u32 n) { return (__mmask16)_bzhi_u32(0xFFFFu, n); }
+FORCE_INLINE __m512i load_cells(const void* p, u32 n) { return _mm512_maskz_loadu_epi32(first_cells(n), p); }
+// x, and the first 15 cells of r behind it; r without its first cell.
+FORCE_INLINE __m512i in_front(u32 x, __m512i r) { return _mm512_alignr_epi32(r, _mm512_set1_epi32((int)x), 15); }
+FORCE_INLINE __m512i behind_first(__m512i r) { return _mm512_alignr_epi32(_mm512_setzero_si512(), r, 1); }
+// Where a frame's block begins from which the variables of m are read at once: at
+// its first one, unless all of them lie further back.
+FORCE_INLINE u32 block_of(u64 m) { return m >> 16 ? (u32)__builtin_ctzll(m) : 0; }
 #else
 static const u32 BLOCK = 8;
+#endif
+
+// Frames. A frame is a run of cells that grows at its front, and there are BLOCK
+// cells behind it that may be read. These return where it begins then.
+#if VEC_WIDE
+static const bool IN_BLOCKS = true;
+FORCE_INLINE u32* put_front(u32* t, u32 x) {
+  const __m512i r = in_front(x, block(t));
+  _mm512_storeu_si512(--t, r);
+  return t;
+}
+// k cells from `from` on.
+FORCE_INLINE u32* put_front(u32* t, const u32* from, u32 k) {
+  if (UNLIKELY(k > 16)) {
+    t -= k;
+    u32 i = k & ~15u;
+    for (u32 j = i; j < k; j++) t[j] = from[j];
+    while (i) {
+      i -= 16;
+      _mm512_storeu_si512(t + i, block(from + i));
+    }
+    return t;
+  }
+  const __m512i r = _mm512_mask_expand_epi32(block(from), (__mmask16)(0xFFFFu << k), block(t));
+  t -= k;
+  _mm512_storeu_si512(t, r);
+  return t;
+}
+// k cells whose values come later, by put_at.
+FORCE_INLINE u32* leave_front(u32* t, u32 k) {
+  if (UNLIKELY(k >= 16)) return t - k;
+  const __m512i r = _mm512_maskz_expand_epi32((__mmask16)(0xFFFFu << k), block(t));
+  t -= k;
+  _mm512_storeu_si512(t, r);
+  return t;
+}
+FORCE_INLINE void put_at(u32* t, u32 i, u32 x) {
+  if (LIKELY(i < 16)) _mm512_storeu_si512(t, _mm512_mask_set1_epi32(block(t), (__mmask16)(1u << i), (int)x));
+  else t[i] = x;
+}
+// n cells, and up to a multiple of BLOCK, but one block at the least, whatever is
+// behind them.
+FORCE_INLINE void copy_run(const u32* from, u32 n, u32* to) {
+  if (UNLIKELY(!n)) _mm512_storeu_si512(to, _mm512_setzero_si512());
+  for (u32 i = 0; i < n; i += 16) _mm512_storeu_si512(to + i, block(from + i));
+}
+// One or two arguments of a call, in an array.
+FORCE_INLINE void put_two(u32* t, u32 x, u32 y) { _mm512_storeu_si512(t, _mm512_zextsi128_si512(_mm_cvtsi64_si128((long long)((u64)y << 32 | x)))); }
+#else
+static const bool IN_BLOCKS = false;
+FORCE_INLINE u32* put_front(u32* t, u32 x) {
+  *--t = x;
+  return t;
+}
+FORCE_INLINE u32* put_front(u32* t, const u32* from, u32 k) {
+  t -= k;
+  for (u32 i = 0; i < k; i++) t[i] = from[i];
+  return t;
+}
+FORCE_INLINE u32* leave_front(u32* t, u32 k) { return t - k; }
+FORCE_INLINE void put_at(u32* t, u32 i, u32 x) { t[i] = x; }
+FORCE_INLINE void copy_run(const u32* from, u32 n, u32* to) {
+  for (u32 i = 0; i < n; i++) to[i] = from[i];
+}
+FORCE_INLINE void put_two(u32* t, u32 x, u32 y) {
+  t[0] = x;
+  t[1] = y;
+}
 #endif
 
 // The words of src that m selects go to dst, in order; their number is
@@ -131,7 +231,7 @@ FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst) {
   src += z;
   u32 k = 0;
   for (;; src += 16) {
-    _mm512_storeu_si512(dst + k, pick16(src, (u32)m));
+    _mm512_storeu_si512(dst + k, pack((u32)m, block(src)));
     k += count(m & 0xFFFFu);
     m >>= 16;
     if (LIKELY(!m)) return k;
@@ -166,7 +266,7 @@ FORCE_INLINE u32 collect(u64 m, const u32* src, u32* dst, u32* most) {
   u32 k = 0;
   __m512i top = _mm512_setzero_si512();
   for (;; src += 16) {
-    const __m512i x = pick16(src, (u32)m);
+    const __m512i x = pack((u32)m, block(src));
     _mm512_storeu_si512(dst + k, x);
     top = _mm512_max_epu32(top, x);
     k += count(m & 0xFFFFu);
@@ -216,7 +316,7 @@ FORCE_INLINE u32 spread(u64 m, const u32* src, u32* dst) {
   u32 k = 0;
 #if VEC_WIDE
   for (; m; m >>= 16, dst += 16) {
-    _mm512_storeu_si512(dst, _mm512_maskz_expandloadu_epi32((__mmask16)m, src + k));
+    _mm512_storeu_si512(dst, unpack((u32)m, block(src + k)));
     k += count(m & 0xFFFFu);
   }
 #elif VEC_AVX2
@@ -266,9 +366,6 @@ FORCE_INLINE u32 hash_cells(u64 h, __m512i r) {
   const __m128i b = _mm_add_epi64(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
   return (u32)_mm_crc32_u64(h, (u64)_mm_cvtsi128_si64(_mm_add_epi64(b, _mm_unpackhi_epi64(b, b))));
 }
-// The first n <= 16 cells from there on. No other is read.
-FORCE_INLINE __mmask16 first_cells(u32 n) { return (__mmask16)_bzhi_u32(0xFFFFu, n); }
-FORCE_INLINE __m512i load_cells(const void* p, u32 n) { return _mm512_maskz_loadu_epi32(first_cells(n), p); }
 // The greatest of the sixteen.
 FORCE_INLINE u32 greatest(__m512i r) {
   const __m256i a = _mm256_max_epu32(_mm512_castsi512_si256(r), _mm512_extracti64x4_epi64(r, 1));
@@ -276,19 +373,17 @@ FORCE_INLINE u32 greatest(__m512i r) {
   b = _mm_max_epu32(b, _mm_unpackhi_epi64(b, b));
   return (u32)_mm_cvtsi128_si32(_mm_max_epu32(b, _mm_shuffle_epi32(b, 1)));
 }
-// x, and the first 15 cells of r behind it.
-FORCE_INLINE __m512i in_front(u32 x, __m512i r) { return _mm512_alignr_epi32(r, _mm512_set1_epi32((int)x), 15); }
 // The words of src that m selects, in order: the first sixteen of them.
 FORCE_INLINE __m512i collect_cells(u64 m, const u32* src) {
-  const u64 z = _tzcnt_u64(m) & 63;   // 0 if there are none: then src may be null
+  const u32 z = block_of(m);
   m >>= z;
   src += z;
-  __m512i r = pick16(src, (u32)m);
+  __m512i r = pack((u32)m, block(src));
   if (LIKELY(!(m >> 16))) return r;
   u32 k = count(m & 0xFFFFu);
   while (m >>= 16) {
     src += 16;
-    r = _mm512_mask_expand_epi32(r, (__mmask16)(0xFFFFu << k), pick16(src, (u32)m));
+    r = _mm512_mask_expand_epi32(r, (__mmask16)(0xFFFFu << k), pack((u32)m, block(src)));
     k += count(m & 0xFFFFu);
     if (k >= 16) break;
   }
@@ -362,40 +457,43 @@ FORCE_INLINE bool near(u64 m) { return !(m >> __builtin_ctzll(m) >> 12); }
 
 #if VEC_WIDE
 struct Key {
-  __m512i values;   // zeros behind them
-  u64 own;
+  __m512i all;   // the values, zeros behind them, and as an entry has them the two words more
+  u64 own;       // these
 };
+FORCE_INLINE Key make_key(__m512i values, u32 x, u32 y) {
+  const u64 own = (u64)y << 32 | x;
+  return Key{_mm512_inserti32x4(values, _mm_cvtsi64_si128((long long)own), 3), own};
+}
 FORCE_INLINE Key near_key(u64 m, const u32* src, u32 x, u32 y) {
-  const u32 z = (u32)__builtin_ctzll(m);
-  return Key{pick16(src + z, (u32)(m >> z)), (u64)y << 32 | x};
+  const u32 z = block_of(m);
+  return make_key(pack((u32)(m >> z), block(src + z)), x, y);
 }
 FORCE_INLINE Key far_key(u64 m, const u32* src, u32 x, u32 y) {
   __m512i v = _mm512_setzero_si512();
   for (u32 k = 0; m; m >>= 16, src += 16) {
-    v = _mm512_mask_expand_epi32(v, (__mmask16)(0xFFFFu << k), pick16(src, (u32)m));
+    v = _mm512_mask_expand_epi32(v, (__mmask16)(0xFFFFu << k), pack((u32)m, block(src)));
     k += count(m & 0xFFFFu);
   }
-  return Key{v, (u64)y << 32 | x};
+  return make_key(v, x, y);
 }
 // Where the entry of a key is: its bits from the sixth on may be used.
 FORCE_INLINE u64 place(const Key& k) {
-  const __m128i a = _mm512_castsi512_si128(k.values);
+  const __m128i a = _mm512_castsi512_si128(k.all);
   return _mm_crc32_u64(_mm_crc32_u64((u32)k.own, (u64)_mm_cvtsi128_si64(a)), (u64)_mm_extract_epi64(a, 1) ^ k.own);
 }
 FORCE_INLINE bool is_key(const u32* e, const Key& k) {
-  // The last four words are no values.
-  const u32 differ = (u32)_mm512_cmpneq_epi32_mask(k.values, _mm512_load_si512(e)) & 0xFFFu;
-  return !differ && load64(e + 12) == k.own;
+  const __mmask8 lo = _mm256_cmpneq_epi32_mask(_mm512_castsi512_si256(k.all), half(e));
+  const __mmask8 hi = _mm256_cmpneq_epi32_mask(_mm512_extracti64x4_epi64(k.all, 1), half(e + 8));
+  return !(_cvtmask16_u32(_mm512_kunpackb(hi, lo)) & 0x3FFFu);   // the last two words are the entry's own
 }
-FORCE_INLINE void put_key(u32* e, const Key& k) {   // the entry's own words become 0
-  _mm512_store_si512(e, k.values);
-  memcpy(e + 12, &k.own, 8);
+FORCE_INLINE void put_key(u32* e, const Key& k) { _mm512_store_si512(e, k.all); }   // the entry's own words become 0
+FORCE_INLINE void keep(const Key& k, Kept& r) { _mm512_storeu_si512(r.w, k.all); }
+FORCE_INLINE Key kept(const Kept& k) { return Key{block(k.w), load64(k.w + 12)}; }
+// Word i of an entry, one of its own two: 14 or 15.
+FORCE_INLINE void put_own(u32* e, u32 i, u32 x) {
+  const __m256i h = half(e + 8), y = _mm256_set1_epi32((int)x);
+  _mm256_store_si256((__m256i*)(e + 8), i == 14 ? _mm256_blend_epi32(h, y, 1 << 6) : _mm256_blend_epi32(h, y, 1 << 7));
 }
-FORCE_INLINE void keep(const Key& k, Kept& r) {
-  _mm512_storeu_si512(r.w, k.values);
-  memcpy(r.w + 12, &k.own, 8);
-}
-FORCE_INLINE Key kept(const Kept& k) { return Key{_mm512_maskz_loadu_epi32((__mmask16)0xFFFu, k.w), load64(k.w + 12)}; }
 #elif VEC_AVX2
 typedef __m256i Half;
 struct Key {
@@ -557,6 +655,9 @@ FORCE_INLINE Key kept(const Kept& k) {
   memcpy(&r, &k, 64);
   return r;
 }
+#endif
+#if !VEC_WIDE
+FORCE_INLINE void put_own(u32* e, u32 i, u32 x) { e[i] = x; }
 #endif
 
 // Which of 16 bytes are t: the i-th sets bit i * STEP, or some of the bits up

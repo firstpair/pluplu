@@ -190,7 +190,7 @@ static u64 number_after(const char* text, const char* key) {
   }
   return 0;
 }
-static bool small_file(const char* path, char* text, size_t room) {
+bool small_file(const char* path, char* text, size_t room) {
   const int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   size_t n = 0;
@@ -327,8 +327,14 @@ void renew_pages(void* p, size_t bytes) {
 // threads that took 20 times as long as a page that is written at once. So
 // what several threads look at before anything is there has its pages made
 // beforehand.
+std::atomic<u64> g_made_bytes{0}, g_made_ns{0};
 void populate_pages(void* p, size_t bytes) {
 #ifdef __linux__
+  struct Took {
+    const double begun = now_seconds();
+    ~Took() { g_made_ns.fetch_add((u64)((now_seconds() - begun) * 1e9), std::memory_order_relaxed); }
+  } took;
+  g_made_bytes.fetch_add(bytes, std::memory_order_relaxed);
   const uintptr_t page = page_size();
   const uintptr_t lo = (uintptr_t)p & ~(page - 1), hi = ((uintptr_t)p + bytes + page - 1) & ~(page - 1);
 #ifndef MADV_POPULATE_WRITE
@@ -553,25 +559,52 @@ void Map64::grow() {
   xfree(old);
 }
 
-void GenMap::clear() {
-  count = 0;
-  if (!t) return;
-  if (++gen == 0) {
-    memset((void*)t, 0, ((size_t)mask + 1) * sizeof(Slot));
-    gen = 1;
+// Whether they are in use or not, no place has a later stamp than the current one,
+// and none that is not in use has the current one.
+template <class Slot> static void new_gen(Slot* t, u32 room, u32* gen) {
+  if (++*gen) return;
+  memset((void*)t, 0, ((size_t)room + 1) * sizeof(Slot));
+  *gen = 1;
+}
+// Twice as many places, all empty. Returns what the old ones held, for the caller to
+// free, and their stamp. They stay where they are if there is room behind them.
+template <class Slot> static Slot* make_twice(Slot** t, u32* mask, u32* room, u32* gen, u32* old_gen) {
+  const size_t had = (size_t)*mask + 1;
+  *old_gen = *gen;
+  Slot* old = *t;
+  if (*room > *mask) {
+    old = (Slot*)xmalloc(had * sizeof(Slot));
+    memcpy((void*)old, (const void*)*t, had * sizeof(Slot));
+    new_gen(*t, *room, gen);
+  } else {
+    if (had * 2 > 0xFFFFFFFFu) decline("table too large");
+    *t = (Slot*)xmalloc(had * 2 * sizeof(Slot));
+    memset((void*)*t, 0, had * 2 * sizeof(Slot));
+    *room = (u32)(had * 2 - 1);
+    *gen = 1;
   }
+  *mask = (u32)(had * 2 - 1);
+  return old;
+}
+
+void GenMap::clear() {
+  if (!t) return;
+  new_gen(t, room, &gen);
+  mask = mask_when_empty(mask, count, 255);
+  count = 0;
 }
 
 void GenMap::grow() {
-  u32 old_cap = t ? mask + 1 : 0;
-  u32 cap = old_cap ? old_cap * 2 : 256;
-  if (cap < old_cap) decline("table too large");
-  Slot* old = t;
-  u32 g = gen;
-  t = (Slot*)xmalloc((size_t)cap * sizeof(Slot));
-  memset((void*)t, 0, (size_t)cap * sizeof(Slot));
-  mask = cap - 1;
-  gen = 1;
+  if (!t) {
+    t = (Slot*)xmalloc(256 * sizeof(Slot));
+    memset((void*)t, 0, 256 * sizeof(Slot));
+    mask = room = 255;
+    gen = 1;
+    return;
+  }
+  const u32 old_cap = mask + 1;
+  u32 g;
+  Slot* const old = make_twice(&t, &mask, &room, &gen, &g);
   for (u32 i = 0; i < old_cap; i++) {
     if (old[i].gen != g) continue;
     u32 j = (u32)mix64(old[i].k) & mask;
@@ -586,16 +619,15 @@ void IdTable::init(u32 cap_pow2) {
   xfree(t);
   t = (Slot*)xmalloc((size_t)cap_pow2 * sizeof(Slot));
   memset((void*)t, 0, (size_t)cap_pow2 * sizeof(Slot));
-  mask = cap_pow2 - 1;
+  mask = room = cap_pow2 - 1;
   count = 0;
   gen = 1;
 }
 
 void IdTable::clear() {
-  count = 0;
   if (!t) { init(1024); return; }
-  if (++gen == 0) {
-    memset((void*)t, 0, ((size_t)mask + 1) * sizeof(Slot));
-    gen = 1;
-  }
+  new_gen(t, room, &gen);
+  mask = mask_when_empty(mask, count, 1023);
+  count = 0;
 }
+IdTable::Slot* IdTable::twice(u32* old_gen) { return make_twice(&t, &mask, &room, &gen, old_gen); }

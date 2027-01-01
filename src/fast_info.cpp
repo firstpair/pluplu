@@ -220,6 +220,26 @@ u64 const_info(const Decl* d) {
   return r;
 }
 
+#ifdef PLU_COUNT
+u64 proof_binders(const Decl* d) {
+  static std::atomic<u64>* const table = (std::atomic<u64>*)calloc((size_t)(G.decl_cap ? G.decl_cap : G.ndecls + 1), 8);
+  std::atomic<u64>& e = table[d - G.decls];
+  u64 r = e.load(std::memory_order_relaxed);
+  if (r) return r;
+  r = 1ull << 63;
+  Context ctx;
+  u32 t = strip(d->type);
+  while (tag_of(t) == T_PI && ctx.n < 63) {
+    const u32 dom = G.nodes[t].a, i = ctx.n;
+    if (type_class(dom, ctx) == PROP) r |= 1ull << i;
+    ctx.ty[ctx.n++] = dom;
+    t = strip(G.nodes[t].b);
+  }
+  e.store(r, std::memory_order_relaxed);
+  return r;
+}
+#endif
+
 int row_is_prop(u32 row) {
   Context ctx;
   switch (type_class(row, ctx)) {
@@ -229,6 +249,9 @@ int row_is_prop(u32 row) {
   }
 }
 
+#ifdef PLU_COUNT
+std::atomic<u64> g_by_steps[2][64];
+#endif
 void FastStats::print() const {
   auto M = [](u64 x) { return (double)x * 1e-6; };
   fprintf(stderr, "  %llu sessions, %llu of open values; %.0f MB of values; %.2fM steps\n", (unsigned long long)resets,
@@ -236,6 +259,14 @@ void FastStats::print() const {
 #ifdef PLU_COUNT
   fprintf(stderr, "  %.2fM values (%.2fM open, %.0f bytes each); %.2fM evaluated, %.2fM typed, %.2fM checked, %.2fM found again\n",
           M(values), M(opens), values ? (double)units * 8 / (double)values : 0.0, M(evals), M(types), M(checks), M(hits));
+  static const char* const NAMES[PURPOSES] = {"other", "an argument", "its domain", "the result's type", "a binder or statement", "a let",
+                                              "inferring only", "a declaration", "a body", "a rule", "a field", "opening", "two sides"};
+  for (u32 k = 0; k < PURPOSES; k++)
+    fprintf(stderr, "  evaluated for %-22s %8.2fM, applications that gave an old value %8.2fM; in proofs %8.2fM, for %.2fM arguments\n",
+            NAMES[k], M(why.evals[k]), M(why.old[k]), M(why.proofs[k]), M(why.args[k]));
+  for (u32 k = 0; k < 64; k++)
+    if (const u64 n = g_by_steps[0][k])
+      fprintf(stderr, "  %llu declarations of %llu steps and more, below twice that: %.3fM steps\n", (unsigned long long)n, 1ull << k, M(g_by_steps[1][k]));
 #endif
   fprintf(stderr, "  %.2fM guesses at equal arguments, %.2fM ran out after %.2fM steps; %llu thrown, %llu steps put off\n",
           M(probes), M(probes_out), M(probe_lost), (unsigned long long)thrown, (unsigned long long)waited);

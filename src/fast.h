@@ -49,7 +49,6 @@ typedef u32 V;      // a value: where its record begins, in units of 8 bytes; 0 
 
 static FORCE_INLINE u32 row_tag(size_t row) { return G.nodes[row].w & 15u; }
 static const u64 NAT_MAX_SIZE = 128ull * 1024 * 1024;   // LEAN_NAT_MAX_SIZE's default
-static FORCE_INLINE u64 nat_size_in_bytes(const BN* b) { return (u64)(b->n ? b->n : 1) * 8; }
 // Fields a stored declaration claims are not trusted before its own check
 // has passed: a count beyond this is given up rather than followed.
 static const u32 MAX_FIELDS = 1u << 20;
@@ -86,9 +85,9 @@ static const u32 ID_BITS = 27;
 static const u32 ID_MASK = (1u << ID_BITS) - 1;
 static const V OPEN = 1u << (ID_BITS - 1);   // the bit of the ids of values that mention a local
 static const V PH = 4;                       // the placeholder's id
-// Values are collected and copied by the eight: so many cells behind a frame or
-// a run of arguments can be read.
-static const u32 SPARE = 8;
+// Values are collected and copied by the block: so many cells behind a frame or a
+// run of arguments can be read.
+static const u32 SPARE = vec::BLOCK;
 // With a value's type goes what else is known about it: that the term it is
 // has been checked; whether it is a proof; whether, being a type, it is a
 // proposition.
@@ -175,6 +174,7 @@ struct Tier {
 enum : int { Q_FALSE = 0, Q_TRUE = 1, Q_UNDEF = 2 };
 
 struct FK final : FastKernel {
+  static FORCE_INLINE u64 nat_size_in_bytes(const BN* b) { return (u64)(b->n ? b->n : 1) * 8; }
   // ---- values, in reserved address space: a record never moves
   char* mem = nullptr;
   NearLine* near_lines = nullptr;   // by id >> LINE_SHIFT
@@ -207,8 +207,12 @@ struct FK final : FastKernel {
   // Nothing is asked for as often, and three times of four it is here. If not,
   // its list of levels under the substitution, and then the value of the
   // constant with that list. The reader keeps equal lists once, so that the
-  // address tells which.
-  struct NamedSlot { u64 key; u32 val, pad; };
+  // address tells which. An application is typed and evaluated without a look at
+  // the record of its head: with the head's value, above ID_BITS, are the flags that
+  // the application takes from it, and its type is there too, if somebody has asked.
+  struct NamedSlot { u64 key; u32 val, typ; };
+  static const u32 HEAD_SHIFT = ID_BITS - 4;
+  static_assert(VF_HEAD << HEAD_SHIFT == 0xFu << ID_BITS);
   struct ListSlot { const u32* gl; u32 sub, list; };
   struct ConstSlot { u64 key; u32 val, pad; };
   NamedSlot* named = nullptr;
@@ -238,6 +242,8 @@ struct FK final : FastKernel {
   FORCE_INLINE Loose& loose_place(const vec::Key& key) const {
     return *(Loose*)((char*)loose + (vec::place(key) & loose_mask));
   }
+  static FORCE_INLINE void put_val(Loose* e, u32 val) { vec::put_own((u32*)e, 14, val); }
+  static FORCE_INLINE void put_typ(Loose* e, u32 typ) { vec::put_own((u32*)e, 15, typ); }
   // ---- which variables a row reads, where its own word does not say
   // Bit i of m[k] is for variable 63 k + i. Bit 63 says that there are others
   // further on: in the next mask, or in `fars` from `far` on. If `far` is NONE,
@@ -295,6 +301,7 @@ struct FK final : FastKernel {
 
   void init() override;
   void start_over() override;
+  COUNTING(const u32* last_lps = nullptr;)   // the parameters of the declaration that is checked
   void reset_open();
   void reset_session();
   void set_places(u32 most);
@@ -378,16 +385,35 @@ struct FK final : FastKernel {
   NOINLINE V intern_cells_far(u32 w, __m512i r, u32 n, V newest);
   V find_cells(const NearLine& L, u32 h, u32 w, __m512i r, u32 n) const;
   V add_cells(Tier& T, u32 w, __m512i r, u32 n);
+  bool is_cells(V id, u32 w, __m512i r, u32 n) const;
+  // The first n <= 16 cells of a value's content, and zeros behind them.
+  FORCE_INLINE __m512i content(V v, u32 n) const {
+    const char* const p = mem + (size_t)v * 8 + 24;
+    __m512i r = _mm512_zextsi256_si512(vec::four_words(p));
+    if (UNLIKELY(n > 8)) r = _mm512_inserti64x4(r, vec::four_words(p + 32), 1);
+    return _mm512_maskz_mov_epi32(vec::first_cells(n), r);
+  }
 #endif
   bool larger_block(Tier& T, NearLine& L);
   V put_far(Tier& T, u32 place, u32 hbits, V id);
   u32 hash_of(V v);
   static FORCE_INLINE u64 two(u32 a, u32 b) { return (u64)b << 32 | a; }
+#if VEC_WIDE
+  NOINLINE V intern1(u32 w, u32 a, u32 b, V newest);
+#else
   V intern1(u32 w, u32 a, u32 b, V newest) {
     const u64 q[vec::AT_ONCE] = {two(a, b)};
     return intern(w, q, 1, newest);
   }
+#endif
   V add_value(Tier& T, u32 w, const u64* q, u32 k);
+  // The stores are filled from one end to the other, and are larger than the caches.
+  // The processor sees that and asks ahead, but only as far as the next page of 4 KB.
+  FORCE_INLINE void ask_for_room(V id) const {
+    const size_t next = (size_t)id + soon;
+    __builtin_prefetch(mem + next * 8, 1);
+    __builtin_prefetch(&near_lines[next >> LINE_SHIFT], 1);
+  }
   FORCE_INLINE bool is_value(V id, u32 w, const u64* q, u32 k) const {
     const char* r = mem + (size_t)id * 8;
     if (load32(r) != w) return false;
@@ -412,14 +438,13 @@ struct FK final : FastKernel {
   V mk_app_value(V h, const V* as, u32 n);
   V mk_app_fwd(V h, const V* as, u32 n);   // first first
   V mk_app1(V h, V a) {
-    V as[1 + SPARE];
-    as[0] = a;
+    V as[2 + SPARE];
+    vec::put_two(as, a, 0);
     return mk_app(h, as, 1);
   }
   V mk_app2(V h, V a, V b) {
     V as[2 + SPARE];
-    as[0] = b;
-    as[1] = a;
+    vec::put_two(as, b, a);
     return mk_app(h, as, 2);
   }
   // The first word of a closure: t is V_LAM, V_PI, V_PILAM or V_RUN.
@@ -487,9 +512,18 @@ struct FK final : FastKernel {
   }
   // The frame `top` with room for `more` cells in front, in place if nothing
   // is in the way. Who calls takes the cells back by setting fsp to what it was.
+  // What is written there goes by vec::put_front and vec::put_at.
   NOINLINE V* grow_frame(const V* top, u64 cx, u32 more);
   // The frame of a closure, likewise.
   V* open_frame(V v, u32 more, u64* cx);
+  // The frame of a function that reads nothing but its k arguments. They lie as a
+  // frame does, and are one where they are unless frames are to be in blocks. Here
+  // too it is for the caller to set fsp back.
+  FORCE_INLINE const V* args_frame(const V* as, u32 k) {
+    return vec::IN_BLOCKS ? grow_frame(as, k * CELL, 0) : as;
+  }
+  // For rows that read nothing.
+  const V* no_frame() const { return fend; }
 
   // ---- which variables a row reads. Bit i: variable i; bit 63: also some
   // from the 63rd on, for which see wide_reads.
@@ -576,14 +610,22 @@ struct FK final : FastKernel {
     DCHECK(!(n.w & F_COPY));   // no closed row is
     const u64 key = under(row, if_flag(n.w, F_LPARAM, (u32)cx));
     const NamedSlot& s = named_place(key);
-    if (LIKELY(s.key == key)) return s.val;
+    if (LIKELY(s.key == key)) return s.val & ID_MASK;
     return eval_const_miss((u32)(key >> 32), (u32)key);
+  }
+  // The type of its value. There is nothing else to check.
+  FORCE_INLINE V type_const(size_t row, const Row& n, u64 cx) {
+    const u64 key = under(row, if_flag(n.w, F_LPARAM, (u32)cx));
+    const NamedSlot& s = named_place(key);
+    if (LIKELY(s.key == key && s.typ)) return s.typ;
+    return type_const_miss((u32)(key >> 32), (u32)key);
   }
   // What a short way calls when it does not suffice is NOINLINE, and is so where
   // it is declared: here, in typing and in conversion. All these call each other,
   // and within a cycle of calls FTLC inlines next to nothing, FORCE_INLINE or
   // not. So the short ways must not be in one.
   NOINLINE V eval_const_miss(u32 row, u32 sub);
+  NOINLINE V type_const_miss(u32 row, u32 sub);
   FORCE_INLINE Shut& shut_place(u64 key) const { return shut[spot(key, drop.shut)]; }
   // A value with PART, from one of the caches.
   FORCE_INLINE V known(u32 val) {
@@ -625,7 +667,7 @@ struct FK final : FastKernel {
   V eval_decl(u32 row, u32 sub) {
     fetch_decl(row);
     need_closed(row);
-    return value(row, nullptr, sub);
+    return value(row, no_frame(), sub);
   }
   // Pass n arguments, last first, to the functions that a declaration's row is,
   // one inside the other, for as many as there are; *used says how many.
@@ -776,7 +818,7 @@ struct FK final : FastKernel {
       return type_of(top[n.a]);
     }
     if (n.w < (1u << SUP_SHIFT)) {
-      if ((n.w & 15u) == T_CONST) return type_of(eval_const(row, n, cx));   // there is nothing else to check
+      if ((n.w & 15u) == T_CONST) return type_const(row, n, cx);
       return type_closed<CHK>(row, if_flag(n.w, F_LPARAM, (u32)cx));
     }
     return type_open<CHK>(row, top, cx, wait);
@@ -943,7 +985,7 @@ template <FK::Kind K> NOINLINE V FK::cached_miss(u32 row, const V* top, u64 cx, 
   const V v = miss<K>(row, top, cx);
   const vec::Key key = vec::kept(wait);
   if (!vec::is_key(e->key, key)) vec::put_key(e->key, key);   // both not known
-  e->typ = v | mark<K>(0);
+  put_typ(e, v | mark<K>(0));
   return v;
 }
 

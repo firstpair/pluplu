@@ -746,9 +746,25 @@ template <class List> NOINLINE void finish_no_app(size_t row, u32 kind, List& la
   if (LIKELY(kind - T_LAM <= T_PI - T_LAM)) finish_new_pair<false>(G.nodes, row, kind, late);
   else if (UNLIKELY(!finish_row((u32)row, kind, n.a, n.b, get_field(n.c)))) late.push((u32)row);
 }
+// The first link that leads to a row's copies hangs on the first copy of its newer
+// part. The parts have been asked for long ago (Worker::put), but half of all rows are
+// copies, and then their first copy lies elsewhere, often far away. A few rows ahead
+// the parts are there and say where. If a part is one of the rows in between, it isn't
+// finished, and has nothing to say yet.
+const u32 HANG_AHEAD = 10;
+static const bool g_hang_ahead = [] { const char* const s = getenv("PLU_HANG"); return !s || s[0] != '0'; }();
+FORCE_INLINE void fetch_hang(const Rows nodes, size_t row) {
+  const Row& n = nodes[row];
+  if (UNLIKELY(node_tag(get_field(n.w)) - T_APP > T_PI - T_APP)) return;
+  const size_t a = get_field(n.a), b = get_field(n.b);
+  const u32 hang = newest(class_in(nodes, a, get_field(nodes[a].w)), class_in(nodes, b, get_field(nodes[b].w)));
+  if (LIKELY(hang != VARIABLE)) nodes.fetch(hang);
+}
 // Finish the new rows from `row` to `end`. Those with a part that is not ready go to `late`.
 template <class List> NOINLINE void finish_rows_to(const Rows nodes, size_t row, const size_t end, List& late) {
+  const size_t ahead = g_hang_ahead ? row_at(HANG_AHEAD) : (size_t)1 << 40;
   for (; row < end; row += row_at(1)) {
+    if (LIKELY(row + ahead < end)) fetch_hang(nodes, row + ahead);
     const u32 kind = get_field(nodes[row].w);
     if (LIKELY(kind == T_APP)) finish_new_pair<true>(nodes, row, T_APP, late);
     else finish_no_app(row, kind, late);

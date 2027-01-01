@@ -46,6 +46,13 @@ static void tell_caches() {
   }
 #endif
 }
+// Which processors are on one core, by the first: 0,1 or 0,4 of eight.
+static void tell_neighbours() {
+  char text[256];
+  if (!small_file("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", text, sizeof text)) return;
+  text[strcspn(text, "\n")] = 0;
+  fprintf(stderr, ", on one core %s", text);
+}
 
 // Where the time went, for files large enough that it matters. Results from a
 // machine that one cannot log in to then tell what held the threads up.
@@ -60,10 +67,12 @@ static void tell_times(double begun, int threads) {
   fprintf(stderr, "pluplu: %.0f MB from %s, %d threads%s%s", (double)T.bytes * 1e-6, T.from_disk ? "the disk" : "memory", threads,
           *name ? " on " : "", name);
   tell_caches();
+  tell_neighbours();
   fprintf(stderr, "; ");
   if (T.from_disk) fprintf(stderr, "last chunk after %.3f s, ", T.last_chunk - begun);
   fprintf(stderr, "read after %.3f s, ", T.read - begun);
   if (T.from_disk) fprintf(stderr, "%llu of %u records checked by then, ", (unsigned long long)T.early, G.ntasks);
+  if (T.went_on != 0) fprintf(stderr, "checking went on after %.3f s, ", T.went_on - begun);
   fprintf(stderr, "all done after %.3f s; ", end - begun);
   if (T.from_disk) fprintf(stderr, "waited %.3f s for the disk and %.3f s for room and parsed for %.3f s, all threads together; ", T.disk, T.room, T.parse);
   fprintf(stderr, "CPU %.2f s and %.2f s in the system, %ld page faults, %ld waits, %ld preemptions",
@@ -75,6 +84,7 @@ static void tell_times(double begun, int threads) {
   if (T.looks) fprintf(stderr, ", and %u of %u places in the file in memory", T.there, T.looks);
   if (counted) fprintf(stderr, "; %.0f of %.0f MB of rows on large pages (%s), none wanted from %u times on, %ld ready at the end",
                      (double)T.rows_large * 1e-6, (double)T.rows * 1e-6, T.large_where, g_large_pages_off, large_pages_ready());
+  fprintf(stderr, "; made %.0f MB of memory ready in %.2f s, all threads together", (double)g_made_bytes.load() * 1e-6, (double)g_made_ns.load() * 1e-9);
   const auto tell = [=](const char* when, const MemoryCounts& a, const MemoryCounts& b) {
     fprintf(stderr, "; %s: CPU %.2f s and %.2f s in the system", when, b.user - a.user, b.system - a.system);
     if (counted) fprintf(stderr, ", %llu large pages given and %llu refused after %llu searches, %llu reclaims",
@@ -192,7 +202,9 @@ int main(int argc, char** argv) {
                               {G.lets, (size_t)G.nlets * 8},
                               pool_range()};
     kernel_stores(all);
+    const double t1 = now_seconds();
     give_back_pages(all.data(), all.size(), threads);
+    if (g_times.bytes >= HUGE_FILE) fprintf(stderr, "pluplu: gave its memory back in %.3f s\n", now_seconds() - t1);
   }
   return rc;
 }

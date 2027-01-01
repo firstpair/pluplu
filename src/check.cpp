@@ -18,6 +18,7 @@
 #include "ref.h"
 #include <algorithm>
 #include <atomic>
+#include <math.h>
 #include <mutex>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -47,6 +48,71 @@ static bool g_ordered = false;    // every record comes after what it names
 
 struct WhyCount { const char* why; u64 n; u64 ns; };
 
+// Which setting is best depends on the processor and on what else runs there, and
+// two runs differ by more than two settings do. So one run can try several.
+// PLU_TRIAL=3*64/0 has every worker draw a way anew for each 64 records, the first
+// one three times as often as the other. What the records take is added up for each
+// way by itself. No way changes what a kernel does, only when.
+struct Way {
+  u32 soon = 64;                     // FastKernel::soon; 0: new memory isn't asked for before it is written
+};
+struct Trial {
+  static const u32 WAYS = 8, PARTS = 16;
+  static const u32 BLOCK = 64;       // records
+  static const u32 SETTLE = 8;       // the first ones of a block had the way before it, and are left out,
+  // Left out are also the few very long records, which would decide it by themselves, and
+  // those during which the thread seems to have been away: a step takes about 200 ns. To
+  // go by the time alone would favour the slower ways.
+  static const u32 LONG = 1u << 14;  // steps
+  static bool away(u64 steps, u64 ns) { return ns > 200000 + 1500 * steps; }
+  struct Sum {
+    u64 records, rows, steps, ns;
+    void add(const Sum& s) {
+      records += s.records;
+      rows += s.rows;
+      steps += s.steps;
+      ns += s.ns;
+    }
+  };
+  Way way[WAYS];
+  u32 weight[WAYS] = {};
+  u32 n = 0, all = 0;                // ways, and their weights together
+  // PLU_TRIAL_OPEN=786432,196608: sizes of the store of open values, in units of 8
+  // bytes, the largest first. Here what counts is what a row takes, since a smaller
+  // store takes more steps.
+  u32 limit[FastKernel::LIMITS] = {}, nlimits = 0;
+  bool read_limits(const char* s) {
+    while (nlimits < FastKernel::LIMITS) {
+      char* e;
+      const u32 x = (u32)strtoul(s, &e, 10);
+      if (e == s || x < 1u << 10 || (nlimits && x > limit[0])) return false;
+      limit[nlimits++] = x;
+      if (!*e) return true;
+      if (*e != ',') return false;
+      s = e + 1;
+    }
+    return false;
+  }
+  bool read(const char* s) {
+    while (n < WAYS) {
+      char* e;
+      unsigned long w = strtoul(s, &e, 10);
+      if (e != s && *e == '*') s = e + 1;
+      else w = 1;
+      way[n].soon = (u32)strtoul(s, &e, 10);
+      if (e == s || w < 1 || w > 1000) return false;
+      s = e;
+      weight[n++] = (u32)w;
+      all += (u32)w;
+      if (!*s) return true;
+      if (*s++ != '/') return false;
+    }
+    return false;
+  }
+};
+static Way g_way;                    // PLU_SOON
+static Trial g_trial;                // PLU_TRIAL
+
 // One worker's kernels and what it saw. Only the worker writes to it; the
 // totals are formed after all have ended.
 struct WorkerState {
@@ -62,6 +128,11 @@ struct WorkerState {
   bool ready = false;                // both are, for the records that are left when all has been read
   bool begun = false;                // a thread has begun to work through the records with it
   bool busy = false;                 // a thread is at its kernels
+  // PLU_TRIAL: the way that this worker has now, for so many records more; to which
+  // part of its sums they go, by which the error is told; when the record began
+  u32 way = 0, part = 0, way_left = 0;
+  u64 lot = 0, record_from = 0, long_ones = 0, away_ones = 0;
+  Trial::Sum* tried = nullptr;       // [WAYS][PARTS], then the same for the sizes of the store
   // -v: CPU time and number of records by kind of declaration (7: blocks)
   u64 kind_ns[8] = {}, kind_n[8] = {};
   u64 slowest_ns = 0;
@@ -316,8 +387,22 @@ static bool stands_on_rejected(u32 t, bool direct) {
 }
 
 static void new_fast_kernel(WorkerState& W) {
+  if (!W.index) {
+    tell_area("rows", G.nodes.p, (size_t)G.node_cap * sizeof(Row));
+    tell_area("names", G.names, (size_t)G.name_cap * sizeof(NameEnt));
+    tell_area("levels", G.levels, (size_t)G.level_cap * sizeof(LevelEnt));
+    tell_area("declarations", G.decls, (size_t)G.decl_cap * sizeof(Decl));
+    tell_area("declaration-of-name", G.decl_of_name, (size_t)G.nnames * 4);
+    tell_area("name-index", G.name_index, ((size_t)G.name_index_mask + 1) * 8);
+  }
   W.F = make_fast_kernel(W.index);
+  if (UNLIKELY(g_trial.nlimits)) {   // before its stores are emptied for the first time
+    memcpy(W.F->limit, g_trial.limit, sizeof g_trial.limit);
+    W.F->nlimits = g_trial.nlimits;
+    W.F->limit_lot = (u64)(now_seconds() * 1e9) * 0x9E3779B97F4A7C15ull + W.index;
+  }
   W.F->init();
+  W.F->soon = g_way.soon;
   W.F->format = G.format;
   W.F->quot_init = g_quot_init;
 }
@@ -591,10 +676,115 @@ static void fetch_parts(u32 t, u32 ntasks) {
   }
 }
 
+static void look_ahead(u32 t, u32 ntasks) {
+  fetch_rows(t + 2, ntasks);
+  fetch_parts(t + 1, ntasks);
+}
+
 // Is there anything for others than the first worker?
 static bool work_left() {
   const u64 r = g_runs[0].left.load();
   return g_next.load() < g_front || (u32)r < (u32)(r >> 32);
+}
+
+// Which rows the file defines for the record that is being checked, and how many the
+// first worker has begun: see tell_area.
+#ifdef PLU_TRACE
+extern "C" { u64 plu_now[1025]; }
+static void tell_record(const WorkerState& W, u32 t) {
+  volatile u64* const now = plu_now;
+  if (W.index) return;
+  const u64 n = now[1024];
+  now[1024] = n + 1;
+  now[n % 1024] = (u64)row_at(G.tasks[t].rows_end) << 32 | row_at(rows_before(t));
+}
+#else
+static FORCE_INLINE void tell_record(const WorkerState&, u32) {}
+#endif
+
+// PLU_TRIAL: before a record that the fast kernel checks, and after it.
+static u64 wall_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+static NOINLINE void trial_begins(WorkerState& W) {
+  if (!W.tried) {
+    W.tried = new Trial::Sum[(Trial::WAYS + FastKernel::LIMITS) * Trial::PARTS]();
+    W.lot = wall_ns() * 0x9E3779B97F4A7C15ull + W.index;
+  }
+  if (!W.way_left && g_trial.n) {
+    W.way_left = Trial::BLOCK;
+    W.lot = W.lot * 6364136223846793005ull + 1442695040888963407ull;
+    u32 x = (u32)(W.lot >> 40) % g_trial.all;
+    W.way = 0;
+    while (x >= g_trial.weight[W.way]) x -= g_trial.weight[W.way++];
+    W.part = (u32)(W.lot >> 33) % Trial::PARTS;
+    W.F->soon = g_trial.way[W.way].soon;
+  }
+  W.record_from = wall_ns();
+}
+static NOINLINE void trial_ends(WorkerState& W, u32 t) {
+  u64 ns = wall_ns() - W.record_from;
+  const u32 left = W.way_left;
+  if (left) W.way_left--;
+  if (const u64 x = W.F->emptying) {
+    // The store was emptied before this record. That is for the size it had until then.
+    W.F->emptying = 0;
+    ns -= x < ns ? x : ns;
+    if (!Trial::away(0, x)) W.tried[(Trial::WAYS + W.F->limit_before) * Trial::PARTS + ((W.F->emptied - 1) * 0x9E3779B1u >> 16) % Trial::PARTS].ns += x;
+  }
+  if (!for_fast_kernel(t)) return;
+  if (W.F->steps >= Trial::LONG || Trial::away(W.F->steps, ns)) {
+    if (W.F->steps >= Trial::LONG) W.long_ones++;
+    else W.away_ones++;
+    return;
+  }
+  const Trial::Sum it{1, rows_of(t), W.F->steps, ns};
+  if (left && left <= Trial::BLOCK - Trial::SETTLE) W.tried[W.way * Trial::PARTS + W.part].add(it);
+  if (W.F->nlimits) W.tried[(Trial::WAYS + W.F->limit_now) * Trial::PARTS + (W.F->emptied * 0x9E3779B1u >> 16) % Trial::PARTS].add(it);
+}
+// What each way took, by the step and by the row of the file, with the standard
+// error: how much it changes when any one part of the sums is left out.
+static void tell_trial(const WorkerState* ws, int threads) {
+  double first = 0;
+  u64 long_ones = 0, away_ones = 0;
+  for (int i = 0; i < threads; i++) long_ones += ws[i].long_ones, away_ones += ws[i].away_ones;
+  fprintf(stderr, "pluplu: trial by blocks of %u records, left out %llu records of more than %u steps and %llu when the thread was away\n",
+          Trial::BLOCK, (unsigned long long)long_ones, Trial::LONG, (unsigned long long)away_ones);
+  for (u32 w = 0; w < Trial::WAYS + g_trial.nlimits; w++) {
+    if (w == g_trial.n) w = Trial::WAYS;
+    if (w == Trial::WAYS + g_trial.nlimits) break;
+    Trial::Sum part[Trial::PARTS] = {}, all = {};
+    for (int i = 0; i < threads; i++) {
+      for (u32 p = 0; ws[i].tried && p < Trial::PARTS; p++) {
+        const Trial::Sum& s = ws[i].tried[w * Trial::PARTS + p];
+        part[p].add(s);
+        all.add(s);
+      }
+    }
+    const auto error = [&](bool by_step) {
+      double sum = 0, squares = 0;
+      for (const Trial::Sum& s : part) {
+        const double x = (double)(all.ns - s.ns) / (double)(by_step ? all.steps - s.steps + 1 : all.rows - s.rows + 1);
+        sum += x;
+        squares += x * x;
+      }
+      const double mean = sum / Trial::PARTS, v = squares / Trial::PARTS - mean * mean;
+      return v > 0 ? sqrt(v * (Trial::PARTS - 1)) : 0.0;
+    };
+    const double step = (double)all.ns / (double)(all.steps + 1), row = (double)all.ns / (double)(all.rows + 1);
+    const double by = w < Trial::WAYS ? step : row;
+    if (!w || w == Trial::WAYS) first = by;
+    if (w < Trial::WAYS) {
+      fprintf(stderr, "pluplu: way %u", g_trial.way[w].soon);
+    } else {
+      fprintf(stderr, "pluplu: open store of %u", g_trial.limit[w - Trial::WAYS]);
+    }
+    fprintf(stderr, ": %llu records, %.2fM rows, %.2fM steps, %.2f ns a step (+-%.2f), %.2f a row (+-%.2f), %.2f%% of the first\n",
+            (unsigned long long)all.records, (double)all.rows * 1e-6, (double)all.steps * 1e-6, step, error(true), row, error(false),
+            first > 0 ? 100 * by / first : 0);
+  }
 }
 
 static void check_share(WorkerState& W) {
@@ -604,6 +794,7 @@ static void check_share(WorkerState& W) {
     if (UNLIKELY(g_alone) && now_seconds() > g_alone_until) fetch_help();
     if (G.tasks[t].early && !g_both) return;
     if (UNLIKELY(!W.ready)) new_kernels(W);
+    tell_record(W, t);
     if (g_both) run_both(W, t);
     else run_task(W, t);
   };
@@ -618,10 +809,12 @@ static void check_share(WorkerState& W) {
   u32 n = 0;
   for (u32 t; (t = next_record(mine)) != NONE;) {
     if (UNLIKELY(++n % 256 == 0) && !W.index) mind_large_pages();
-    fetch_rows(t + 2, G.ntasks);
-    fetch_parts(t + 1, G.ntasks);
+    const bool trying = UNLIKELY(g_trial.n | g_trial.nlimits) && W.ready && W.F && !G.tasks[t].early && !g_both;
+    if (UNLIKELY(trying)) trial_begins(W);
+    look_ahead(t, G.ntasks);
     if (UNLIKELY(G.tasks[t].large) && !begin_large(t)) continue;
     run(t);
+    if (UNLIKELY(trying)) trial_ends(W, t);
   }
 }
 
@@ -629,9 +822,11 @@ static void worker(void* arg) {
   WorkerState& W = *(WorkerState*)arg;
   if (__atomic_exchange_n(&W.begun, true, __ATOMIC_ACQ_REL)) decline("a worker was started twice");
   const AtWork here(W);
+  if (!W.index) g_times.went_on = now_seconds();
   meter::begin(W.index, meter::AFTERWARDS, meter::REST);
   check_share(W);
-  if (W.F) meter::checked(W.index, W.F->totals().steps, W.F->wide);
+  const FastStats s = W.F ? W.F->totals() : FastStats();
+  meter::checked(W.index, {s.steps, s.decls, s.rows, s.resets, s.open_resets - s.resets, now_seconds(), W.F && W.F->wide});
   meter::end();
 }
 
@@ -934,13 +1129,16 @@ static bool early_step(u32 thread, u32 records, u64 chunks_left) {
     W.to = hi;
   }
   const u32 t = W.at++;
-  fetch_rows(t + 2, W.to);
-  fetch_parts(t + 1, W.to);
+  const bool trying = UNLIKELY(g_trial.n | g_trial.nlimits) && W.F;
+  if (UNLIKELY(trying)) trial_begins(W);
+  look_ahead(t, W.to);
+  tell_record(W, t);
   if (G.tasks[t].kind != TK_INDUCT && !for_fast_kernel(t)) return true;
   if (rows_of(t) >= g_early_large || !early_check(W, t, EARLY_STEPS)) {
     put_off(t);
     return true;
   }
+  if (UNLIKELY(trying)) trial_ends(W, t);
   W.early_n += G.tasks[t].early;
   W.early_left += !G.tasks[t].early;
   return true;
@@ -1071,6 +1269,11 @@ static void take_options(const CheckOptions& opt) {
   g_trace = getenv("PLU_TRACE") != nullptr;
   g_stack_bytes = opt.stack_bytes;
   if (const char* f = getenv("PLU_FAST")) g_fast = f[0] != '0';
+  if (const char* f = getenv("PLU_SOON")) g_way.soon = (u32)strtoul(f, nullptr, 10);
+  if (const char* f = getenv("PLU_TRIAL"))
+    if (!g_trial.n && !g_trial.read(f)) decline("PLU_TRIAL: WEIGHT*SOON/WEIGHT*SOON..");
+  if (const char* f = getenv("PLU_TRIAL_OPEN"))
+    if (!g_trial.nlimits && !g_trial.read_limits(f)) decline("PLU_TRIAL_OPEN: UNITS,UNITS,.. the largest first");
   if (const char* f = getenv("PLU_BOTH")) g_both = f[0] != '0';
   if (g_both && !g_fast) decline("PLU_BOTH compares the two kernels: PLU_FAST=0 leaves only one");
 }
@@ -1150,6 +1353,7 @@ int check_export(const CheckOptions& opt) {
   bool forward = false;
   for (int i = 0; i < threads; i++) forward |= ws[i].K && ws[i].K->saw_forward_ref;
   if (g_verbose && !g_both) print_totals(ws, threads);
+  if (g_trial.n | g_trial.nlimits) tell_trial(ws, threads);
   if (forward && !F.searched && g_only_task == NONE) {
     // The order of the file said this could not be.
     if (g_verbose) fprintf(stderr, "a lookup reached forward in an ordered file\n");
