@@ -336,9 +336,16 @@ struct Fingerprints {
           break;
         }
         case L_MAX: case L_IMAX: {
+          // Hash the level's meaning, not its spelling: max commutes, and
+          // imax(a, succ b) is max(a, succ b) because succ b is never zero.
+          // Without this, a semantically identical rewrite of one level in
+          // a dependency closure breaks every pin that covers it.
+          bool imax = x.kind == L_IMAX;
+          if (imax && x.b < G.nlevels && G.levels[x.b].kind == L_SUCC) imax = false;
           D16 a = level_dig(x.a, depth + 1);
           D16 b = level_dig(x.b, depth + 1);
-          s.add_u8(x.kind == L_MAX ? 0x12 : 0x13);
+          if (!imax && memcmp(a.b, b.b, 16) > 0) std::swap(a, b);
+          s.add_u8(imax ? 0x13 : 0x12);
           s.add(a.b, 16);
           s.add(b.b, 16);
           odd = a.odd || b.odd;
