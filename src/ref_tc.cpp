@@ -758,17 +758,28 @@ bool RK::reduce_proj_core(E c, u32 sname, u32 idx, E* out) {
       if (!P.str_expand) return false;
       c = whnf(string_lit_to_constructor(c));
     } else {
-      if (sname == WK.String && idx == 0 && P.str == STR_OK) {
-        *out = string_lit_bytes(c);
-        return true;
+      if (sname == WK.String && idx == 0) {
+        if (P.str == STR_OK) {
+          *out = string_lit_bytes(c);
+          return true;
+        }
+        // As in infer_lit: shaped like Lean's String but not a known
+        // release's. Decline rather than leave the projection stuck and
+        // falsely reject a valid file.
+        if (P.str == STR_UNKNOWN)
+          decline("string literal with a String type that is not a known Lean release's");
       }
       return false;
     }
   }
   if (S.tag(c) == T_BYTES) {
-    if (sname == WK.ByteArray && idx == 0 && P.bytes_data) {
-      *out = byte_array_lit_data(c);
-      return true;
+    if (sname == WK.ByteArray && idx == 0) {
+      if (P.bytes_data) {
+        *out = byte_array_lit_data(c);
+        return true;
+      }
+      if (P.bytes == STR_UNKNOWN)
+        decline("byte array literal with a ByteArray type that is not a known Lean release's");
     }
     return false;
   }

@@ -277,17 +277,25 @@ bool FK::reduce_proj_core(V c, u32 sname, u32 idx, V* out) {
       if (!P.str_expand) return false;
       c = whnf(string_lit_to_ctor(c));
     } else {
-      if (sname == WK.String && idx == 0 && P.str == STR_OK) {
-        *out = mk_lit(V_BYTES, lit(c));
-        return true;
+      if (sname == WK.String && idx == 0) {
+        if (P.str == STR_OK) {
+          *out = mk_lit(V_BYTES, lit(c));
+          return true;
+        }
+        // Hand back to the reference kernel, which declines on an unknown
+        // String instead of leaving the projection stuck.
+        if (P.str == STR_UNKNOWN) fast_fail("string literal without Lean's String");
       }
       return false;
     }
   }
   if (tag(c) == V_BYTES) {
-    if (sname == WK.ByteArray && idx == 0 && P.bytes_data) {
-      *out = byte_array_lit_data(c);
-      return true;
+    if (sname == WK.ByteArray && idx == 0) {
+      if (P.bytes_data) {
+        *out = byte_array_lit_data(c);
+        return true;
+      }
+      if (P.bytes == STR_UNKNOWN) fast_fail("byte array literal without Lean's ByteArray");
     }
     return false;
   }
